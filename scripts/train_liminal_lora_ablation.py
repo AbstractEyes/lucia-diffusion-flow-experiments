@@ -639,7 +639,7 @@ def run_one_arm(
     pb = BUCKET_BY_NAME[pb_name]
     px0, pph, ppm, ptri = _slice_tri_batch(cache, [probe_idx[0]], device, dtype)
     pt_val = torch.tensor([0.5], device=device, dtype=torch.float32)
-    with torch.no_grad():
+    with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
         v_off = wrapper(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, tri_batch=None, tri_scale=0.0, lora_scale=0.0)
         v_on0 = wrapper(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, tri_batch=ptri, tri_scale=1.0, lora_scale=1.0)
         birth_delta = float((v_off - v_on0).abs().max().item())
@@ -881,6 +881,9 @@ def main() -> None:
         perm = rng.permutation(idxs).tolist()
         k_val = max(2, int(round(len(perm) * (args.val_count / max(N, 1))))) if len(perm) >= 4 else 0
         for idx in perm[:k_val]:
+            val_set.add(idx)
+    if len(val_set) < 2 and N >= 4:
+        for idx in rng.permutation(N).tolist()[: min(max(2, args.val_count), N // 3)]:
             val_set.add(idx)
     val_indices = sorted(val_set)[: max(2, args.val_count)]
     val_set = set(val_indices)
