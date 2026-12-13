@@ -67,12 +67,23 @@ def _load_done_ids(jsonl_path: Path) -> Set[str]:
 
 
 def _mirror_to_volume(src: Path, dst: Optional[Path]) -> None:
+    """Copy sequentially to RunPod object-backed Global Volume using copyfile (no utime/chmod/rename)."""
     if dst is None or not src.exists():
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".tmp")
-    shutil.copy2(src, tmp)
-    tmp.replace(dst)
+    shutil.copyfile(src, dst)
+
+
+def _restore_from_volume(local_out: Path, vol_mirror: Optional[Path]) -> None:
+    """Restore existing JSONL (or recovered .tmp from interrupted prior run) from Global Volume."""
+    if local_out.exists() or vol_mirror is None:
+        return
+    candidates = [vol_mirror, vol_mirror.with_suffix(vol_mirror.suffix + ".tmp")]
+    for cand in candidates:
+        if cand.exists() and cand.stat().st_size > 0:
+            print(f"[RESUME] Restoring existing captions from {cand} -> {local_out}", flush=True)
+            shutil.copyfile(cand, local_out)
+            return
 
 
 def _prepare_mega_liminal_items(
@@ -231,10 +242,8 @@ def main() -> None:
     local_out.parent.mkdir(parents=True, exist_ok=True)
     vol_mirror = Path(args.volume_mirror) if args.volume_mirror else None
 
-    # Restore existing progress from Global Volume if local file does not exist yet
-    if (not local_out.exists()) and vol_mirror is not None and vol_mirror.exists():
-        print(f"[RESUME] Copying existing captions from {vol_mirror} -> {local_out}", flush=True)
-        shutil.copy2(vol_mirror, local_out)
+    # Restore existing progress (or interrupted .tmp) from Global Volume if local file does not exist yet
+    _restore_from_volume(local_out, vol_mirror)
 
     done_ids = _load_done_ids(local_out)
     print(f"[RESUME] Found {len(done_ids)} already-captioned rows in {local_out}", flush=True)

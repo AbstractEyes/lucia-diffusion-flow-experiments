@@ -252,7 +252,7 @@ def build_or_load_tri_cache(
     if (not local_cache_path.exists()) and volume_cache_path is not None and volume_cache_path.exists():
         local_cache_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"[CACHE] Staging cache sequentially from Global Volume {volume_cache_path} -> {local_cache_path}", flush=True)
-        shutil.copy2(volume_cache_path, local_cache_path)
+        shutil.copyfile(volume_cache_path, local_cache_path)
 
     if local_cache_path.exists():
         cache = torch.load(local_cache_path, map_location="cpu", weights_only=False)
@@ -350,9 +350,7 @@ def build_or_load_tri_cache(
     torch.save(cache, local_cache_path)
     if volume_cache_path is not None:
         volume_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = volume_cache_path.with_suffix(".pt.tmp")
-        shutil.copy2(local_cache_path, tmp)
-        tmp.replace(volume_cache_path)
+        shutil.copyfile(local_cache_path, volume_cache_path)
         print(f"[CACHE] Mirrored cache to Global Volume -> {volume_cache_path}", flush=True)
     print(f"[CACHE] Built & saved in {time.perf_counter() - t0:.1f}s -> {local_cache_path}", flush=True)
     return cache
