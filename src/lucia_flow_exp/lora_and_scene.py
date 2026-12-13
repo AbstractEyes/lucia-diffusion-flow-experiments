@@ -722,10 +722,13 @@ class UnifiedTriStreamDiTWrapper(nn.Module):
                     if s_attn is not None and tri_ctx is not None:
                         h = s_attn(h, tri_ctx, tri_mask, scale=float(tri_scale))
 
-            shift, scale_f = dit.final_ada(t_emb).chunk(2, dim=-1)
-            h = dit.final_norm(h) * (1.0 + scale_f[:, None, :]) + shift[:, None, :]
+            # Match UnifiedFlowDiT.forward strictly in fp32 (with F.silu before final_ada!)
             with fp32_guard(h.device):
-                v_pred = F.linear(h.float(), dit.patch_out.weight.float(), dit.patch_out.bias.float())
+                hf = h.float()
+                tf = t_emb.float()
+                shift_f, scale_f = dit.final_ada(F.silu(tf)).chunk(2, dim=-1)
+                hf = dit.final_norm(hf) * (1.0 + scale_f[:, None, :]) + shift_f[:, None, :]
+                v_pred = dit.patch_out(hf)
             return v_pred
         finally:
             if prev_lora_scales is not None:

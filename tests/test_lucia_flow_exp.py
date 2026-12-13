@@ -56,8 +56,10 @@ def _tiny_dit(num_layers: int = 4, hidden_dim: int = 64, cond_dim: int = 32, num
     )
     dit = UnifiedFlowDiT(cfg)
     dit.attach_cond_bridge(bridge_dim=hidden_dim, num_layers=1, num_heads=num_heads, mlp_ratio=2.0)
-    # Emulate a pretrained DiT: open adaLN gates and non-zero patch_out so grads flow through frozen blocks
+    # Emulate a pretrained DiT: open adaLN gates, non-zero final_ada, and non-zero patch_out
     nn.init.normal_(dit.patch_out.weight, std=0.05)
+    nn.init.normal_(dit.final_ada.weight, std=0.05)
+    nn.init.normal_(dit.final_ada.bias, std=0.05)
     for blk in dit.blocks:
         nn.init.constant_(blk.ada_ln.bias, 0.25)
     return dit
@@ -172,8 +174,10 @@ def test_all_layer_tristream_and_lora_ignition_under_adam_and_muon(opt_kind: str
     tri = _dummy_tri_batch(B=B, cond_dim=32, seed=11)
 
     with torch.no_grad():
+        v_bare, _ = dit(x0, t, gh, gw, cond=tri.plain_h, cond_valid_mask=tri.plain_m, find_enabled=False, scene_fusion_scale=0.0)
         v_off = wrapper(x0, t, gh, gw, cond=tri.plain_h, cond_valid_mask=tri.plain_m, tri_batch=None, tri_scale=0.0, lora_scale=0.0)
         v_on = wrapper(x0, t, gh, gw, cond=tri.plain_h, cond_valid_mask=tri.plain_m, tri_batch=tri, tri_scale=1.0, lora_scale=1.0)
+    assert float((v_off - v_bare).abs().max().item()) == 0.0, "Wrapper(scale=0) drifted from bare UnifiedFlowDiT.forward()!"
     assert float((v_off - v_on).abs().max().item()) == 0.0
 
     # Train 3 steps under pure Adam(wd=0) OR native Muon(wd=0)+Adam(wd=0)

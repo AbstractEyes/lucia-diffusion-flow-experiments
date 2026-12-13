@@ -640,12 +640,16 @@ def run_one_arm(
     px0, pph, ppm, ptri = _slice_tri_batch(cache, [probe_idx[0]], device, dtype)
     pt_val = torch.tensor([0.5], device=device, dtype=torch.float32)
     with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        wrapper.set_lora_scale(0.0)
+        v_bare, _ = wrapper.base_dit(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, find_enabled=False, scene_fusion_scale=0.0)
+        wrapper.set_lora_scale(1.0)
         v_off = wrapper(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, tri_batch=None, tri_scale=0.0, lora_scale=0.0)
         v_on0 = wrapper(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, tri_batch=ptri, tri_scale=1.0, lora_scale=1.0)
+        bare_delta = float((v_off - v_bare).abs().max().item())
         birth_delta = float((v_off - v_on0).abs().max().item())
-    print(f"[PARITY] Step-0 birth delta (tri_scale=1 + lora_scale=1 vs base) = {birth_delta:.3e}", flush=True)
-    if birth_delta > 1e-6:
-        raise RuntimeError(f"Non-zero birth delta detected: {birth_delta}")
+    print(f"[PARITY] Step-0 bare_delta={bare_delta:.3e} | birth_delta={birth_delta:.3e}", flush=True)
+    if bare_delta > 1e-5 or birth_delta > 1e-6:
+        raise RuntimeError(f"Parity violation: bare_delta={bare_delta}, birth_delta={birth_delta}")
 
     # Multi-aspect weighted BucketBatchSampler over train_indices
     tr_buckets = [cache["buckets"][i] for i in train_indices]
