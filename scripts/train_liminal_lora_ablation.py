@@ -853,24 +853,38 @@ def main() -> None:
     del base_tmp
     gc.collect()
 
-    cap_path = Path(args.captions_jsonl) if args.captions_jsonl else None
-    records = _load_caption_records(
-        cap_path,
-        mega_repo=args.mega_repo,
-        local_raw_dir=Path(args.local_raw_dir),
-        drop_watermarks=True,
-        max_images=args.max_images,
-        allow_fallback_captions=args.smoke,
-    )
     vol_cache = (Path(args.volume_cache_dir) / "mega_liminal_tri_lucia2b.pt") if args.volume_cache_dir else None
-    cache = build_or_load_tri_cache(
-        records,
-        local_cache_path=Path(args.local_cache),
-        volume_cache_path=vol_cache,
-        mean_128=mean_128,
-        std_128=std_128,
-        device=device,
-    )
+    local_cache_p = Path(args.local_cache)
+    cache: Optional[Dict[str, Any]] = None
+    if (not args.smoke) and (not local_cache_p.exists()) and vol_cache is not None and vol_cache.exists():
+        local_cache_p.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[CACHE-FAST] Staging existing tri_v1 cache from Global Volume {vol_cache} -> {local_cache_p}", flush=True)
+        shutil.copyfile(vol_cache, local_cache_p)
+    if (not args.smoke) and local_cache_p.exists():
+        cand = torch.load(local_cache_p, map_location="cpu", weights_only=False)
+        if cand.get("cache_version") == "tri_v1" and int(cand.get("num_items", 0)) > 0:
+            if args.max_images <= 0 or int(cand["num_items"]) == args.max_images:
+                cache = cand
+                print(f"[CACHE-FAST] Loaded {cache['num_items']} cached items directly from {local_cache_p} (skipped raw image download!)", flush=True)
+
+    if cache is None:
+        cap_path = Path(args.captions_jsonl) if args.captions_jsonl else None
+        records = _load_caption_records(
+            cap_path,
+            mega_repo=args.mega_repo,
+            local_raw_dir=Path(args.local_raw_dir),
+            drop_watermarks=True,
+            max_images=args.max_images,
+            allow_fallback_captions=args.smoke,
+        )
+        cache = build_or_load_tri_cache(
+            records,
+            local_cache_path=local_cache_p,
+            volume_cache_path=vol_cache,
+            mean_128=mean_128,
+            std_128=std_128,
+            device=device,
+        )
 
     # Deterministic stratified split ensuring every bucket with >= 4 items puts >= 2 items in val
     N = int(cache["num_items"])
