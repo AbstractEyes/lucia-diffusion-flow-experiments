@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lucia-diffusion-flow-experiments"
+version = "0.1.0"
+description = "Modular experiments for Lucia-conditioned UnifiedFlowDiT: Lucia 9B/2B tri-stream captioning, multi-aspect buckets, all-layer scene cross-attention, DiT LoRAs, and Adam vs Muon ablations."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.6",
+    "pillow>=10.0",
+    "numpy>=1.24",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.25",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
