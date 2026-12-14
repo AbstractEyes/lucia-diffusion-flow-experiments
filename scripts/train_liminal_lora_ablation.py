@@ -42,6 +42,7 @@ import json
 import math
 import shutil
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -480,7 +481,8 @@ def evaluate_wrapper(
         bucket = BUCKET_BY_NAME[bname]
         x0, ph, pm, tri = _slice_tri_batch(cache, idxs, device, dtype)
         B = x0.shape[0]
-        gen = torch.Generator(device="cpu").manual_seed(202612 + abs(hash(bname)) % 10000)
+        bucket_seed = 202612 + (zlib.crc32(bname.encode("utf-8")) % 10000)
+        gen = torch.Generator(device="cpu").manual_seed(bucket_seed)
         eps = torch.randn(x0.shape, generator=gen, dtype=torch.float32).to(device)
         t_val = torch.linspace(0.15, 0.85, steps=B, dtype=torch.float32).to(device)
         nh = null_h_1.expand(B, -1, -1)
@@ -549,7 +551,15 @@ def evaluate_wrapper(
     std_v = std_128.to(device).view(1, 1, 128).float()
 
     vis_modes = ("tags_only", "plain_only", "scene_only", "more_all", "wrong_scene")
-    col_labels = ("Tags Only [LESS]", "Plain English", "Scene Only", "Plain+Tags+Scene [MORE]", "Wrong Scene", "Real Ref")
+    col_labels = (
+        "Base (Plain, No Addon)",
+        "Tags Only [LESS]",
+        "Plain English",
+        "Scene Only",
+        "Plain+Tags+Scene [MORE]",
+        "Wrong Scene",
+        "Real Ref",
+    )
     l1_more_vs_plain: List[float] = []
     l1_more_vs_wrong: List[float] = []
     l1_scene_vs_plain: List[float] = []
@@ -569,12 +579,26 @@ def evaluate_wrapper(
         B = x0.shape[0]
         nh = null_h_1.expand(B, -1, -1)
         nm = null_m_1.expand(B, -1)
-        gen = torch.Generator(device="cpu").manual_seed(77700 + abs(hash(bname)) % 1000)
+        sheet_seed = 77700 + (zlib.crc32(bname.encode("utf-8")) % 1000)
+        gen = torch.Generator(device="cpu").manual_seed(sheet_seed)
         noise = torch.randn(x0.shape, generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
 
         cols_u8: List[torch.Tensor] = []
         mode_imgs: Dict[str, torch.Tensor] = {}
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(use_bf16 and device.type == "cuda")):
+            # Untouched base trunk on the exact same noise & plain English prompt (tri_scale=0, lora_scale=0)
+            base_tok = wrapper.cfg_sample(
+                noise, bucket.grid_h, bucket.grid_w,
+                cond=ph, uncond=nh, cond_valid_mask=pm, uncond_valid_mask=nm,
+                tri_batch=None, tri_scale=0.0, lora_scale=0.0,
+                steps=sample_steps, cfg_scale=cfg_scale,
+            )
+            base_denorm = base_tok.float() * std_v + mean_v
+            base_rect = unpatchify_rect_latents(base_denorm, bucket.grid_h, bucket.grid_w, channels=32, patch_size=2)
+            base_u8 = vae.decode_latents_uint8(base_rect.cpu(), batch_size=B)
+            cols_u8.append(base_u8)
+            mode_imgs["base_plain"] = base_u8
+
             for m in vis_modes:
                 m_tri, use_null_p = _make_mode_tri(tri, m)
                 c_in = nh if use_null_p else ph
