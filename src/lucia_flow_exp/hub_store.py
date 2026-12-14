@@ -20,7 +20,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -28,6 +28,8 @@ from safetensors.torch import load_file, save_file
 DEFAULT_HF_LORA_REPO = "AbstractPhil/lucia-diffusion-flow-loras"
 INDEX_START = "<!-- experiments index: start -->"
 INDEX_END = "<!-- experiments index: end -->"
+GALLERY_START = "<!-- visual gallery: start -->"
+GALLERY_END = "<!-- visual gallery: end -->"
 
 _T = TypeVar("_T")
 
@@ -121,6 +123,100 @@ def merge_index_readme(existing_readme: str, table_markdown: str) -> str:
     return existing_readme + sep + "## Experiments Index\n\n" + block + "\n"
 
 
+def merge_gallery_readme(existing_readme: str, gallery_markdown: str) -> str:
+    """Replace ONLY the region between `GALLERY_START` and `GALLERY_END`, preserving all manual prose."""
+    block = f"{GALLERY_START}\n{gallery_markdown.strip()}\n{GALLERY_END}"
+    if GALLERY_START in existing_readme and GALLERY_END in existing_readme:
+        pre, rest = existing_readme.split(GALLERY_START, 1)
+        _, post = rest.split(GALLERY_END, 1)
+        return pre + block + post
+    sep = "\n\n" if existing_readme and not existing_readme.endswith("\n\n") else ""
+    return existing_readme + sep + "## Visual Comparison Sheets\n\n" + block + "\n"
+
+
+def render_index_table_markdown(rows: Sequence[Dict[str, Any]]) -> str:
+    """Render the sorted Experiments Index Markdown table from `index.json` rows."""
+    lines = [
+        "| Model | Experiment | Step | Optimizer | Mode | Val v_MSE | Layer RMS (mean) | Notes |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        vmse = f"{float(r['val_v_mse']):.5f}" if r.get("val_v_mse") is not None else "—"
+        lrms = f"{float(r['layer_rms_mean']):.5f}" if r.get("layer_rms_mean") is not None else "—"
+        lines.append(
+            f"| `{r['model_slug']}` | `{r['experiment']}` | `{format_step_folder(r['step'])}` "
+            f"| `{r.get('optimizer', '—')}` | `{r.get('mode', '—')}` | `{vmse}` | `{lrms}` | {r.get('notes', '')} |"
+        )
+    return "\n".join(lines)
+
+
+def _sheet_sort_key(path_str: str) -> Tuple[int, str]:
+    name = Path(path_str).name.lower()
+    if "landscape" in name and "_s0." not in name:
+        return (0, name)
+    if "square" in name and "_s0." not in name:
+        return (1, name)
+    if "portrait" in name and "tall" not in name and "_s0." not in name:
+        return (2, name)
+    if "tall_portrait" in name and "_s0." not in name:
+        return (3, name)
+    if "wide" in name and "ultra" not in name and "_s0." not in name:
+        return (4, name)
+    if "ultrawide" in name and "_s0." not in name:
+        return (5, name)
+    return (6, name)
+
+
+def render_visual_gallery_markdown(rows: Sequence[Dict[str, Any]]) -> str:
+    """Render embedded Hugging Face comparison sheets for the latest checkpoint of each experiment."""
+    latest_by_exp: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for r in rows:
+        sheets = r.get("sample_sheets") or []
+        if not sheets:
+            continue
+        k = (str(r.get("model_slug", "")), str(r.get("experiment", "")))
+        prev = latest_by_exp.get(k)
+        if prev is None or int(r.get("step", 0)) >= int(prev.get("step", 0)):
+            latest_by_exp[k] = r
+
+    if not latest_by_exp:
+        return "_No visual comparison sheets uploaded yet._"
+
+    lines: List[str] = [
+        "Every comparison grid uses **identical initial noise** and `CFG=5.0` across 6 columns on held-out unseen validation photos:",
+        "**`Tags Only [LESS]` | `Plain English` | `Scene Only` (primary text set to null) | `Plain+Tags+Scene [MORE]` | `Wrong Scene` (causal swap) | `Real Ref`**.",
+        "",
+    ]
+
+    for (_, exp), r in sorted(latest_by_exp.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        step_str = format_step_folder(int(r["step"]))
+        vmse = f"{float(r['val_v_mse']):.5f}" if r.get("val_v_mse") is not None else "—"
+        lrms = f"{float(r['layer_rms_mean']):.5f}" if r.get("layer_rms_mean") is not None else "—"
+        notes = str(r.get("notes", "")).strip()
+        sheets = sorted([str(s).lstrip("/") for s in r.get("sample_sheets", [])], key=_sheet_sort_key)
+        lines.append(f"### `{exp}` (`{step_str}` · `{r.get('optimizer', '—')}` · `Val v_MSE={vmse}` · `L_rms={lrms}`)")
+        if notes:
+            lines.append(f"_{notes}_")
+        lines.append("")
+        primary = sheets[0]
+        p_label = Path(primary).stem.replace("_", " ")
+        lines.append(f"![{exp} {step_str} — {p_label}]({primary})")
+        lines.append("")
+        if len(sheets) > 1:
+            lines.append(f"<details><summary>View all {len(sheets)} aspect-bucket & scale sheets for <code>{exp}</code> ({step_str})</summary>")
+            lines.append("")
+            for sp in sheets[1:]:
+                s_label = Path(sp).stem.replace("_", " ")
+                lines.append(f"**{s_label}**")
+                lines.append("")
+                lines.append(f"![{exp} {step_str} — {s_label}]({sp})")
+                lines.append("")
+            lines.append("</details>")
+            lines.append("")
+
+    return "\n".join(lines).strip()
+
+
 def _with_hub_retries(fn: Callable[[], _T], *, what: str, max_tries: int = 6) -> _T:
     delay = 10.0
     for attempt in range(1, max_tries + 1):
@@ -153,14 +249,15 @@ def upload_adapter_checkpoint(
     repo_id: str = DEFAULT_HF_LORA_REPO,
     index_row: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Upload one checkpoint bundle to `repo_id/<model_slug>/<experiment>/step_<NNNNNN>/` and refresh README index."""
+    """Upload one checkpoint bundle to `repo_id/<model_slug>/<experiment>/step_<NNNNNN>/` and refresh README index & gallery."""
     from huggingface_hub import HfApi, hf_hub_download
 
     api = HfApi()
     remote_dir = build_remote_path(model_slug, experiment, step)
+    local_p = Path(local_dir)
     _with_hub_retries(
         lambda: api.upload_folder(
-            folder_path=str(local_dir),
+            folder_path=str(local_p),
             path_in_repo=remote_dir,
             repo_id=repo_id,
             repo_type="model",
@@ -170,7 +267,14 @@ def upload_adapter_checkpoint(
     )
 
     if index_row is not None:
-        # Read/update central index.json and delimited README index cleanly
+        # Discover uploaded PNG sample sheets in local_dir/samples/
+        samples_dir = local_p / "samples"
+        rel_sheets: List[str] = []
+        if samples_dir.is_dir():
+            for png in sorted(samples_dir.glob("*.png")):
+                rel_sheets.append(f"{remote_dir}/samples/{png.name}")
+
+        # Read/update central index.json and delimited README index + visual gallery cleanly
         rows: List[Dict[str, Any]] = []
         try:
             idx_p = hf_hub_download(repo_id, "index.json", repo_type="model")
@@ -180,29 +284,20 @@ def upload_adapter_checkpoint(
 
         key = (str(model_slug), str(experiment), int(step))
         rows = [r for r in rows if (str(r.get("model_slug")), str(r.get("experiment")), int(r.get("step", -1))) != key]
-        rows.append(
-            {
-                "model_slug": str(model_slug),
-                "experiment": str(experiment),
-                "step": int(step),
-                "path": remote_dir,
-                **index_row,
-            }
-        )
+        row_entry = {
+            "model_slug": str(model_slug),
+            "experiment": str(experiment),
+            "step": int(step),
+            "path": remote_dir,
+            **index_row,
+        }
+        if rel_sheets:
+            row_entry["sample_sheets"] = rel_sheets
+        rows.append(row_entry)
         rows.sort(key=lambda r: (str(r["model_slug"]), str(r["experiment"]), int(r["step"])))
 
-        lines = [
-            "| Model | Experiment | Step | Optimizer | Mode | Val v_MSE | Layer RMS (mean) | Notes |",
-            "|---|---|---|---|---|---|---|---|",
-        ]
-        for r in rows:
-            vmse = f"{float(r['val_v_mse']):.5f}" if r.get("val_v_mse") is not None else "—"
-            lrms = f"{float(r['layer_rms_mean']):.5f}" if r.get("layer_rms_mean") is not None else "—"
-            lines.append(
-                f"| `{r['model_slug']}` | `{r['experiment']}` | `{format_step_folder(r['step'])}` "
-                f"| `{r.get('optimizer', '—')}` | `{r.get('mode', '—')}` | `{vmse}` | `{lrms}` | {r.get('notes', '')} |"
-            )
-        table_md = "\n".join(lines)
+        table_md = render_index_table_markdown(rows)
+        gallery_md = render_visual_gallery_markdown(rows)
 
         try:
             rm_p = hf_hub_download(repo_id, "README.md", repo_type="model")
@@ -210,6 +305,7 @@ def upload_adapter_checkpoint(
         except Exception:
             existing_rm = "# Lucia Diffusion Flow — Experimental LoRAs & Scene Adapters\n"
         new_rm = merge_index_readme(existing_rm, table_md)
+        new_rm = merge_gallery_readme(new_rm, gallery_md)
 
         _with_hub_retries(
             lambda: api.upload_file(
@@ -227,9 +323,56 @@ def upload_adapter_checkpoint(
                 path_in_repo="README.md",
                 repo_id=repo_id,
                 repo_type="model",
-                commit_message=f"Update experiments index for {remote_dir}",
+                commit_message=f"Update experiments index & visual gallery for {remote_dir}",
             ),
             what="upload README.md",
         )
 
     return f"https://huggingface.co/{repo_id}/tree/main/{remote_dir}"
+
+
+def refresh_hub_gallery(repo_id: str = DEFAULT_HF_LORA_REPO) -> int:
+    """Scan existing repo `index.json` + `samples/*.png` files and refresh README index & visual gallery in place."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    repo_files = set(api.list_repo_files(repo_id=repo_id, repo_type="model"))
+    idx_p = hf_hub_download(repo_id, "index.json", repo_type="model")
+    rows: List[Dict[str, Any]] = json.loads(Path(idx_p).read_text(encoding="utf-8"))
+
+    for r in rows:
+        prefix = f"{str(r['path']).rstrip('/')}/samples/"
+        found = sorted([f for f in repo_files if f.startswith(prefix) and f.endswith(".png")], key=_sheet_sort_key)
+        if found:
+            r["sample_sheets"] = found
+
+    rows.sort(key=lambda r: (str(r["model_slug"]), str(r["experiment"]), int(r["step"])))
+    table_md = render_index_table_markdown(rows)
+    gallery_md = render_visual_gallery_markdown(rows)
+
+    rm_p = hf_hub_download(repo_id, "README.md", repo_type="model")
+    existing_rm = Path(rm_p).read_text(encoding="utf-8")
+    new_rm = merge_index_readme(existing_rm, table_md)
+    new_rm = merge_gallery_readme(new_rm, gallery_md)
+
+    _with_hub_retries(
+        lambda: api.upload_file(
+            path_or_fileobj=(json.dumps(rows, indent=2) + "\n").encode("utf-8"),
+            path_in_repo="index.json",
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message="Sync sample_sheets into index.json",
+        ),
+        what="refresh index.json",
+    )
+    _with_hub_retries(
+        lambda: api.upload_file(
+            path_or_fileobj=new_rm.encode("utf-8"),
+            path_in_repo="README.md",
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message="Embed visual comparison sheets on model card",
+        ),
+        what="refresh README.md gallery",
+    )
+    return sum(len(r.get("sample_sheets") or []) for r in rows)

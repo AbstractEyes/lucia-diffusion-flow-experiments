@@ -77,6 +77,7 @@ from lucia_flow_exp.caption_9b import load_mega_liminal_clean_rows
 from lucia_flow_exp.hub_store import (
     DEFAULT_HF_LORA_REPO,
     format_step_folder,
+    load_adapter_bundle,
     save_adapter_bundle,
     upload_adapter_checkpoint,
 )
@@ -412,6 +413,33 @@ def _make_mode_tri(tri: TriStreamBatch, mode: str) -> Tuple[TriStreamBatch, bool
     raise ValueError(f"Unknown eval mode {mode!r}")
 
 
+def _load_init_adapter_bundle(
+    init_dir: str,
+    init_hf: str,
+    *,
+    cache_root: Path,
+) -> Tuple[Optional[Dict[str, torch.Tensor]], Optional[Dict[str, Any]], str]:
+    """Load an optional Stage-A adapter bundle from local disk or `repo_id::subpath` on Hugging Face."""
+    if init_dir:
+        state, cfg = load_adapter_bundle(Path(init_dir), verify_sha=True)
+        return state, cfg, str(init_dir)
+    if init_hf:
+        if "::" not in init_hf:
+            raise ValueError(f"--init-adapter-hf must be '<repo_id>::<subpath>', got {init_hf!r}")
+        repo_id, subpath = init_hf.split("::", 1)
+        subpath = subpath.strip().strip("/")
+        from huggingface_hub import hf_hub_download
+
+        dst = cache_root / subpath.replace("/", "__")
+        dst.mkdir(parents=True, exist_ok=True)
+        for fname in ("adapter_config.json", "adapter_weights.safetensors"):
+            dl = hf_hub_download(repo_id=repo_id.strip(), filename=f"{subpath}/{fname}", repo_type="model")
+            shutil.copyfile(dl, dst / fname)
+        state, cfg = load_adapter_bundle(dst, verify_sha=True)
+        return state, cfg, f"{repo_id.strip()}/{subpath}"
+    return None, None, ""
+
+
 @torch.no_grad()
 def evaluate_wrapper(
     wrapper: UnifiedTriStreamDiTWrapper,
@@ -427,9 +455,10 @@ def evaluate_wrapper(
     cfg_scale: float = 5.0,
     sample_steps: int = 25,
     render_visuals: bool = True,
-    max_val_visuals: int = 6,
+    rows_per_bucket: int = 4,
+    wise_ft_visual_scales: Sequence[float] = (),
 ) -> Dict[str, Any]:
-    """Evaluate 6-mode causal Val v_MSE, WiSE-FT scale sweep (0.0/0.5/1.0), and labeled visual sheets."""
+    """Evaluate 6-mode causal Val v_MSE, WiSE-FT scale sweeps, and labeled visual sheets across ALL aspect buckets."""
     wrapper.eval()
     dtype = torch.bfloat16 if (use_bf16 and device.type == "cuda") else torch.float32
     null_h_1 = cache["null_h"].to(device=device, dtype=dtype).unsqueeze(0)
@@ -443,6 +472,8 @@ def evaluate_wrapper(
     modes = ("tags_only", "plain_only", "scene_only", "more_all", "wrong_scene", "uncond")
     mode_losses: Dict[str, List[float]] = {m: [] for m in modes}
     scale_losses: Dict[str, List[float]] = {"0.0": [], "0.5": [], "1.0": []}
+    lora_only_scale_losses: Dict[str, List[float]] = {"0.0": [], "0.5": [], "1.0": []}
+    has_both = bool(wrapper.enable_tri_stream and wrapper.lora_rank > 0)
 
     # Fixed deterministic noise & timesteps per bucket so every arm & step is scored identically
     for bname, idxs in sorted(by_b.items()):
@@ -468,7 +499,7 @@ def evaluate_wrapper(
                 )
                 mode_losses[m].append(float(out["v_loss"].item()))
 
-            # WiSE-FT scale sweep on `more_all` (also tests s=0.0 base parity!)
+            # Joint WiSE-FT scale sweep on `more_all` (also verifies s=0.0 base parity!)
             for sk in ("0.0", "0.5", "1.0"):
                 sc = float(sk)
                 out_s = wrapper.rectified_flow_loss(
@@ -480,11 +511,28 @@ def evaluate_wrapper(
                 )
                 scale_losses[sk].append(float(out_s["v_loss"].item()))
 
+            # Stage-B diagnostic: keep tri_scale=1.0 locked and sweep ONLY trunk lora_scale!
+            if has_both:
+                for sk in ("0.0", "0.5", "1.0"):
+                    sc = float(sk)
+                    out_ls = wrapper.rectified_flow_loss(
+                        x0, bucket.grid_h, bucket.grid_w,
+                        cond=ph, cond_valid_mask=pm,
+                        tri_batch=tri,
+                        tri_scale=1.0, lora_scale=sc,
+                        t=t_val, noise=eps, grad_weight=0.0, x0_weight=0.0,
+                    )
+                    lora_only_scale_losses[sk].append(float(out_ls["v_loss"].item()))
+
     val_metrics: Dict[str, Any] = {
         "val_v_mse_by_mode": {m: round(float(np.mean(vs)), 5) for m, vs in mode_losses.items() if vs},
         "wise_ft_v_mse_by_scale": {sk: round(float(np.mean(vs)), 5) for sk, vs in scale_losses.items() if vs},
         "weight_telemetry": wrapper.weight_telemetry(),
     }
+    if has_both:
+        val_metrics["lora_only_wise_ft_v_mse_by_scale"] = {
+            sk: round(float(np.mean(vs)), 5) for sk, vs in lora_only_scale_losses.items() if vs
+        }
     vm = val_metrics["val_v_mse_by_mode"]
     if "more_all" in vm and "wrong_scene" in vm:
         val_metrics["causal_scene_gap_wrong_minus_more"] = round(vm["wrong_scene"] - vm["more_all"], 5)
@@ -494,7 +542,7 @@ def evaluate_wrapper(
     if not render_visuals:
         return val_metrics
 
-    # Render labeled multi-aspect 6-column comparison sheets on held-out val images
+    # Render labeled multi-aspect 6-column comparison sheets across EVERY aspect bucket with >= 2 val images
     out_samples_dir.mkdir(parents=True, exist_ok=True)
     vae = Flux2VAEWrapper(device=device)
     mean_v = mean_128.to(device).view(1, 1, 128).float()
@@ -505,16 +553,17 @@ def evaluate_wrapper(
     l1_more_vs_plain: List[float] = []
     l1_more_vs_wrong: List[float] = []
     l1_scene_vs_plain: List[float] = []
+    l1_by_bucket: Dict[str, Dict[str, float]] = {}
     sheet_paths: List[str] = []
 
-    rendered_total = 0
-    for bname, idxs in sorted(by_b.items()):
-        if rendered_total >= max_val_visuals:
-            break
-        take = idxs[: min(len(idxs), max(2, max_val_visuals - rendered_total))]
-        if len(take) < 2:
-            # Need >= 2 rows so roll(1) produces a distinct wrong scene!
-            continue
+    def _render_bucket_sheet(
+        bname: str,
+        take: List[int],
+        *,
+        tri_sc: float = 1.0,
+        lora_sc: float = 1.0,
+        suffix: str = "",
+    ) -> Tuple[str, float, float, float]:
         bucket = BUCKET_BY_NAME[bname]
         x0, ph, pm, tri = _slice_tri_batch(cache, take, device, dtype)
         B = x0.shape[0]
@@ -533,7 +582,7 @@ def evaluate_wrapper(
                 tok_out = wrapper.cfg_sample(
                     noise, bucket.grid_h, bucket.grid_w,
                     cond=c_in, uncond=nh, cond_valid_mask=cm_in, uncond_valid_mask=nm,
-                    tri_batch=m_tri, tri_scale=1.0, lora_scale=1.0,
+                    tri_batch=m_tri, tri_scale=tri_sc, lora_scale=lora_sc,
                     steps=sample_steps, cfg_scale=cfg_scale,
                 )
                 denorm = tok_out.float() * std_v + mean_v
@@ -542,32 +591,59 @@ def evaluate_wrapper(
                 cols_u8.append(u8)
                 mode_imgs[m] = u8
 
-        # Real ref decoded from ground-truth normalized latents
         ref_denorm = x0.float() * std_v + mean_v
         ref_rect = unpatchify_rect_latents(ref_denorm, bucket.grid_h, bucket.grid_w, channels=32, patch_size=2)
         cols_u8.append(vae.decode_latents_uint8(ref_rect.cpu(), batch_size=B))
 
-        l1_more_vs_plain.append(float((mode_imgs["more_all"].float() - mode_imgs["plain_only"].float()).abs().mean().item()))
-        l1_more_vs_wrong.append(float((mode_imgs["more_all"].float() - mode_imgs["wrong_scene"].float()).abs().mean().item()))
-        l1_scene_vs_plain.append(float((mode_imgs["scene_only"].float() - mode_imgs["plain_only"].float()).abs().mean().item()))
+        d_mp = float((mode_imgs["more_all"].float() - mode_imgs["plain_only"].float()).abs().mean().item())
+        d_mw = float((mode_imgs["more_all"].float() - mode_imgs["wrong_scene"].float()).abs().mean().item())
+        d_sp = float((mode_imgs["scene_only"].float() - mode_imgs["plain_only"].float()).abs().mean().item())
 
-        sheet_p = out_samples_dir / f"val_{bname}_{bucket.width}x{bucket.height}.png"
+        sheet_p = out_samples_dir / f"val_{bname}_{bucket.width}x{bucket.height}{suffix}.png"
         row_lbls = [f"{cache['classes'][i][:12]} #{i}" for i in take]
+        sc_note = f" | scale={tri_sc:.2f}/{lora_sc:.2f}" if suffix else ""
         save_labeled_comparison_grid(
             None,
             sheet_p,
             col_labels,
             columns=cols_u8,
             row_labels=row_lbls,
-            title=f"{run_title} | {bname} ({bucket.width}x{bucket.height}) | CFG={cfg_scale}",
+            title=f"{run_title} | {bname} ({bucket.width}x{bucket.height}){sc_note} | CFG={cfg_scale}",
         )
-        sheet_paths.append(str(sheet_p))
-        rendered_total += B
+        return str(sheet_p), d_mp, d_mw, d_sp
+
+    for bname, idxs in sorted(by_b.items()):
+        take = idxs[: min(len(idxs), max(2, int(rows_per_bucket)))]
+        if len(take) < 2:
+            continue
+        sp, d_mp, d_mw, d_sp = _render_bucket_sheet(bname, take, tri_sc=1.0, lora_sc=1.0)
+        sheet_paths.append(sp)
+        l1_more_vs_plain.append(d_mp)
+        l1_more_vs_wrong.append(d_mw)
+        l1_scene_vs_plain.append(d_sp)
+        l1_by_bucket[bname] = {
+            "n_rows": len(take),
+            "more_vs_plain": round(d_mp, 2),
+            "more_vs_wrong": round(d_mw, 2),
+            "scene_vs_plain": round(d_sp, 2),
+        }
+
+        # Optional WiSE-FT visual scale comparison sheets on the primary `landscape` bucket
+        if bname == "landscape" and wise_ft_visual_scales:
+            for sc in wise_ft_visual_scales:
+                sc_f = float(sc)
+                if abs(sc_f - 1.0) < 1e-4 or sc_f <= 0.0:
+                    continue
+                sp_s, _, _, _ = _render_bucket_sheet(
+                    bname, take, tri_sc=sc_f, lora_sc=sc_f, suffix=f"_s{sc_f:.2f}"
+                )
+                sheet_paths.append(sp_s)
 
     vae.unload()
     val_metrics["pixel_l1_more_vs_plain"] = round(float(np.mean(l1_more_vs_plain)), 2) if l1_more_vs_plain else 0.0
     val_metrics["pixel_l1_more_vs_wrong_scene"] = round(float(np.mean(l1_more_vs_wrong)), 2) if l1_more_vs_wrong else 0.0
     val_metrics["pixel_l1_scene_only_vs_plain"] = round(float(np.mean(l1_scene_vs_plain)), 2) if l1_scene_vs_plain else 0.0
+    val_metrics["pixel_l1_by_bucket"] = l1_by_bucket
     val_metrics["sample_sheets"] = sheet_paths
     return val_metrics
 
@@ -583,18 +659,26 @@ def run_one_arm(
     std_128: torch.Tensor,
     device: torch.device,
 ) -> Dict[str, Any]:
-    """Train & evaluate one complete arm (`adam` or `muon`) from a bit-identical seeded start."""
+    """Train & evaluate one complete arm from a bit-identical seeded start (Stage A or Two-Stage Stage B)."""
     mode_tag = f"tristream_all16_lora_r{args.lora_rank}" if args.lora_rank > 0 else "tristream_all16"
     if not args.enable_tri_stream:
         mode_tag = f"lora_r{args.lora_rank}_only"
-    exp_name = f"{args.experiment_prefix}_{mode_tag}_{optimizer_kind}"
+    if args.init_adapter_dir or args.init_adapter_hf:
+        mode_tag = f"stage2_{mode_tag}"
+    suffix = f"_{args.experiment_suffix.strip().strip('_')}" if args.experiment_suffix.strip() else ""
+    exp_name = f"{args.experiment_prefix}_{mode_tag}_{optimizer_kind}{suffix}"
     if args.smoke:
         exp_name = f"smoke_{exp_name}"
     run_dir = Path(args.out_dir) / exp_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n==================================================================", flush=True)
-    print(f"[ARM] {exp_name} | opt={optimizer_kind} | lora_r={args.lora_rank} | tri={args.enable_tri_stream}", flush=True)
+    print(
+        f"[ARM] {exp_name} | opt={optimizer_kind} | lora_r={args.lora_rank} | "
+        f"lora_alpha={args.lora_alpha or args.lora_rank} | tri={args.enable_tri_stream} | "
+        f"freeze_scene={args.freeze_scene_branch}",
+        flush=True,
+    )
     print(f"==================================================================", flush=True)
 
     use_bf16 = bool(args.bf16 and device.type == "cuda")
@@ -619,9 +703,31 @@ def run_one_arm(
     ).to(device)
     wrapper.gradient_checkpointing = bool(args.grad_ckpt)
 
+    # Optional Stage-A warm-start (Two-Stage Scene-First!)
+    init_state, init_cfg, init_source = _load_init_adapter_bundle(
+        args.init_adapter_dir, args.init_adapter_hf, cache_root=Path(args.out_dir) / "_init_adapters"
+    )
+    if init_state is not None:
+        missing, unexpected = wrapper.load_adapter_state_dict(init_state, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected tensors in Stage-A init bundle {init_source}: {unexpected[:5]}")
+        # Every non-LoRA missing key is an error if tri-stream is enabled
+        bad_missing = [k for k in missing if not k.startswith("dit_lora.")]
+        if bad_missing:
+            raise RuntimeError(f"Missing non-LoRA keys from Stage-A init bundle {init_source}: {bad_missing[:5]}")
+        print(
+            f"[STAGE-B INIT] Loaded {len(init_state)} Stage-A tensors from {init_source} "
+            f"(fresh zero-born dit_lora keys={len(missing)})",
+            flush=True,
+        )
+    if args.freeze_scene_branch:
+        wrapper.set_tri_stream_trainable(False)
+        print("[STAGE-B] Frozen tri-stream scene connector & all-16-layer cross-attention (training LoRA only).", flush=True)
+
     # Keep trainable adapter/LoRA weights strictly in fp32!
+    trainable_named = wrapper.adapter_named_parameters(trainable_only=True)
     opt = build_scene_optimizer(
-        wrapper.adapter_named_parameters(),
+        trainable_named,
         kind=optimizer_kind,
         lr=args.lr,
         muon_lr=args.muon_lr if args.muon_lr > 0 else None,
@@ -630,7 +736,7 @@ def run_one_arm(
     )
     print(f"[OPT] {json.dumps(opt.summary())}", flush=True)
 
-    # Step-0 birth parity check (s=0.0 must match bare trunk bit-exact!)
+    # Step-0 parity checks (s=0.0 MUST match bare trunk bit-exact!)
     dtype = torch.bfloat16 if use_bf16 else torch.float32
     probe_idx = list(val_indices[:2])
     pb_name = cache["buckets"][probe_idx[0]]
@@ -642,9 +748,10 @@ def run_one_arm(
         v_bare, _ = wrapper.base_dit(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, find_enabled=False, scene_fusion_scale=0.0)
         wrapper.set_lora_scale(1.0)
         v_off = wrapper(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, tri_batch=None, tri_scale=0.0, lora_scale=0.0)
+        v_stage_a = wrapper(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, tri_batch=ptri, tri_scale=1.0, lora_scale=0.0)
         v_on0 = wrapper(px0, pt_val, pb.grid_h, pb.grid_w, cond=pph, cond_valid_mask=ppm, tri_batch=ptri, tri_scale=1.0, lora_scale=1.0)
         bare_delta = float((v_off - v_bare).abs().max().item())
-        birth_delta = float((v_off - v_on0).abs().max().item())
+        birth_delta = float((v_stage_a - v_on0).abs().max().item()) if init_state is not None else float((v_off - v_on0).abs().max().item())
     print(f"[PARITY] Step-0 bare_delta={bare_delta:.3e} | birth_delta={birth_delta:.3e}", flush=True)
     if bare_delta > 1e-5 or birth_delta > 1e-6:
         raise RuntimeError(f"Parity violation: bare_delta={bare_delta}, birth_delta={birth_delta}")
@@ -657,11 +764,13 @@ def run_one_arm(
 
     null_h_1 = cache["null_h"].to(device=device, dtype=dtype).unsqueeze(0)
     null_m_1 = cache["null_m"].to(device=device, dtype=torch.bool).unsqueeze(0)
+    wise_vis_scales = [float(x) for x in args.wise_ft_visual_scales.split(",") if x.strip()]
 
     t0 = time.perf_counter()
     running_v = 0.0
     n_log = 0
     history: List[Dict[str, Any]] = []
+    trainable_params = [p for _, p in trainable_named]
 
     for step in range(1, args.steps + 1):
         wrapper.train()
@@ -694,7 +803,7 @@ def run_one_arm(
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite loss at step {step}: {loss.item()}")
         loss.backward()
-        torch.nn.utils.clip_grad_norm_([p for _, p in wrapper.adapter_named_parameters()], max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
         opt.step()
 
         running_v += float(losses["v_loss"].item())
@@ -729,7 +838,8 @@ def run_one_arm(
                 cfg_scale=args.cfg_scale,
                 sample_steps=args.sample_steps if not args.smoke else 8,
                 render_visuals=True,
-                max_val_visuals=4 if args.smoke else 8,
+                rows_per_bucket=2 if args.smoke else int(args.rows_per_bucket),
+                wise_ft_visual_scales=wise_vis_scales if is_final and not args.smoke else (),
             )
             fp_after = wrapper.trunk_fingerprint()
             if fp_after != fp_before:
@@ -743,6 +853,8 @@ def run_one_arm(
                 "total_steps": args.steps,
                 "seed": args.seed,
                 "base_repo": args.base_repo,
+                "init_adapter_source": init_source,
+                "freeze_scene_branch": bool(args.freeze_scene_branch),
                 "trunk_fingerprint_verified": True,
                 "birth_delta": birth_delta,
                 "optimizer_summary": opt.summary(),
@@ -750,18 +862,30 @@ def run_one_arm(
                 "history_tail": history[-10:],
             }
             cfg = wrapper.adapter_config(base_model_id=args.base_repo)
-            cfg.update({"model_slug": args.model_slug, "experiment": exp_name, "step": step, "optimizer": optimizer_kind})
+            cfg.update(
+                {
+                    "model_slug": args.model_slug,
+                    "experiment": exp_name,
+                    "step": step,
+                    "optimizer": optimizer_kind,
+                    "init_adapter_source": init_source,
+                    "freeze_scene_branch": bool(args.freeze_scene_branch),
+                }
+            )
             bundle_info = save_adapter_bundle(step_dir, wrapper.extract_adapter_state_dict(), cfg, metrics)
             print(
                 f"  [SAVED] {step_dir} ({bundle_info['bytes']/(1024**2):.1f} MB) | "
                 f"val_more={ev['val_v_mse_by_mode'].get('more_all')} | "
                 f"val_scene_only={ev['val_v_mse_by_mode'].get('scene_only')} | "
                 f"val_wrong={ev['val_v_mse_by_mode'].get('wrong_scene')} | "
-                f"L1(more_vs_wrong)={ev.get('pixel_l1_more_vs_wrong_scene')}",
+                f"L1(more_vs_wrong)={ev.get('pixel_l1_more_vs_wrong_scene')} | "
+                f"sheets={len(ev.get('sample_sheets', []))}",
                 flush=True,
             )
 
             if args.push_hf_repo and (not args.smoke):
+                wf = ev.get("wise_ft_v_mse_by_scale", {})
+                wf_note = f", WiSE={wf.get('0.5', 0):.5f}/{wf.get('1.0', 0):.5f}" if "0.5" in wf else ""
                 url = upload_adapter_checkpoint(
                     step_dir,
                     model_slug=args.model_slug,
@@ -774,8 +898,8 @@ def run_one_arm(
                         "val_v_mse": ev["val_v_mse_by_mode"].get("more_all"),
                         "layer_rms_mean": ev["weight_telemetry"].get("layer_rms_mean"),
                         "notes": (
-                            f"scene_gap={ev.get('causal_scene_gap_wrong_minus_more', 0.0):+.4f}, "
-                            f"L1_wrong={ev.get('pixel_l1_more_vs_wrong_scene', 0.0):.1f}"
+                            f"L1_wrong={ev.get('pixel_l1_more_vs_wrong_scene', 0.0):.1f}, "
+                            f"L1_scene={ev.get('pixel_l1_scene_only_vs_plain', 0.0):.1f}{wf_note}"
                         ),
                     },
                 )
@@ -792,10 +916,11 @@ def run_one_arm(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Multi-aspect mega-liminal all-16-layer tri-stream + DiT LoRA Adam vs Muon ablation.")
+    ap = argparse.ArgumentParser(description="Multi-aspect mega-liminal all-16-layer tri-stream + DiT LoRA ablation.")
     ap.add_argument("--base-repo", default="AbstractPhil/unified-flow-dit-base-coco512-lucia-2b-c007")
     ap.add_argument("--model-slug", default="unified-flow-dit-v1-280m")
     ap.add_argument("--experiment-prefix", default="mega_liminal")
+    ap.add_argument("--experiment-suffix", default="", help="Optional suffix appended to experiment name (e.g. lr5e4).")
     ap.add_argument("--mega-repo", default="AbstractPhil/mega-liminal")
     ap.add_argument("--captions-jsonl", default="/workspace/datasets/mega_liminal_lucia9b/captions_lucia9b.jsonl")
     ap.add_argument("--local-raw-dir", default="/content/mega_liminal_raw")
@@ -803,7 +928,7 @@ def main() -> None:
     ap.add_argument("--volume-cache-dir", default="/workspace/datasets/mega_liminal_lucia9b")
     ap.add_argument("--out-dir", default="/content/runs/liminal_ablation")
     ap.add_argument("--push-hf-repo", default="")
-    ap.add_argument("--optimizers", default="adam,muon", help="Comma-separated list: adam,muon")
+    ap.add_argument("--optimizers", default="adam,muon", help="Comma-separated: adam,muon,muon_adam_readout,adamw")
     ap.add_argument("--enable-tri-stream", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--connector-layers", type=int, default=3)
     ap.add_argument("--connector-mlp-ratio", type=float, default=2.0)
@@ -811,6 +936,9 @@ def main() -> None:
     ap.add_argument("--lora-alpha", type=float, default=0.0, help="0 = alpha equal to rank.")
     ap.add_argument("--lora-dropout", type=float, default=0.0)
     ap.add_argument("--lora-include-find-attn", action="store_true")
+    ap.add_argument("--init-adapter-dir", default="", help="Local Stage-A bundle dir to warm-start Stage B.")
+    ap.add_argument("--init-adapter-hf", default="", help="HF Stage-A bundle '<repo_id>::<subpath>' to warm-start Stage B.")
+    ap.add_argument("--freeze-scene-branch", action="store_true", help="Freeze loaded Stage-A scene branch during Stage-B LoRA.")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--save-every", type=int, default=2000)
     ap.add_argument("--log-every", type=int, default=100)
@@ -824,12 +952,14 @@ def main() -> None:
     ap.add_argument("--x0-weight", type=float, default=0.10)
     ap.add_argument("--cfg-scale", type=float, default=5.0)
     ap.add_argument("--sample-steps", type=int, default=25)
+    ap.add_argument("--rows-per-bucket", type=int, default=4, help="Rows rendered per aspect bucket (renders ALL buckets >= 2 val items).")
+    ap.add_argument("--wise-ft-visual-scales", default="", help="Optional extra WiSE-FT scales to render on landscape (e.g. '0.6').")
     ap.add_argument("--val-count", type=int, default=48)
     ap.add_argument("--max-images", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=False)
-    ap.add_argument("--smoke", action="store_true", help="Fast live-GPU smoke gate (24 images, 20 steps, 2 optimizers).")
+    ap.add_argument("--smoke", action="store_true", help="Fast live-GPU smoke gate (24 images, 20 steps).")
     args = ap.parse_args()
 
     if args.smoke:
@@ -886,7 +1016,7 @@ def main() -> None:
             device=device,
         )
 
-    # Deterministic stratified split ensuring every bucket with >= 4 items puts >= 2 items in val
+    # Deterministic stratified split guaranteeing EVERY bucket with >= 4 items puts >= 2 items in val
     N = int(cache["num_items"])
     rng = np.random.default_rng(args.seed)
     by_b: Dict[str, List[int]] = {}
@@ -901,10 +1031,10 @@ def main() -> None:
     if len(val_set) < 2 and N >= 4:
         for idx in rng.permutation(N).tolist()[: min(max(2, args.val_count), N // 3)]:
             val_set.add(idx)
-    val_indices = sorted(val_set)[: max(2, args.val_count)]
-    val_set = set(val_indices)
+    val_indices = sorted(val_set)
     train_indices = [i for i in range(N) if i not in val_set]
-    print(f"[SPLIT] train={len(train_indices)} | val={len(val_indices)} across {len(by_b)} aspect buckets", flush=True)
+    val_bucket_counts = {b: sum(1 for i in val_indices if cache["buckets"][i] == b) for b in sorted(by_b.keys())}
+    print(f"[SPLIT] train={len(train_indices)} | val={len(val_indices)} across {len(by_b)} buckets: {val_bucket_counts}", flush=True)
 
     opt_kinds = [k.strip().lower() for k in args.optimizers.split(",") if k.strip()]
     summary: Dict[str, Any] = {}

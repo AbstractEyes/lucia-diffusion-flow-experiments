@@ -568,6 +568,16 @@ class UnifiedTriStreamDiTWrapper(nn.Module):
                 continue
             p.requires_grad_(bool(trainable))
 
+    def set_tri_stream_trainable(self, trainable: bool) -> None:
+        """Freeze or unfreeze the tri-stream connector & all-layer scene cross-attention (for Stage-B LoRA polish)."""
+        flag = bool(trainable)
+        if self.tri_connector is not None:
+            for p in self.tri_connector.parameters():
+                p.requires_grad_(flag)
+        if self.all_layer_scene_attn is not None:
+            for p in self.all_layer_scene_attn.parameters():
+                p.requires_grad_(flag)
+
     def set_lora_scale(self, scale: float) -> None:
         s = float(scale)
         for _, m in self._lora_modules:
@@ -576,23 +586,27 @@ class UnifiedTriStreamDiTWrapper(nn.Module):
     def trunk_fingerprint(self) -> str:
         return trunk_fingerprint(self.base_dit)
 
-    def adapter_named_parameters(self) -> List[Tuple[str, nn.Parameter]]:
-        """Return every trainable adapter parameter (`tri_connector`, `all_layer_scene_attn`, `dit_lora`)."""
+    def adapter_named_parameters(self, *, trainable_only: bool = False) -> List[Tuple[str, nn.Parameter]]:
+        """Return adapter parameters (`tri_connector`, `all_layer_scene_attn`, `dit_lora`)."""
         out: List[Tuple[str, nn.Parameter]] = []
         if self.tri_connector is not None:
             for n, p in self.tri_connector.named_parameters():
-                out.append((f"tri_connector.{n}", p))
+                if (not trainable_only) or p.requires_grad:
+                    out.append((f"tri_connector.{n}", p))
         if self.all_layer_scene_attn is not None:
             for n, p in self.all_layer_scene_attn.named_parameters():
-                out.append((f"all_layer_scene_attn.{n}", p))
+                if (not trainable_only) or p.requires_grad:
+                    out.append((f"all_layer_scene_attn.{n}", p))
         for prefix, m in self._lora_modules:
-            out.append((f"dit_lora.{prefix}.lora_A", m.lora_A))
-            out.append((f"dit_lora.{prefix}.lora_B", m.lora_B))
+            if (not trainable_only) or m.lora_A.requires_grad:
+                out.append((f"dit_lora.{prefix}.lora_A", m.lora_A))
+            if (not trainable_only) or m.lora_B.requires_grad:
+                out.append((f"dit_lora.{prefix}.lora_B", m.lora_B))
         return out
 
     def extract_adapter_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Extract ONLY adapter/LoRA tensors (compact real safetensors save without duplicating frozen trunk)."""
-        return {k: v.detach().cpu().contiguous() for k, v in self.adapter_named_parameters()}
+        """Extract ALL adapter/LoRA tensors (including frozen Stage-A weights for self-contained Stage-B bundles)."""
+        return {k: v.detach().cpu().contiguous() for k, v in self.adapter_named_parameters(trainable_only=False)}
 
     def load_adapter_state_dict(self, state: Dict[str, torch.Tensor], strict: bool = True) -> Tuple[List[str], List[str]]:
         """Load compact adapter/LoRA tensors back onto the matching wrapper."""

@@ -81,11 +81,23 @@ def cosine_lr_scale(step: int, total_steps: int, warmup_steps: int = 100, min_ra
     return float(min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
 
-def _is_muon_matrix(name: str, param: torch.Tensor) -> bool:
+def _is_readout_matrix(name: str) -> bool:
+    """True for residual write-back / readout matrices (`out_proj`, `lora_B`) that inject back into the trunk.
+
+    Per `claude-mind` F12 / `final_layer_direction.md`, keeping residual write-backs on Adam prevents
+    clip-blind Muon step inflation while interior 2D matrices enjoy Muon's even spectral distribution.
+    """
+    low = name.lower()
+    return low.endswith(".out_proj.weight") or low.endswith(".lora_b") or low == "lora_b"
+
+
+def _is_muon_matrix(name: str, param: torch.Tensor, *, exclude_readouts: bool = False) -> bool:
     if param.ndim != 2:
         return False
     low = name.lower()
     if any(k in low for k in ("embed", "emb", "codebook", "norm", "bias")):
+        return False
+    if exclude_readouts and _is_readout_matrix(name):
         return False
     return True
 
@@ -100,7 +112,7 @@ def build_scene_optimizer(
     muon_adjust_lr_fn: str = "match_rms_adamw",
     require_fp32: bool = True,
 ) -> DualOptimizer:
-    """Build a pure `adam` or `muon` (+ `adam` for 1D/emb) optimizer with explicit `weight_decay`."""
+    """Build `adam`, `adamw`, `muon` (all 2D on Muon), or `muon_adam_readout` (interior 2D on Muon, readouts/1D on Adam)."""
     kind_low = kind.strip().lower()
     trainable = [(n, p) for n, p in named_params if p.requires_grad]
     if not trainable:
@@ -124,15 +136,16 @@ def build_scene_optimizer(
         )
         return DualOptimizer([("adamw", opt, [float(lr)])])
 
-    if kind_low == "muon":
+    if kind_low in ("muon", "muon_adam_readout"):
         if not hasattr(torch.optim, "Muon"):
             raise RuntimeError(
                 f"torch.optim.Muon requires PyTorch with native Muon support (found torch {torch.__version__})."
             )
+        exclude_readouts = kind_low == "muon_adam_readout"
         muon_params: List[nn.Parameter] = []
         adam_params: List[nn.Parameter] = []
         for n, p in trainable:
-            if _is_muon_matrix(n, p):
+            if _is_muon_matrix(n, p, exclude_readouts=exclude_readouts):
                 muon_params.append(p)
             else:
                 adam_params.append(p)
@@ -162,7 +175,10 @@ def build_scene_optimizer(
                 weight_decay=float(weight_decay),
                 fused=use_fused,
             )
-            entries.append(("adam_aux", opt_a, [float(lr)]))
+            tag = "adam_readout_aux" if exclude_readouts else "adam_aux"
+            entries.append((tag, opt_a, [float(lr)]))
         return DualOptimizer(entries)
 
-    raise ValueError(f"Unsupported optimizer kind={kind!r}; choose from ('adam', 'muon', 'adamw').")
+    raise ValueError(
+        f"Unsupported optimizer kind={kind!r}; choose from ('adam', 'muon', 'muon_adam_readout', 'adamw')."
+    )

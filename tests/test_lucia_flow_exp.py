@@ -296,3 +296,99 @@ def test_caption_9b_helpers():
     assert "architecture" in rec["combined_tags"]
     assert "no humans" not in rec["combined_tags"]
     assert "quiet liminal stillness" in rec["lucia_scene_text"]
+
+
+def test_muon_adam_readout_split_and_stage_b_frozen_scene_warmstart(tmp_path: Path):
+    from lucia_flow_exp.hub_store import GALLERY_END, GALLERY_START, merge_gallery_readme, render_visual_gallery_markdown
+    from lucia_flow_exp.optim_ablation import _is_muon_matrix, _is_readout_matrix
+
+    torch.manual_seed(13)
+    dit_a = _tiny_dit(num_layers=4, hidden_dim=64, cond_dim=32, num_heads=4)
+    w_a = UnifiedTriStreamDiTWrapper(dit_a, connector_layers=2, mlp_ratio=2.0, freeze_base=True, enable_tri_stream=True, lora_rank=0, seed=42)
+
+    # Verify readout split: every out_proj.weight goes to Adam, interior 2D goes to Muon
+    named_a = w_a.adapter_named_parameters(trainable_only=True)
+    assert any(_is_readout_matrix(n) for n, _ in named_a)
+    for n, p in named_a:
+        if n.endswith(".out_proj.weight"):
+            assert _is_readout_matrix(n)
+            assert not _is_muon_matrix(n, p, exclude_readouts=True)
+
+    opt_a = build_scene_optimizer(named_a, kind="muon_adam_readout", lr=1e-2, muon_lr=1e-2, weight_decay=0.0, require_fp32=True)
+    summ_a = opt_a.summary()
+    assert "muon_2d" in summ_a and "adam_readout_aux" in summ_a
+
+    # Train Stage A for 2 steps so scene branch is active and non-zero
+    B, gh, gw = 2, 4, 4
+    x0 = torch.randn((B, gh * gw, 16))
+    t = torch.tensor([0.3, 0.7])
+    tri = _dummy_tri_batch(B=B, cond_dim=32, seed=21)
+    for _ in range(2):
+        opt_a.zero_grad()
+        loss = w_a.rectified_flow_loss(x0, gh, gw, cond=tri.plain_h, cond_valid_mask=tri.plain_m, tri_batch=tri, t=t, noise=torch.ones_like(x0) * 0.5)["loss"]
+        loss.backward()
+        opt_a.step()
+    assert w_a.weight_telemetry()["layer_rms_min"] > 0.0
+
+    # Save Stage-A bundle and warm-start Stage B (lora_rank=8, scene branch frozen!)
+    stage_a_dir = tmp_path / "stage_a"
+    save_adapter_bundle(stage_a_dir, w_a.extract_adapter_state_dict(), w_a.adapter_config(base_model_id="tiny"))
+    stage_a_state, _ = load_adapter_bundle(stage_a_dir, verify_sha=True)
+
+    dit_b = _tiny_dit(num_layers=4, hidden_dim=64, cond_dim=32, num_heads=4)
+    dit_b.load_state_dict(dit_a.state_dict())
+    fp0 = trunk_fingerprint(dit_b)
+    w_b = UnifiedTriStreamDiTWrapper(dit_b, connector_layers=2, mlp_ratio=2.0, freeze_base=True, enable_tri_stream=True, lora_rank=8, lora_alpha=4.0, seed=42)
+    missing, unexpected = w_b.load_adapter_state_dict(stage_a_state, strict=False)
+    assert not unexpected
+    assert all(k.startswith("dit_lora.") for k in missing)
+    w_b.set_tri_stream_trainable(False)
+
+    # Bit-exact Stage-B birth parity: lora=0 vs lora=1 must match Stage A identically at step 0
+    with torch.no_grad():
+        v_a = w_b(x0, t, gh, gw, cond=tri.plain_h, cond_valid_mask=tri.plain_m, tri_batch=tri, tri_scale=1.0, lora_scale=0.0)
+        v_b0 = w_b(x0, t, gh, gw, cond=tri.plain_h, cond_valid_mask=tri.plain_m, tri_batch=tri, tri_scale=1.0, lora_scale=1.0)
+    assert float((v_a - v_b0).abs().max().item()) == 0.0
+
+    # Stage B two-optimizer split routes lora_A -> Muon and lora_B -> Adam, leaving Stage-A scene untouched
+    trainable_b = w_b.adapter_named_parameters(trainable_only=True)
+    assert all(n.startswith("dit_lora.") for n, _ in trainable_b)
+    opt_b = build_scene_optimizer(trainable_b, kind="muon_adam_readout", lr=1e-2, muon_lr=1e-2, weight_decay=0.0, require_fp32=True)
+    summ_b = opt_b.summary()
+    assert summ_b["muon_2d"]["n_tensors"] == len(w_b._lora_modules)
+    assert summ_b["adam_readout_aux"]["n_tensors"] == len(w_b._lora_modules)
+
+    for _ in range(3):
+        opt_b.zero_grad()
+        loss = w_b.rectified_flow_loss(x0, gh, gw, cond=tri.plain_h, cond_valid_mask=tri.plain_m, tri_batch=tri, t=t, noise=torch.ones_like(x0) * 0.5)["loss"]
+        loss.backward()
+        opt_b.step()
+
+    assert w_b.trunk_fingerprint() == fp0
+    assert w_b.weight_telemetry()["lora_b_rms_mean"] > 0.0
+    # Every Stage-A scene tensor must remain byte-identical after Stage-B training!
+    after_b = w_b.extract_adapter_state_dict()
+    for k, v in stage_a_state.items():
+        assert torch.equal(after_b[k], v), f"Frozen Stage-A tensor mutated during Stage B: {k}"
+
+    # Visual gallery README auto-embedding preserves manual prose & adds collapsible multi-bucket sheets
+    rows = [
+        {
+            "model_slug": "m",
+            "experiment": "exp1",
+            "step": 4000,
+            "optimizer": "muon_adam_readout",
+            "val_v_mse": 0.821,
+            "layer_rms_mean": 0.015,
+            "notes": "L1_wrong=30.0",
+            "sample_sheets": [
+                "m/exp1/step_004000/samples/val_square_512x512.png",
+                "m/exp1/step_004000/samples/val_landscape_576x448.png",
+            ],
+        }
+    ]
+    gal = render_visual_gallery_markdown(rows)
+    assert "val_landscape_576x448.png" in gal and "<details>" in gal
+    rm = f"# Card\n\nManual intro.\n\n{GALLERY_START}\nold\n{GALLERY_END}\n\nFooter.\n"
+    out_rm = merge_gallery_readme(rm, gal)
+    assert "Manual intro." in out_rm and "Footer." in out_rm and "old" not in out_rm and "val_landscape_576x448.png" in out_rm
