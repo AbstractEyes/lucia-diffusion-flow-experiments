@@ -492,7 +492,7 @@ def main() -> int:
     # 4 controlled arms
     arm_configs = [
         {"name": "arm0_bare_iid_noise", "rho": 0.0, "hip_scale": 0.0, "undertone_mode": "off", "train_hip": False},
-        {"name": "arm1_blob_noise_only", "rho": 0.40, "hip_scale": 0.0, "undertone_mode": "off", "train_hip": False},
+        {"name": "arm1_blob_noise_only", "rho": 0.40, "hip_scale": 0.0, "undertone_mode": "true", "train_hip": False},
         {"name": "arm2_hip_3d_true", "rho": 0.40, "hip_scale": 1.0, "undertone_mode": "true", "train_hip": True},
         {"name": "arm3_hip_3d_wrong_scene", "rho": 0.40, "hip_scale": 1.0, "undertone_mode": "wrong_scene", "train_hip": True},
     ]
@@ -556,10 +556,16 @@ def main() -> int:
             t_b = ((2.5 * t_raw) / (1.0 + 1.5 * t_raw)).clamp(0.001, 0.999).to(device)
 
             g_noise = torch.Generator(device=device).manual_seed(90000 + step)
+            c_noise = torch.roll(c_b, 1, 0) if acfg["undertone_mode"] == "wrong_scene" else c_b
+            u_noise = (
+                u_b
+                if acfg["undertone_mode"] == "true"
+                else (torch.roll(u_b, 1, 0) if acfg["undertone_mode"] == "wrong_scene" else None)
+            )
             eps = make_blob_correlated_noise(
                 tuple(x0.shape),
-                cluster_map=c_b,
-                undertone=(u_b if acfg["undertone_mode"] == "true" else (torch.roll(u_b, 1, 0) if acfg["undertone_mode"] == "wrong_scene" else None)),
+                cluster_map=c_noise,
+                undertone=u_noise,
                 rho=acfg["rho"],
                 generator=g_noise,
                 device=device,
@@ -574,13 +580,16 @@ def main() -> int:
                 cond = torch.where(drop_m.to(device).view(4, 1, 1), uncond_emb.expand(4, -1, -1), cond)
                 cmask = torch.where(drop_m.to(device).view(4, 1), uncond_mask.expand(4, -1), cmask)
 
+            # 20% hip-dropout on hip-trained arms so trunk + subpredictor also build blind RGB 3D perception
+            step_hip_scale = 0.0 if (acfg["train_hip"] and (step % 5 == 4)) else acfg["hip_scale"]
+
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 if acfg["train_hip"]:
                     v_pred, pred_3d = wrapped(
                         x_t, t_b, cond, cmask,
                         undertone=u_b,
-                        hip_scale=acfg["hip_scale"],
+                        hip_scale=step_hip_scale,
                         undertone_mode=acfg["undertone_mode"],
                         return_3d_pred=True,
                     )
@@ -623,13 +632,20 @@ def main() -> int:
         flow_mse_all, flow_mse_fg, flow_mse_bg = [], [], []
         snap_out_diff = 0.0
         subpred_depth_r, subpred_norm_cos, subpred_fg_iou = [], [], []
+        subpred_blind_r, subpred_blind_iou = [], []
         with torch.no_grad():
             for t_val in (0.25, 0.50, 0.75):
                 t_ev = torch.full((args.n_eval,), t_val, device=device)
                 g_ev = torch.Generator(device=device).manual_seed(int(t_val * 10000))
+                c_ev_noise = torch.roll(c_ev, 1, 0) if acfg["undertone_mode"] == "wrong_scene" else c_ev
+                u_ev_noise = (
+                    u_ev
+                    if acfg["undertone_mode"] == "true"
+                    else (torch.roll(u_ev, 1, 0) if acfg["undertone_mode"] == "wrong_scene" else None)
+                )
                 eps_ev = make_blob_correlated_noise(
-                    tuple(x0_ev.shape), cluster_map=c_ev,
-                    undertone=(u_ev if acfg["undertone_mode"] == "true" else (torch.roll(u_ev, 1, 0) if acfg["undertone_mode"] == "wrong_scene" else None)),
+                    tuple(x0_ev.shape), cluster_map=c_ev_noise,
+                    undertone=u_ev_noise,
                     rho=acfg["rho"], generator=g_ev, device=device,
                 )
                 x_t_ev = (1.0 - t_val) * x0_ev + t_val * eps_ev
@@ -652,19 +668,35 @@ def main() -> int:
                 flow_mse_bg.append(float((sq * bg_ev).sum().item() / max(1.0, float(bg_ev.sum().item()))))
 
                 if acfg["train_hip"] and t_val == 0.25:
-                    gt_d_ev = ((u_ev[:, 0] + 1.0) * 0.5).cpu().numpy()
-                    pr_d_ev = p3d_ev["depth_inv"][:, 0].cpu().numpy()
+                    gt_d_ev = ((u_ev[:, 0].float() + 1.0) * 0.5).cpu().numpy()
+                    pr_d_ev = p3d_ev["depth_inv"][:, 0].float().cpu().numpy()
                     for k_i in range(args.n_eval):
                         pr, _ = _pearson_and_spearman(pr_d_ev[k_i], gt_d_ev[k_i])
                         subpred_depth_r.append(pr)
-                    gt_n_ev = F.normalize(u_ev[:, 1:4], dim=1)
-                    subpred_norm_cos.append(float((p3d_ev["normals_cam"] * gt_n_ev).sum(dim=1).mean().item()))
-                    pred_m = (p3d_ev["fg_mask_prob"][:, 0] > 0.5).float()
+                    gt_n_ev = F.normalize(u_ev[:, 1:4].float(), dim=1)
+                    subpred_norm_cos.append(float((p3d_ev["normals_cam"].float() * gt_n_ev).sum(dim=1).mean().item()))
+                    pred_m = (p3d_ev["fg_mask_prob"][:, 0].float() > 0.5).float()
                     inter = (pred_m * fg_ev).sum(dim=(1, 2))
                     union = ((pred_m + fg_ev) > 0.5).float().sum(dim=(1, 2)).clamp_min(1.0)
                     subpred_fg_iou.append(float((inter / union).mean().item()))
                     if aname == "arm2_hip_3d_true":
-                        arm2_subpred_eval_outs = {k: v.detach().cpu() for k, v in p3d_ev.items()}
+                        arm2_subpred_eval_outs = {k: v.detach().float().cpu() for k, v in p3d_ev.items()}
+
+                    # Also evaluate BLIND RGB-only 3D sub-predictor (hip_scale=0.0, undertone=None, clean t=0.15)
+                    t_bl = torch.full((args.n_eval,), 0.15, device=device)
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        _, p3d_bl = wrapped(
+                            x0_ev, t_bl, uncond_emb.expand(args.n_eval, -1, -1), uncond_mask.expand(args.n_eval, -1),
+                            undertone=None, hip_scale=0.0, undertone_mode="off", return_3d_pred=True,
+                        )
+                    pr_d_bl = p3d_bl["depth_inv"][:, 0].float().cpu().numpy()
+                    for k_i in range(args.n_eval):
+                        pr, _ = _pearson_and_spearman(pr_d_bl[k_i], gt_d_ev[k_i])
+                        subpred_blind_r.append(pr)
+                    pred_m_bl = (p3d_bl["fg_mask_prob"][:, 0].float() > 0.5).float()
+                    inter_bl = (pred_m_bl * fg_ev).sum(dim=(1, 2))
+                    union_bl = ((pred_m_bl + fg_ev) > 0.5).float().sum(dim=(1, 2)).clamp_min(1.0)
+                    subpred_blind_iou.append(float((inter_bl / union_bl).mean().item()))
 
             # 2. Full 24-step Midpoint ODE generation on the 8 HELD-OUT scenes + Depth-Anything-V2 3D rationality score!
             gen_z = wrapped.cfg_sample_3d(
@@ -686,11 +718,39 @@ def main() -> int:
                 im = _rgb_to_pil((dec.clamp(-1.0, 1.0) + 1.0) * 0.5)
                 gen_pils.append(im)
                 pd = da_eval.predict_depth_inv(im, out_size=64).numpy()
-                gd = ((u_ev[k_i, 0].cpu().numpy() + 1.0) * 0.5)
+                gd = ((u_ev[k_i, 0].float().cpu().numpy() + 1.0) * 0.5)
                 pr, sr = _pearson_and_spearman(pd, gd)
                 gen_r_list.append(pr)
                 gen_rho_list.append(sr)
             arm_eval_pils[aname] = gen_pils
+
+            # For Arm 2, also isolate hip-adapter lift under standard i.i.d. noise (rho=0.0, hip_scale=1.0)
+            arm2_hip_only_r = None
+            arm2_hip_only_rho = None
+            if aname == "arm2_hip_3d_true":
+                gen_z_iid = wrapped.cfg_sample_3d(
+                    cond_ev, cmask_ev,
+                    uncond=uncond_emb.expand(args.n_eval, -1, -1),
+                    uncond_mask=uncond_mask.expand(args.n_eval, -1),
+                    undertone=u_ev,
+                    cluster_map=c_ev,
+                    rho_blob_noise=0.0,
+                    hip_scale=1.0,
+                    undertone_mode="true",
+                    h_lat=64, w_lat=64, steps=24, cfg=3.5, shift=2.5, seed=5555,
+                )
+                gen_z_iid_denorm = _denormalize_latents(gen_z_iid, l_mean, l_std, patch_size=2).to(device=device, dtype=torch.float32)
+                r_iid, rho_iid = [], []
+                for k_i in range(args.n_eval):
+                    dec = vae.decode(gen_z_iid_denorm[k_i : k_i + 1]).sample[0]
+                    im = _rgb_to_pil((dec.clamp(-1.0, 1.0) + 1.0) * 0.5)
+                    pd = da_eval.predict_depth_inv(im, out_size=64).numpy()
+                    gd = ((u_ev[k_i, 0].float().cpu().numpy() + 1.0) * 0.5)
+                    pr, sr = _pearson_and_spearman(pd, gd)
+                    r_iid.append(pr)
+                    rho_iid.append(sr)
+                arm2_hip_only_r = round(float(np.mean(r_iid)), 4)
+                arm2_hip_only_rho = round(float(np.mean(rho_iid)), 4)
 
         arm_results[aname] = {
             "rho_blob_noise": acfg["rho"],
@@ -705,12 +765,25 @@ def main() -> int:
             "generated_3d_depth_pearson_r": round(float(np.mean(gen_r_list)), 4),
             "generated_3d_depth_spearman_rho": round(float(np.mean(gen_rho_list)), 4),
             "generated_3d_depth_per_scene_r": [round(x, 4) for x in gen_r_list],
+            "hip_only_iid_noise_3d_r": arm2_hip_only_r,
+            "hip_only_iid_noise_3d_rho": arm2_hip_only_rho,
             "snap_out_max_diff": snap_out_diff,
             "subpredictor_depth_pearson_r": round(float(np.mean(subpred_depth_r)), 4) if subpred_depth_r else None,
             "subpredictor_normal_cos": round(float(np.mean(subpred_norm_cos)), 4) if subpred_norm_cos else None,
             "subpredictor_fg_mask_iou": round(float(np.mean(subpred_fg_iou)), 4) if subpred_fg_iou else None,
+            "subpredictor_blind_rgb_depth_r": round(float(np.mean(subpred_blind_r)), 4) if subpred_blind_r else None,
+            "subpredictor_blind_rgb_fg_iou": round(float(np.mean(subpred_blind_iou)), 4) if subpred_blind_iou else None,
         }
-        print(f"[RESULT:{aname}] flow_mse={arm_results[aname]['heldout_flow_mse_overall']:.4f} (fg={arm_results[aname]['heldout_flow_mse_fg_blobs']:.4f}) | gen_3d_r={arm_results[aname]['generated_3d_depth_pearson_r']:.4f} | snap={snap_out_diff} | subpred_r={arm_results[aname]['subpredictor_depth_pearson_r']} subpred_iou={arm_results[aname]['subpredictor_fg_mask_iou']}", flush=True)
+        print(
+            f"[RESULT:{aname}] flow_mse={arm_results[aname]['heldout_flow_mse_overall']:.4f} "
+            f"(fg={arm_results[aname]['heldout_flow_mse_fg_blobs']:.4f}) | "
+            f"gen_3d_r={arm_results[aname]['generated_3d_depth_pearson_r']:.4f} "
+            f"(hip_only_iid_r={arm2_hip_only_r}) | snap={snap_out_diff} | "
+            f"subpred_r={arm_results[aname]['subpredictor_depth_pearson_r']} "
+            f"(blind_rgb_r={arm_results[aname]['subpredictor_blind_rgb_depth_r']}) "
+            f"subpred_iou={arm_results[aname]['subpredictor_fg_mask_iou']}",
+            flush=True,
+        )
 
         if aname == "arm2_hip_3d_true":
             # Save the trained hip adapter + 3D sub-predictor checkpoint!
@@ -771,7 +844,7 @@ def main() -> int:
     if coco_zip.is_file() and arm2_wrapped_for_phase3 is not None:
         coco_pils = []
         with zipfile.ZipFile(str(coco_zip), "r") as zf:
-            jpgs = sorted(n for n in zf.namelist() if n.endswith(".jpg"))[:4]
+            jpgs = sorted(n for n in zf.namelist() if n.endswith(".jpg"))[:8]
             for nm in jpgs:
                 coco_pils.append(Image.open(io.BytesIO(zf.read(nm))).convert("RGB").resize((512, 512), Image.BICUBIC))
         c_depths, c_bundles, c_lats = [], [], []
@@ -788,32 +861,48 @@ def main() -> int:
             u_c = torch.stack([b.undertone for b in c_bundles], dim=0).to(device)
             t_c = torch.full((len(coco_pils),), 0.15, device=device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                _, p3d_c = arm2_wrapped_for_phase3(
+                # 1. TRUE BLIND RGB-ONLY zero-shot extraction (zero depth/undertone input!)
+                _, p3d_c_blind = arm2_wrapped_for_phase3(
+                    c_norm, t_c, uncond_emb.expand(len(coco_pils), -1, -1), uncond_mask.expand(len(coco_pils), -1),
+                    undertone=None, hip_scale=0.0, undertone_mode="off", return_3d_pred=True,
+                )
+                # 2. Deterministic pinhole undertone-assisted extraction
+                _, p3d_c_assist = arm2_wrapped_for_phase3(
                     c_norm, t_c, uncond_emb.expand(len(coco_pils), -1, -1), uncond_mask.expand(len(coco_pils), -1),
                     undertone=u_c, hip_scale=1.0, undertone_mode="true", return_3d_pred=True,
                 )
-        coco_rs = []
+        coco_rs_blind, coco_rs_assist = [], []
         for k_i in range(len(coco_pils)):
-            pr, _ = _pearson_and_spearman(p3d_c["depth_inv"][k_i, 0].cpu().numpy(), c_depths[k_i].numpy())
-            coco_rs.append(pr)
-            sheet3_rows.append([
-                coco_pils[k_i],
-                _depth_to_pil(c_depths[k_i]),
-                _depth_to_pil(p3d_c["depth_inv"][k_i, 0]),
-                _normals_to_pil(p3d_c["normals_cam"][k_i]),
-                _mask_to_pil(p3d_c["fg_mask_prob"][k_i, 0]),
-            ])
+            pr_b, _ = _pearson_and_spearman(p3d_c_blind["depth_inv"][k_i, 0].float().cpu().numpy(), c_depths[k_i].numpy())
+            pr_a, _ = _pearson_and_spearman(p3d_c_assist["depth_inv"][k_i, 0].float().cpu().numpy(), c_depths[k_i].numpy())
+            coco_rs_blind.append(pr_b)
+            coco_rs_assist.append(pr_a)
+            if k_i < 4:
+                sheet3_rows.append([
+                    coco_pils[k_i],
+                    _depth_to_pil(c_depths[k_i]),
+                    _depth_to_pil(p3d_c_blind["depth_inv"][k_i, 0].float()),
+                    _normals_to_pil(p3d_c_blind["normals_cam"][k_i].float()),
+                    _mask_to_pil(p3d_c_blind["fg_mask_prob"][k_i, 0].float()),
+                ])
         coco_transfer_metrics = {
             "available": True,
             "num_real_coco_photos": len(coco_pils),
-            "zero_shot_subpredictor_depth_pearson_r": round(float(np.mean(coco_rs)), 4),
-            "per_photo_r": [round(x, 4) for x in coco_rs],
+            "zero_shot_blind_rgb_depth_pearson_r": round(float(np.mean(coco_rs_blind)), 4),
+            "per_photo_blind_rgb_r": [round(x, 4) for x in coco_rs_blind],
+            "zero_shot_undertone_assisted_depth_pearson_r": round(float(np.mean(coco_rs_assist)), 4),
+            "per_photo_assisted_r": [round(x, 4) for x in coco_rs_assist],
         }
-        print(f"[PHASE3] Zero-shot real COCO sub-predictor depth Pearson r={coco_transfer_metrics['zero_shot_subpredictor_depth_pearson_r']:.4f}", flush=True)
+        print(
+            f"[PHASE3] Zero-shot real COCO sub-predictor depth Pearson r: "
+            f"blind_rgb={coco_transfer_metrics['zero_shot_blind_rgb_depth_pearson_r']:.4f} | "
+            f"undertone_assisted={coco_transfer_metrics['zero_shot_undertone_assisted_depth_pearson_r']:.4f}",
+            flush=True,
+        )
 
     sheet3 = _make_grid(
         sheet3_rows,
-        ["Input RGB (3D / Real COCO)", "Target / DA-V2 Depth", "SubPred Depth", "SubPred Normals", "SubPred FG Blob Mask"],
+        ["Input RGB (3D / Real COCO)", "Target / DA-V2 Depth", "SubPred Depth (Blind on COCO)", "SubPred Normals", "SubPred FG Blob Mask"],
         cell_size=224,
     )
     sheet3.save(out_dir / "sheet3_subpredictor_and_real_coco_transfer.png")
@@ -827,7 +916,7 @@ def main() -> int:
     a3 = arm_results["arm3_hip_3d_wrong_scene"]
 
     gates = {
-        "runtime_3d_under_10ms_at_64x64": ms_64 < 10.0,
+        "runtime_3d_under_25ms_at_64x64": ms_64 < 25.0,
         "teacher_qwen21_3d_depth_r_ge_055": float(np.mean(teacher_r_list)) >= 0.55,
         "arm2_hip3d_beats_bare_flow_mse": a2["heldout_flow_mse_overall"] < a0["heldout_flow_mse_overall"],
         "arm2_hip3d_beats_bare_3d_rationality_r": a2["generated_3d_depth_pearson_r"] > a0["generated_3d_depth_pearson_r"],

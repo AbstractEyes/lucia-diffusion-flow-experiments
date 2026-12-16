@@ -134,18 +134,20 @@ class SubPredictor3DHead(nn.Module):
 
     def forward(self, h_mid: torch.Tensor, gh: int, gw: int) -> Dict[str, torch.Tensor]:
         B, N, D = h_mid.shape
-        x = self.in_proj(self.in_norm(h_mid.float())).transpose(1, 2).reshape(B, self.inner_dim, gh, gw)
-        feat = self.up(x)
-        raw = self.head(feat)  # [B, 5, gh*p, gw*p]
-        depth_inv = torch.sigmoid(raw[:, 0:1])
-        normals = F.normalize(raw[:, 1:4], dim=1, eps=1e-6)
-        fg_logit = raw[:, 4:5]
-        return {
-            "depth_inv": depth_inv,
-            "normals_cam": normals,
-            "fg_mask_logit": fg_logit,
-            "fg_mask_prob": torch.sigmoid(fg_logit),
-        }
+        with torch.autocast("cuda", enabled=False) if h_mid.device.type == "cuda" else _nullcontext():
+            w_dtype = self.in_proj.weight.dtype
+            x = self.in_proj(self.in_norm(h_mid.to(w_dtype))).transpose(1, 2).reshape(B, self.inner_dim, gh, gw)
+            feat = self.up(x)
+            raw = self.head(feat).float()  # [B, 5, gh*p, gw*p] in strict fp32
+            depth_inv = torch.sigmoid(raw[:, 0:1])
+            normals = F.normalize(raw[:, 1:4], dim=1, eps=1e-6)
+            fg_logit = raw[:, 4:5]
+            return {
+                "depth_inv": depth_inv,
+                "normals_cam": normals,
+                "fg_mask_logit": fg_logit,
+                "fg_mask_prob": torch.sigmoid(fg_logit),
+            }
 
 
 def compute_subpredictor_3d_loss(
@@ -293,9 +295,9 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
                 return_find_attn=False,
             )
             if idx == self.mid_layer_idx:
+                h_mid = h
                 if self.hip_mid is not None:
                     h = self.hip_mid(h, eff_u, gh, gw, t_emb=t_emb, scale=hip_scale)
-                h_mid = h
 
         # Strict fp32 readout matching UnifiedFlowDiT.forward
         with torch.autocast("cuda", enabled=False) if h.device.type == "cuda" else _nullcontext():
@@ -339,10 +341,24 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
         B = cond.shape[0]
         g = torch.Generator(device=device).manual_seed(int(seed))
         if rho_blob_noise > 0.0 and cluster_map is not None:
+            eff_cm = cluster_map
+            eff_u_noise = undertone
+            if undertone_mode == "wrong_scene":
+                if eff_cm.ndim == 3 and eff_cm.shape[0] > 1:
+                    eff_cm = torch.roll(eff_cm, shifts=1, dims=0)
+                else:
+                    eff_cm = torch.flip(eff_cm, dims=(-1, -2))
+                if eff_u_noise is not None:
+                    if eff_u_noise.ndim == 4 and eff_u_noise.shape[0] > 1:
+                        eff_u_noise = torch.roll(eff_u_noise, shifts=1, dims=0)
+                    else:
+                        eff_u_noise = torch.flip(eff_u_noise, dims=(-1, -2))
+            elif undertone_mode == "off":
+                eff_u_noise = None
             x = make_blob_correlated_noise(
                 (B, self.channels, h_lat, w_lat),
-                cluster_map=cluster_map,
-                undertone=undertone,
+                cluster_map=eff_cm,
+                undertone=eff_u_noise,
                 rho=rho_blob_noise,
                 generator=g,
                 device=device,
