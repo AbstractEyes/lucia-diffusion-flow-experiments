@@ -187,21 +187,23 @@ def compute_subpredictor_3d_loss(
 
 
 def _patchify_4d(x: torch.Tensor, patch_size: int) -> Tuple[torch.Tensor, int, int]:
+    """Canonical UnifiedFlowDiT C007 patchify: `(B, C, H, W) -> (B, gh*gw, C*p*p)` in `(C, p, p)` order."""
     B, C, H, W = x.shape
     p = int(patch_size)
     gh, gw = H // p, W // p
-    tok = x.reshape(B, C, gh, p, gw, p).permute(0, 2, 4, 3, 5, 1).reshape(B, gh * gw, p * p * C)
+    tok = x.reshape(B, C, gh, p, gw, p).permute(0, 2, 4, 1, 3, 5).reshape(B, gh * gw, C * p * p)
     return tok, gh, gw
 
 
 def _unpatchify_4d(tok: torch.Tensor, gh: int, gw: int, channels: int, patch_size: int) -> torch.Tensor:
+    """Canonical UnifiedFlowDiT C007 unpatchify: `(B, gh*gw, C*p*p) -> (B, C, gh*p, gw*p)`."""
     B = tok.shape[0]
     p = int(patch_size)
-    return tok.reshape(B, gh, gw, p, p, channels).permute(0, 5, 1, 3, 2, 4).reshape(B, channels, gh * p, gw * p)
+    return tok.reshape(B, gh, gw, channels, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, channels, gh * p, gw * p)
 
 
 class Hip3DWrappedUnifiedFlowDiT(nn.Module):
-    """Non-invasive wrapper attaching `Hip3DImprintAdapter` + `SubPredictor3DHead` onto `UnifiedFlowDiT`."""
+    """Non-invasive wrapper attaching `Hip3DImprintAdapter` (early/mid/late) + `SubPredictor3DHead` onto `UnifiedFlowDiT`."""
 
     def __init__(
         self,
@@ -211,7 +213,9 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
         patch_size: int = 2,
         inner_dim: int = 256,
         mid_layer_idx: Optional[int] = None,
+        late_layer_idx: Optional[int] = None,
         use_mid_injection: bool = True,
+        use_late_injection: bool = False,
         with_subpredictor: bool = True,
     ):
         super().__init__()
@@ -221,6 +225,7 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
         hidden_dim = int(dit.config.hidden_dim)
         num_layers = len(dit.blocks)
         self.mid_layer_idx = int(mid_layer_idx) if mid_layer_idx is not None else (num_layers // 2)
+        self.late_layer_idx = int(late_layer_idx) if late_layer_idx is not None else max(self.mid_layer_idx + 1, (3 * num_layers) // 4)
 
         self.hip_early = Hip3DImprintAdapter(
             hidden_dim=hidden_dim,
@@ -238,6 +243,17 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
                 time_dim=hidden_dim,
             )
             if use_mid_injection
+            else None
+        )
+        self.hip_late = (
+            Hip3DImprintAdapter(
+                hidden_dim=hidden_dim,
+                in_channels=UNDERTONE_CHANNELS,
+                inner_dim=inner_dim,
+                patch_size=self.patch_size,
+                time_dim=hidden_dim,
+            )
+            if use_late_injection and self.late_layer_idx < num_layers
             else None
         )
         self.subpredictor = (
@@ -298,6 +314,8 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
                 h_mid = h
                 if self.hip_mid is not None:
                     h = self.hip_mid(h, eff_u, gh, gw, t_emb=t_emb, scale=hip_scale)
+            elif self.hip_late is not None and idx == self.late_layer_idx:
+                h = self.hip_late(h, eff_u, gh, gw, t_emb=t_emb, scale=hip_scale)
 
         # Strict fp32 readout matching UnifiedFlowDiT.forward
         with torch.autocast("cuda", enabled=False) if h.device.type == "cuda" else _nullcontext():
@@ -327,16 +345,17 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
         cluster_map: Optional[torch.Tensor] = None,
         rho_blob_noise: float = 0.0,
         hip_scale: float = 1.0,
+        uncond_hip_scale: Optional[float] = None,
         undertone_mode: str = "true",
         h_lat: int = 64,
         w_lat: int = 64,
-        steps: int = 24,
-        cfg: float = 3.5,
+        steps: int = 28,
+        cfg: float = 5.0,
         shift: float = 2.5,
-        power: float = 1.5,
+        power: float = 1.0,
         seed: int = 42,
     ) -> torch.Tensor:
-        """Midpoint ODE sampler starting from either i.i.d. noise (`rho=0`) or 3D blob-correlated noise."""
+        """Midpoint ODE sampler matching C007 schedule (`power=1.0`, `shift=2.5`) with optional blob noise."""
         device = cond.device
         B = cond.shape[0]
         g = torch.Generator(device=device).manual_seed(int(seed))
@@ -372,19 +391,24 @@ class Hip3DWrappedUnifiedFlowDiT(nn.Module):
         if float(shift) != 1.0:
             ts = (float(shift) * ts) / (1.0 + (float(shift) - 1.0) * ts)
 
+        eff_u_hip = float(hip_scale) if uncond_hip_scale is None else float(uncond_hip_scale)
+
         def _vel(x_in: torch.Tensor, t_val: float) -> torch.Tensor:
             tb = torch.full((B,), float(t_val), device=device, dtype=torch.float32)
-            vc = self.forward(
-                x_in, tb, cond, cond_mask,
-                undertone=undertone, hip_scale=hip_scale, undertone_mode=undertone_mode,
-            ).float()
-            if float(cfg) != 1.0 and uncond is not None:
-                vu = self.forward(
-                    x_in, tb, uncond, uncond_mask,
+            with torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else _nullcontext():
+                vc = self.forward(
+                    x_in, tb, cond, cond_mask,
                     undertone=undertone, hip_scale=hip_scale, undertone_mode=undertone_mode,
                 ).float()
-                return vu + float(cfg) * (vc - vu)
-            return vc
+                if float(cfg) != 1.0 and uncond is not None:
+                    vu = self.forward(
+                        x_in, tb, uncond, uncond_mask,
+                        undertone=(undertone if eff_u_hip != 0.0 else None),
+                        hip_scale=eff_u_hip,
+                        undertone_mode=(undertone_mode if eff_u_hip != 0.0 else "off"),
+                    ).float()
+                    return vu + float(cfg) * (vc - vu)
+                return vc
 
         for k in range(int(steps)):
             t0, t1 = float(ts[k]), float(ts[k + 1])

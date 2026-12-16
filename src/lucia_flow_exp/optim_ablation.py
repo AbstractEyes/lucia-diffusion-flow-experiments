@@ -82,13 +82,19 @@ def cosine_lr_scale(step: int, total_steps: int, warmup_steps: int = 100, min_ra
 
 
 def _is_readout_matrix(name: str) -> bool:
-    """True for residual write-back / readout matrices (`out_proj`, `lora_B`) that inject back into the trunk.
+    """True for residual write-back / readout matrices (`out_proj`, `lora_B`, `head`) that inject back into the trunk.
 
     Per `claude-mind` F12 / `final_layer_direction.md`, keeping residual write-backs on Adam prevents
     clip-blind Muon step inflation while interior 2D matrices enjoy Muon's even spectral distribution.
     """
     low = name.lower()
-    return low.endswith(".out_proj.weight") or low.endswith(".lora_b") or low == "lora_b"
+    return (
+        low.endswith(".out_proj.weight")
+        or low.endswith(".lora_b")
+        or low == "lora_b"
+        or ".lora_b." in low
+        or low.endswith(".head.weight")
+    )
 
 
 def _is_muon_matrix(name: str, param: torch.Tensor, *, exclude_readouts: bool = False) -> bool:

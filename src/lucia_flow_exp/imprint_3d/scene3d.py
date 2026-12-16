@@ -49,6 +49,17 @@ BACKGROUND_ARCHETYPES: Tuple[str, ...] = (
     "table_and_wall",
     "open_horizon_hills",
     "stage_alcove",
+    # Expanded full-spectrum environments (11..20)
+    "curved_colonnade_rotunda",
+    "elevated_bridge_walkway",
+    "stepped_amphitheater",
+    "city_street_canyon",
+    "forest_pillar_clearing",
+    "museum_gallery_hall",
+    "desk_and_bookshelf",
+    "kitchen_island_counter",
+    "plaza_basin_fountain",
+    "cliff_overlook_terrace",
 )
 
 BLOB_ASSEMBLIES: Tuple[str, ...] = (
@@ -56,6 +67,40 @@ BLOB_ASSEMBLIES: Tuple[str, ...] = (
     "single_sculpture_blob",
     "multi_monolith_cluster",
     "articulated_figure_blob",
+    # Expanded full-spectrum 3D assemblies (5..8)
+    "occlusion_depth_stack",
+    "suspended_orbit_cluster",
+    "arch_portal_and_vessel",
+    "seated_classical_sculpture",
+)
+
+CAMERA_PROFILES: Tuple[str, ...] = (
+    "eye_level",
+    "low_angle_dramatic",
+    "high_isometric",
+    "wide_28mm",
+    "telephoto_75mm",
+    "closeup_macro",
+)
+
+MATERIAL_PALETTES: Tuple[str, ...] = (
+    "warm honed Roman travertine, glazed terracotta, and brushed brass accents",
+    "weathered natural cedar timber, matte dark stoneware, and aged bronze",
+    "charcoal basalt stone, frosted architectural glass, and pale limestone",
+    "sun-baked Venetian ochre plaster, cream marble, and hand-thrown olive ceramic",
+    "patinated verdigris copper, sandstone masonry, and smooth slate surfaces",
+    "rich American walnut wood, deep cobalt stoneware, and warm travertine",
+    "sunlit golden sandstone, carved alabaster, and natural woven linen tones",
+    "architectural board-formed concrete, anodized dark steel, and warm oak",
+)
+
+LIGHTING_MODES: Tuple[str, ...] = (
+    "warm golden-hour raking sunlight casting crisp grounded shadows",
+    "bright cool northern museum skylight with soft directional modeling",
+    "dramatic late-afternoon side sunlight with rich warm bounce fill",
+    "even crisp overcast natural daylight with clean contact shadows",
+    "clean architectural editorial photography lighting with subtle reflections",
+    "clear morning sunbeams illuminating natural surface textures and depth",
 )
 
 
@@ -81,6 +126,8 @@ class Scene3DSpec:
     fov_deg: float = 50.0
     pitch_deg: float = -6.0
     yaw_deg: float = 0.0
+    roll_deg: float = 0.0
+    camera_profile: str = "eye_level"
     cam_pos: Tuple[float, float, float] = (0.0, 1.45, 0.0)
     light_dir: Tuple[float, float, float] = (0.45, 0.78, -0.43)
     primitives: List[Primitive3D] = field(default_factory=list)
@@ -110,6 +157,7 @@ def _camera_rays_torch(
     pitch_deg: float,
     yaw_deg: float,
     device: torch.device,
+    roll_deg: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     aspect = float(width) / float(height)
     tan_half = math.tan(math.radians(float(fov_deg) * 0.5))
@@ -122,11 +170,14 @@ def _camera_rays_torch(
 
     p = math.radians(float(pitch_deg))
     y = math.radians(float(yaw_deg))
+    r = math.radians(float(roll_deg))
     cp, sp = math.cos(p), math.sin(p)
     cy, sy = math.cos(y), math.sin(y)
+    cr, sr = math.cos(r), math.sin(r)
     rx = torch.tensor([[1.0, 0.0, 0.0], [0.0, cp, sp], [0.0, -sp, cp]], device=device, dtype=torch.float32)
     ry = torch.tensor([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], device=device, dtype=torch.float32)
-    rot = ry @ rx
+    rz = torch.tensor([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], device=device, dtype=torch.float32)
+    rot = ry @ rx @ rz
     rays_world = rays_cam @ rot.T
     return rays_world, rot
 
@@ -440,7 +491,100 @@ def _render_background(
         _hit_plane(ro, rd, (2.4, 0.0, 6.5), (-0.65, 0.0, -0.76), ID_WALL, (0.70, 0.69, 0.68), t_best, n_best, id_best, alb_best,
                    bounds_fn=lambda p: p[..., 1] >= 0.0)
         support_y = 0.24
+    elif archetype == "curved_colonnade_rotunda":
+        # Semicircular colonnade of cylindrical columns curving across depth
+        for ang_deg in (-65.0, -39.0, -13.0, 13.0, 39.0, 65.0):
+            rad = math.radians(ang_deg)
+            px = 4.2 * math.sin(rad)
+            pz = 4.6 + 3.6 * math.cos(rad)
+            _hit_cylinder_y(ro, rd, (px, 2.0, pz), 0.34, 4.0, ID_WALL, wall_alb, t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (0.0, 3.9, 7.6), (4.8, 0.28, 1.2), 0.0, ID_WALL, (0.74, 0.72, 0.70), t_best, n_best, id_best, alb_best)
+    elif archetype == "elevated_bridge_walkway":
+        # Raised stone bridge deck with low left/right side parapets and distant arch piers
+        _hit_box_oriented(ro, rd, (0.0, 0.16, 6.5), (1.75, 0.16, 6.0), 0.0, ID_SURFACE, surf_alb, t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (-1.68, 0.72, 6.5), (0.14, 0.42, 6.0), 0.0, ID_WALL, wall_alb, t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (1.68, 0.72, 6.5), (0.14, 0.42, 6.0), 0.0, ID_WALL, wall_alb, t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (-4.2, 2.5, 13.5), (1.3, 2.5, 1.2), 8.0, ID_WALL, (0.66, 0.68, 0.70), t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (4.4, 2.1, 14.5), (1.4, 2.1, 1.2), -10.0, ID_WALL, (0.65, 0.67, 0.70), t_best, n_best, id_best, alb_best)
+        support_y = 0.32
+    elif archetype == "stepped_amphitheater":
+        # Curved/angled amphitheater stone seating tiers rising behind the stage floor
+        for i in range(5):
+            z0 = 5.2 + i * 0.78
+            y_top = (i + 1) * 0.34
+            _hit_box_oriented(ro, rd, (0.0, 0.5 * y_top, z0), (4.6 + i * 0.4, 0.5 * y_top, 0.36), 0.0, ID_WALL, (0.71, 0.69, 0.66), t_best, n_best, id_best, alb_best)
+            _hit_box_oriented(ro, rd, (-3.6 - i * 0.2, 0.5 * y_top, z0 - 0.8), (0.85, 0.5 * y_top, 0.45), 24.0, ID_WALL, (0.69, 0.68, 0.65), t_best, n_best, id_best, alb_best)
+            _hit_box_oriented(ro, rd, (3.6 + i * 0.2, 0.5 * y_top, z0 - 0.8), (0.85, 0.5 * y_top, 0.45), -24.0, ID_WALL, (0.69, 0.68, 0.65), t_best, n_best, id_best, alb_best)
+    elif archetype == "city_street_canyon":
+        # Urban avenue flanked by staggered multi-story building blocks receding to open sky
+        for bz, bh, bx in ((5.5, 4.2, -3.4), (9.0, 5.6, -3.2), (13.2, 6.4, -3.6), (6.0, 3.8, 3.5), (9.8, 5.2, 3.3), (14.0, 6.0, 3.7)):
+            _hit_box_oriented(ro, rd, (bx, 0.5 * bh, bz), (1.35, 0.5 * bh, 1.45), 0.0, ID_WALL, (0.69, 0.70, 0.72), t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (-2.05, 0.08, 8.0), (0.35, 0.08, 7.5), 0.0, ID_SURFACE, (0.60, 0.59, 0.58), t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (2.05, 0.08, 8.0), (0.35, 0.08, 7.5), 0.0, ID_SURFACE, (0.60, 0.59, 0.58), t_best, n_best, id_best, alb_best)
+    elif archetype == "forest_pillar_clearing":
+        # Open outdoor clearing ringed by staggered tall vertical tree-trunk cylinders and distant hills
+        for tx, tz, tr in ((-2.8, 5.2, 0.24), (2.6, 5.8, 0.26), (-1.9, 8.4, 0.22), (1.7, 9.0, 0.25), (-3.8, 10.5, 0.30), (3.5, 11.2, 0.28), (0.2, 12.6, 0.27)):
+            _hit_cylinder_y(ro, rd, (tx, 2.8, tz), tr, 5.6, ID_WALL, (0.52, 0.46, 0.40), t_best, n_best, id_best, alb_best)
+        _hit_ellipsoid(ro, rd, (0.0, 0.2, 16.8), (8.5, 2.3, 3.5), 0.0, ID_WALL, (0.56, 0.62, 0.54), t_best, n_best, id_best, alb_best)
+    elif archetype == "museum_gallery_hall":
+        # Wide exhibition hall with side pilasters, overhead skylight beams, and recessed rear wall
+        _hit_plane(ro, rd, (-3.4, 0.0, 0.0), (1.0, 0.0, 0.0), ID_WALL, wall_alb, t_best, n_best, id_best, alb_best,
+                   bounds_fn=lambda p: (p[..., 1] >= 0.0) & (p[..., 1] <= 4.4) & (p[..., 2] >= 0.2) & (p[..., 2] <= 12.0))
+        _hit_plane(ro, rd, (3.4, 0.0, 0.0), (-1.0, 0.0, 0.0), ID_WALL, wall_alb, t_best, n_best, id_best, alb_best,
+                   bounds_fn=lambda p: (p[..., 1] >= 0.0) & (p[..., 1] <= 4.4) & (p[..., 2] >= 0.2) & (p[..., 2] <= 12.0))
+        _hit_plane(ro, rd, (0.0, 0.0, 11.2), (0.0, 0.0, -1.0), ID_WALL, (0.78, 0.77, 0.75), t_best, n_best, id_best, alb_best,
+                   bounds_fn=lambda p: (p[..., 1] >= 0.0) & (p[..., 1] <= 4.4) & (p[..., 0].abs() <= 3.4))
+        for bz in (4.0, 7.2, 10.2):
+            _hit_box_oriented(ro, rd, (0.0, 4.15, bz), (3.4, 0.22, 0.22), 0.0, ID_WALL, (0.80, 0.79, 0.77), t_best, n_best, id_best, alb_best)
+            _hit_box_oriented(ro, rd, (-3.25, 2.2, bz), (0.20, 2.2, 0.22), 0.0, ID_WALL, (0.75, 0.74, 0.72), t_best, n_best, id_best, alb_best)
+            _hit_box_oriented(ro, rd, (3.25, 2.2, bz), (0.20, 2.2, 0.22), 0.0, ID_WALL, (0.75, 0.74, 0.72), t_best, n_best, id_best, alb_best)
+    elif archetype == "desk_and_bookshelf":
+        # Work desk surface (y=0.78) backed by a multi-tier architectural shelving unit
+        _hit_box_oriented(ro, rd, (0.0, 0.74, 3.0), (1.55, 0.04, 0.78), 0.0, ID_SURFACE, surf_alb, t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (-1.35, 0.35, 2.5), (0.05, 0.35, 0.45), 0.0, ID_SURFACE, (0.54, 0.50, 0.45), t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (1.35, 0.35, 2.5), (0.05, 0.35, 0.45), 0.0, ID_SURFACE, (0.54, 0.50, 0.45), t_best, n_best, id_best, alb_best)
+        _hit_plane(ro, rd, (0.0, 0.0, 6.2), (0.0, 0.0, -1.0), ID_WALL, wall_alb, t_best, n_best, id_best, alb_best,
+                   bounds_fn=lambda p: p[..., 1] >= 0.0)
+        for sy in (1.15, 1.75, 2.35, 2.95):
+            _hit_box_oriented(ro, rd, (0.0, sy, 5.85), (2.3, 0.04, 0.32), 0.0, ID_WALL, (0.64, 0.60, 0.55), t_best, n_best, id_best, alb_best)
+        for sx in (-2.2, -0.75, 0.75, 2.2):
+            _hit_box_oriented(ro, rd, (sx, 1.95, 5.85), (0.05, 1.10, 0.32), 0.0, ID_WALL, (0.64, 0.60, 0.55), t_best, n_best, id_best, alb_best)
+        support_y = 0.78
+    elif archetype == "kitchen_island_counter":
+        # Wide stone island counter (y=0.88) with rear cabinetry volume and counter backsplash
+        _hit_box_oriented(ro, rd, (0.0, 0.44, 3.05), (1.75, 0.44, 0.85), 0.0, ID_SURFACE, (0.72, 0.70, 0.67), t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (0.0, 0.45, 6.0), (3.4, 0.45, 0.55), 0.0, ID_WALL, (0.68, 0.66, 0.64), t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (0.0, 2.35, 6.1), (3.4, 0.55, 0.42), 0.0, ID_WALL, (0.74, 0.72, 0.70), t_best, n_best, id_best, alb_best)
+        _hit_plane(ro, rd, (0.0, 0.0, 6.55), (0.0, 0.0, -1.0), ID_WALL, wall_alb, t_best, n_best, id_best, alb_best,
+                   bounds_fn=lambda p: p[..., 1] >= 0.0)
+        support_y = 0.88
+    elif archetype == "plaza_basin_fountain":
+        # Stepped stone plaza rim and raised central fountain basin plinth (y=0.42) in open square
+        _hit_cylinder_y(ro, rd, (0.0, 0.14, 3.6), 2.35, 0.28, ID_SURFACE, (0.68, 0.67, 0.65), t_best, n_best, id_best, alb_best)
+        _hit_cylinder_y(ro, rd, (0.0, 0.21, 3.6), 1.45, 0.42, ID_SURFACE, surf_alb, t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (-4.2, 2.4, 11.8), (2.2, 2.4, 1.2), 16.0, ID_WALL, (0.72, 0.70, 0.68), t_best, n_best, id_best, alb_best)
+        _hit_box_oriented(ro, rd, (4.0, 2.6, 12.2), (2.2, 2.6, 1.2), -14.0, ID_WALL, (0.71, 0.69, 0.67), t_best, n_best, id_best, alb_best)
+        support_y = 0.42
+    elif archetype == "cliff_overlook_terrace":
+        # Stone parapet overlook terrace looking past railing posts toward distant terraced ridges
+        _hit_box_oriented(ro, rd, (0.0, 0.50, 5.9), (5.5, 0.50, 0.24), 0.0, ID_WALL, wall_alb, t_best, n_best, id_best, alb_best)
+        for px in (-2.6, 0.0, 2.6):
+            _hit_box_oriented(ro, rd, (px, 0.62, 5.88), (0.20, 0.62, 0.28), 0.0, ID_WALL, (0.74, 0.72, 0.69), t_best, n_best, id_best, alb_best)
+        _hit_ellipsoid(ro, rd, (-4.0, -0.3, 13.5), (5.2, 2.6, 3.2), 14.0, ID_WALL, (0.60, 0.62, 0.65), t_best, n_best, id_best, alb_best)
+        _hit_ellipsoid(ro, rd, (3.8, 0.4, 16.2), (6.4, 3.2, 3.6), -11.0, ID_WALL, (0.58, 0.61, 0.66), t_best, n_best, id_best, alb_best)
     return support_y
+
+
+def _support_y_for_archetype(arch: str) -> float:
+    return {
+        "table_and_wall": 0.78,
+        "desk_and_bookshelf": 0.78,
+        "kitchen_island_counter": 0.88,
+        "minimal_plinth_blocks": 0.60,
+        "plaza_basin_fountain": 0.42,
+        "elevated_bridge_walkway": 0.32,
+        "stage_alcove": 0.24,
+    }.get(arch, 0.0)
 
 
 def build_random_scene_spec(
@@ -448,26 +592,69 @@ def build_random_scene_spec(
     *,
     archetype: Optional[str] = None,
     assembly: Optional[str] = None,
+    camera_profile: Optional[str] = None,
 ) -> Scene3DSpec:
-    """Deterministically sample a physically grounded 3D scene + superimposed object blobs."""
+    """Deterministically sample a physically grounded full-spectrum 3D scene + superimposed object blobs."""
     rng = random.Random(int(seed))
     arch = archetype or rng.choice(BACKGROUND_ARCHETYPES)
-    asm = assembly or (
-        "tabletop_still_life"
-        if arch in ("table_and_wall", "minimal_plinth_blocks") and rng.random() < 0.75
-        else rng.choice(BLOB_ASSEMBLIES)
-    )
+    support_y = _support_y_for_archetype(arch)
+    is_elevated = support_y >= 0.55
 
-    support_y = 0.78 if arch == "table_and_wall" else (0.60 if arch == "minimal_plinth_blocks" else (0.24 if arch == "stage_alcove" else 0.0))
-    base_z = 3.1 if arch in ("table_and_wall", "minimal_plinth_blocks") else rng.uniform(3.2, 4.4)
-    cam_y = 1.48 if support_y < 0.5 else 1.55
-    pitch = rng.uniform(-11.0, -4.0) if support_y >= 0.5 else rng.uniform(-8.0, -1.5)
-    yaw = rng.uniform(-10.0, 10.0)
-    fov = rng.uniform(44.0, 56.0)
+    if assembly is not None:
+        asm = assembly
+    elif is_elevated and rng.random() < 0.60:
+        asm = rng.choice(["tabletop_still_life", "occlusion_depth_stack", "single_sculpture_blob", "arch_portal_and_vessel"])
+    else:
+        asm = rng.choice(BLOB_ASSEMBLIES)
 
-    lx = rng.uniform(-0.65, 0.65)
-    ly = rng.uniform(0.65, 0.95)
-    lz = rng.uniform(-0.65, -0.15)
+    cprof = camera_profile or rng.choice(CAMERA_PROFILES)
+    base_z = 3.05 if is_elevated else rng.uniform(3.25, 4.35)
+    roll = 0.0
+
+    # Full camera-pose, lens & distance spectrum
+    if cprof == "low_angle_dramatic":
+        cam_y = support_y + rng.uniform(0.32, 0.62)
+        pitch = rng.uniform(3.5, 11.5)
+        yaw = rng.uniform(-11.0, 11.0)
+        fov = rng.uniform(52.0, 64.0)
+        base_z = max(2.85, base_z - 0.25)
+    elif cprof == "high_isometric":
+        cam_y = support_y + rng.uniform(1.65, 2.25)
+        pitch = rng.uniform(-24.0, -15.5)
+        yaw = rng.uniform(-10.0, 10.0)
+        fov = rng.uniform(42.0, 52.0)
+        base_z = max(2.90, base_z - 0.15)
+    elif cprof == "wide_28mm":
+        cam_y = support_y + rng.uniform(0.75, 1.30)
+        pitch = rng.uniform(-9.0, 2.0)
+        yaw = rng.uniform(-12.0, 12.0)
+        fov = rng.uniform(62.0, 72.0)
+        base_z = max(2.65, base_z - 0.45)
+    elif cprof == "telephoto_75mm":
+        cam_y = support_y + rng.uniform(0.85, 1.35)
+        pitch = rng.uniform(-8.0, -1.0)
+        yaw = rng.uniform(-6.0, 6.0)
+        fov = rng.uniform(30.0, 38.0)
+        base_z = base_z + 0.75 if not is_elevated else 3.10
+    elif cprof == "closeup_macro":
+        cam_y = support_y + rng.uniform(0.55, 0.95)
+        pitch = rng.uniform(-11.0, -2.0)
+        yaw = rng.uniform(-8.0, 8.0)
+        fov = rng.uniform(44.0, 54.0)
+        base_z = 2.65 if not is_elevated else 2.85
+    else:  # eye_level
+        cam_y = 1.48 if support_y < 0.5 else (support_y + 0.78)
+        pitch = rng.uniform(-11.0, -4.0) if support_y >= 0.5 else rng.uniform(-8.0, -1.5)
+        yaw = rng.uniform(-10.0, 10.0)
+        fov = rng.uniform(44.0, 56.0)
+
+    # Keep elevated tabletop objects comfortably inside the table depth
+    if is_elevated:
+        base_z = min(max(base_z, 2.75), 3.25)
+
+    lx = rng.uniform(-0.75, 0.75)
+    ly = rng.uniform(0.55, 0.95)
+    lz = rng.uniform(-0.70, -0.10)
     ln = math.sqrt(lx * lx + ly * ly + lz * lz)
     light_dir = (lx / ln, ly / ln, lz / ln)
 
@@ -476,27 +663,23 @@ def build_random_scene_spec(
     oid = ID_FIRST_BLOB
 
     if asm == "tabletop_still_life":
-        # 3 distinct grounded 3D object blobs at staggered depths (strong occlusion + parallax!)
-        # Blob 1: tall vase/bottle capsule on left-mid
         x1 = rng.uniform(-0.65, -0.20)
-        z1 = base_z + rng.uniform(-0.18, 0.22)
+        z1 = base_z + rng.uniform(-0.16, 0.20)
         r1 = rng.uniform(0.11, 0.16)
-        h1 = rng.uniform(0.32, 0.52)
+        h1 = rng.uniform(0.32, 0.54)
         prims.append(Primitive3D("capsule", oid, "blob", (x1, support_y + r1, z1), (x1, support_y + r1, z1, x1, support_y + h1, z1, r1), 0.0, (0.78, 0.72, 0.66), "tall ceramic vessel"))
         descs.append("a tall matte ceramic vessel on the left")
         oid += 1
 
-        # Blob 2: smooth sphere/orb in foreground center
         x2 = rng.uniform(-0.10, 0.25)
-        z2 = base_z - rng.uniform(0.15, 0.35)
+        z2 = base_z - rng.uniform(0.14, 0.30)
         r2 = rng.uniform(0.13, 0.19)
         prims.append(Primitive3D("sphere", oid, "blob", (x2, support_y + r2, z2), (r2,), 0.0, (0.74, 0.68, 0.64), "smooth sphere"))
-        descs.append("a smooth spherical sculptural fruit orb in the foreground")
+        descs.append("a smooth sculptural orb in the foreground")
         oid += 1
 
-        # Blob 3: angled rectangular monolith/book box on right-back
         x3 = rng.uniform(0.30, 0.72)
-        z3 = base_z + rng.uniform(-0.05, 0.30)
+        z3 = base_z + rng.uniform(-0.05, 0.25)
         hx, hy, hz = rng.uniform(0.14, 0.22), rng.uniform(0.12, 0.24), rng.uniform(0.12, 0.20)
         prims.append(Primitive3D("box", oid, "blob", (x3, support_y + hy, z3), (hx, hy, hz), rng.uniform(-35.0, 35.0), (0.68, 0.70, 0.74), "angled geometric block"))
         descs.append("an angled carved stone block on the right")
@@ -505,7 +688,6 @@ def build_random_scene_spec(
     elif asm == "single_sculpture_blob":
         cx = rng.uniform(-0.35, 0.35)
         cz = base_z
-        # Base cylinder pedestal + main ellipsoid sculpture + tilted accent sphere
         bh = rng.uniform(0.28, 0.45)
         br = rng.uniform(0.26, 0.38)
         prims.append(Primitive3D("cylinder", oid, "blob", (cx, support_y + 0.5 * bh, cz), (br, bh), 0.0, (0.72, 0.70, 0.68), "cylindrical base"))
@@ -518,54 +700,168 @@ def build_random_scene_spec(
         descs.append("a balanced modernist geometric sculpture resting on a cylindrical plinth")
 
     elif asm == "multi_monolith_cluster":
-        xs = [-0.85, 0.0, 0.82]
+        xs = [-0.82, 0.0, 0.80]
         rng.shuffle(xs)
         for idx, x0 in enumerate(xs):
             cx = x0 + rng.uniform(-0.12, 0.12)
-            cz = base_z + (idx - 1) * 0.55 + rng.uniform(-0.15, 0.15)
+            cz = base_z + (idx - 1) * (0.28 if is_elevated else 0.55) + rng.uniform(-0.10, 0.10)
             kind = rng.choice(["box", "cylinder", "ellipsoid"])
+            sc = 0.68 if is_elevated else 1.0
             if kind == "box":
-                hx, hy, hz = rng.uniform(0.20, 0.32), rng.uniform(0.35, 0.72), rng.uniform(0.20, 0.32)
+                hx, hy, hz = rng.uniform(0.20, 0.30) * sc, rng.uniform(0.35, 0.68) * sc, rng.uniform(0.20, 0.30) * sc
                 prims.append(Primitive3D("box", oid, "blob", (cx, support_y + hy, cz), (hx, hy, hz), rng.uniform(-35.0, 35.0), (0.73, 0.72, 0.70), "monolith block"))
             elif kind == "cylinder":
-                r, h = rng.uniform(0.18, 0.28), rng.uniform(0.60, 1.30)
+                r, h = rng.uniform(0.18, 0.26) * sc, rng.uniform(0.55, 1.20) * sc
                 prims.append(Primitive3D("cylinder", oid, "blob", (cx, support_y + 0.5 * h, cz), (r, h), 0.0, (0.76, 0.74, 0.72), "stone pillar"))
             else:
-                rx, ry, rz = rng.uniform(0.20, 0.30), rng.uniform(0.34, 0.58), rng.uniform(0.20, 0.30)
+                rx, ry, rz = rng.uniform(0.20, 0.28) * sc, rng.uniform(0.32, 0.54) * sc, rng.uniform(0.20, 0.28) * sc
                 prims.append(Primitive3D("ellipsoid", oid, "blob", (cx, support_y + ry, cz), (rx, ry, rz), rng.uniform(-25.0, 25.0), (0.78, 0.76, 0.73), "organic boulder"))
             oid += 1
-        descs.append("three staggered sculptural stone forms arranged across foreground and midground depth")
+        descs.append("three staggered sculptural stone monoliths arranged across foreground and midground depth")
 
-    else:  # articulated_figure_blob (strictly adult 1:7.5 head-to-height proportions, abstract geometric clay figure!)
+    elif asm == "occlusion_depth_stack":
+        # 4 intentionally overlapping objects along close sightlines to explicitly train 3D z-order occlusion
+        sc = 0.65 if is_elevated else 1.0
+        x_base = rng.uniform(-0.22, 0.22)
+        dz = 0.24 if is_elevated else 0.52
+        # Nearest foreground sphere partially occluding cylinder behind it
+        r0 = 0.19 * sc
+        prims.append(Primitive3D("sphere", oid, "blob", (x_base - 0.14 * sc, support_y + r0, base_z - dz), (r0,), 0.0, (0.80, 0.73, 0.66), "front orb"))
+        oid += 1
+        # Mid-front angled block partially occluding tall pillar behind it
+        hx1, hy1, hz1 = 0.22 * sc, 0.34 * sc, 0.18 * sc
+        prims.append(Primitive3D("box", oid, "blob", (x_base + 0.16 * sc, support_y + hy1, base_z - 0.25 * dz), (hx1, hy1, hz1), rng.uniform(-28.0, 28.0), (0.70, 0.72, 0.75), "mid block"))
+        oid += 1
+        # Mid-back tall cylinder rising behind both front objects
+        r2, h2 = 0.22 * sc, 1.05 * sc
+        prims.append(Primitive3D("cylinder", oid, "blob", (x_base - 0.04 * sc, support_y + 0.5 * h2, base_z + 0.55 * dz), (r2, h2), 0.0, (0.75, 0.74, 0.71), "back pillar"))
+        oid += 1
+        # Far side ovoid framing the depth stack
+        rx3, ry3, rz3 = 0.26 * sc, 0.48 * sc, 0.22 * sc
+        prims.append(Primitive3D("ellipsoid", oid, "blob", (x_base + 0.52 * sc, support_y + ry3, base_z + 1.10 * dz), (rx3, ry3, rz3), rng.uniform(-20.0, 20.0), (0.72, 0.70, 0.68), "far sculptural stone"))
+        oid += 1
+        descs.append("an overlapping depth-layered cluster of foreground orb, angled block, tall stone column, and rear monolith")
+
+    elif asm == "suspended_orbit_cluster":
+        # Grounded low base + floating cantilevered orbs and tilted bars hovering cleanly in 3D space
+        sc = 0.70 if is_elevated else 1.0
+        cx = rng.uniform(-0.25, 0.25)
+        cz = base_z
+        prims.append(Primitive3D("cylinder", oid, "blob", (cx, support_y + 0.12 * sc, cz), (0.42 * sc, 0.24 * sc), 0.0, (0.68, 0.67, 0.65), "anchor disc"))
+        oid += 1
+        # Central hovering ellipsoid
+        prims.append(Primitive3D("ellipsoid", oid, "blob", (cx, support_y + 0.82 * sc, cz), (0.28 * sc, 0.24 * sc, 0.26 * sc), rng.uniform(-25.0, 25.0), (0.82, 0.78, 0.72), "suspended core orb"))
+        oid += 1
+        # Orbiting satellite spheres at staggered heights and depths
+        prims.append(Primitive3D("sphere", oid, "blob", (cx - 0.46 * sc, support_y + 1.12 * sc, cz - 0.22 * sc), (0.14 * sc,), 0.0, (0.76, 0.72, 0.68), "near satellite orb"))
+        oid += 1
+        prims.append(Primitive3D("sphere", oid, "blob", (cx + 0.48 * sc, support_y + 0.64 * sc, cz + 0.25 * sc), (0.16 * sc,), 0.0, (0.74, 0.74, 0.76), "far satellite orb"))
+        oid += 1
+        # Cantilevered floating sculptural bar
+        prims.append(Primitive3D("box", oid, "blob", (cx + 0.14 * sc, support_y + 1.32 * sc, cz + 0.08 * sc), (0.38 * sc, 0.07 * sc, 0.09 * sc), rng.uniform(-35.0, 35.0), (0.70, 0.69, 0.66), "floating stone beam"))
+        oid += 1
+        descs.append("a sculptural kinetic mobile with hovering stone orbs and a cantilevered beam balanced above a circular plinth")
+
+    elif asm == "arch_portal_and_vessel":
+        # Freestanding 3D stone frame/portal with a sphere IN FRONT and a tall vessel BEHIND/THROUGH the opening
+        sc = 0.62 if is_elevated else 1.0
+        cx = rng.uniform(-0.20, 0.20)
+        cz = base_z
+        ph = 1.25 * sc
+        pw = 0.14 * sc
+        span = 0.56 * sc
+        # Left pillar, right pillar, top lintel (all same portal object ID or distinct solid pieces)
+        prims.append(Primitive3D("box", oid, "blob", (cx - span, support_y + 0.5 * ph, cz), (pw, 0.5 * ph, pw), 0.0, (0.74, 0.72, 0.69), "portal left pier"))
+        oid += 1
+        prims.append(Primitive3D("box", oid, "blob", (cx + span, support_y + 0.5 * ph, cz), (pw, 0.5 * ph, pw), 0.0, (0.74, 0.72, 0.69), "portal right pier"))
+        oid += 1
+        prims.append(Primitive3D("box", oid, "blob", (cx, support_y + ph + 0.12 * sc, cz), (span + pw, 0.12 * sc, pw * 1.15), 0.0, (0.76, 0.74, 0.71), "portal lintel"))
+        oid += 1
+        # Foreground sphere IN FRONT of portal
+        rf = 0.17 * sc
+        prims.append(Primitive3D("sphere", oid, "blob", (cx - 0.18 * sc, support_y + rf, cz - 0.42 * sc), (rf,), 0.0, (0.80, 0.72, 0.65), "foreground orb"))
+        oid += 1
+        # Tall ceramic vessel BEHIND/THROUGH portal opening
+        rv = 0.15 * sc
+        hv = 0.78 * sc
+        prims.append(Primitive3D("capsule", oid, "blob", (cx + 0.14 * sc, support_y + rv, cz + 0.50 * sc), (cx + 0.14 * sc, support_y + rv, cz + 0.50 * sc, cx + 0.14 * sc, support_y + hv, cz + 0.50 * sc, rv), 0.0, (0.72, 0.75, 0.78), "vessel beyond portal"))
+        oid += 1
+        descs.append("a freestanding stone frame portal with a smooth sphere in front and a tall ceramic vessel framed beyond the opening")
+
+    elif asm == "seated_classical_sculpture":
+        # Seated carved classical adult marble/bronze sculpture (1:7.5 proportions) resting on a solid stone bench
+        cx = rng.uniform(-0.30, 0.30)
+        cz = max(3.2, base_z)
+        h_scale = rng.uniform(1.58, 1.74) if support_y < 0.35 else rng.uniform(0.85, 1.02)
+        bench_h = 0.28 * h_scale
+        y0 = support_y
+        # Solid stone bench seat
+        prims.append(Primitive3D("box", oid, "blob", (cx, y0 + 0.5 * bench_h, cz + 0.05 * h_scale), (0.34 * h_scale, 0.5 * bench_h, 0.24 * h_scale), rng.uniform(-12.0, 12.0), (0.68, 0.67, 0.65), "stone bench"))
+        oid += 1
+        seat_y = y0 + bench_h
+        r_leg = 0.056 * h_scale
+        # Upper thighs forward + lower shins grounded to floor
+        prims.append(Primitive3D("capsule", oid, "blob", (cx - 0.09 * h_scale, seat_y + r_leg, cz), (cx - 0.09 * h_scale, seat_y + r_leg, cz, cx - 0.10 * h_scale, seat_y + r_leg, cz - 0.24 * h_scale, r_leg), 0.0, (0.75, 0.74, 0.72), "left thigh"))
+        oid += 1
+        prims.append(Primitive3D("capsule", oid, "blob", (cx + 0.09 * h_scale, seat_y + r_leg, cz), (cx + 0.09 * h_scale, seat_y + r_leg, cz, cx + 0.10 * h_scale, seat_y + r_leg, cz - 0.24 * h_scale, r_leg), 0.0, (0.75, 0.74, 0.72), "right thigh"))
+        oid += 1
+        prims.append(Primitive3D("capsule", oid, "blob", (cx - 0.10 * h_scale, y0 + r_leg, cz - 0.25 * h_scale), (cx - 0.10 * h_scale, y0 + r_leg, cz - 0.25 * h_scale, cx - 0.10 * h_scale, seat_y + r_leg, cz - 0.24 * h_scale, r_leg * 0.90), 0.0, (0.74, 0.73, 0.71), "left shin"))
+        oid += 1
+        prims.append(Primitive3D("capsule", oid, "blob", (cx + 0.10 * h_scale, y0 + r_leg, cz - 0.25 * h_scale), (cx + 0.10 * h_scale, y0 + r_leg, cz - 0.25 * h_scale, cx + 0.10 * h_scale, seat_y + r_leg, cz - 0.24 * h_scale, r_leg * 0.90), 0.0, (0.74, 0.73, 0.71), "right shin"))
+        oid += 1
+        # Seated torso + resting arms + adult 1:7.5 head
+        prims.append(Primitive3D("ellipsoid", oid, "blob", (cx, seat_y + 0.22 * h_scale, cz + 0.02 * h_scale), (0.145 * h_scale, 0.20 * h_scale, 0.095 * h_scale), rng.uniform(-14.0, 14.0), (0.78, 0.77, 0.75), "torso"))
+        oid += 1
+        r_arm = 0.042 * h_scale
+        prims.append(Primitive3D("capsule", oid, "blob", (cx - 0.16 * h_scale, seat_y + 0.35 * h_scale, cz + 0.02 * h_scale), (cx - 0.16 * h_scale, seat_y + 0.35 * h_scale, cz + 0.02 * h_scale, cx - 0.18 * h_scale, seat_y + 0.11 * h_scale, cz - 0.14 * h_scale, r_arm), 0.0, (0.76, 0.75, 0.73), "left arm"))
+        oid += 1
+        prims.append(Primitive3D("capsule", oid, "blob", (cx + 0.16 * h_scale, seat_y + 0.35 * h_scale, cz + 0.02 * h_scale), (cx + 0.16 * h_scale, seat_y + 0.35 * h_scale, cz + 0.02 * h_scale, cx + 0.18 * h_scale, seat_y + 0.11 * h_scale, cz - 0.14 * h_scale, r_arm), 0.0, (0.76, 0.75, 0.73), "right arm"))
+        oid += 1
+        head_r = 0.066 * h_scale
+        prims.append(Primitive3D("ellipsoid", oid, "blob", (cx, seat_y + 0.49 * h_scale, cz + 0.01 * h_scale), (head_r * 0.86, head_r, head_r * 0.92), 0.0, (0.80, 0.79, 0.77), "head"))
+        oid += 1
+        descs.append("a seated draped classical marble museum statue in adult proportions resting on a stone bench")
+
+    else:  # articulated_figure_blob (strictly adult 1:7.5 head-to-height proportions, draped classical statue)
         cx = rng.uniform(-0.40, 0.40)
         cz = max(3.4, base_z)
-        h_scale = rng.uniform(1.62, 1.78) if support_y < 0.3 else rng.uniform(0.85, 1.05)
+        h_scale = rng.uniform(1.62, 1.78) if support_y < 0.35 else rng.uniform(0.85, 1.05)
         y0 = support_y
-        # Legs (two grounded capsules)
         leg_h = 0.48 * h_scale
         r_leg = 0.055 * h_scale
         prims.append(Primitive3D("capsule", oid, "blob", (cx - 0.09 * h_scale, y0 + r_leg, cz), (cx - 0.10 * h_scale, y0 + r_leg, cz, cx - 0.07 * h_scale, y0 + leg_h, cz, r_leg), 0.0, (0.73, 0.72, 0.71), "left leg"))
         oid += 1
         prims.append(Primitive3D("capsule", oid, "blob", (cx + 0.09 * h_scale, y0 + r_leg, cz), (cx + 0.10 * h_scale, y0 + r_leg, cz, cx + 0.07 * h_scale, y0 + leg_h, cz, r_leg), 0.0, (0.73, 0.72, 0.71), "right leg"))
         oid += 1
-        # Torso ellipsoid
         torso_y = y0 + 0.67 * h_scale
         prims.append(Primitive3D("ellipsoid", oid, "blob", (cx, torso_y, cz), (0.145 * h_scale, 0.20 * h_scale, 0.095 * h_scale), rng.uniform(-15.0, 15.0), (0.77, 0.76, 0.74), "torso"))
         oid += 1
-        # Arms (two slightly angled capsules)
         sh_y = y0 + 0.80 * h_scale
         r_arm = 0.042 * h_scale
         prims.append(Primitive3D("capsule", oid, "blob", (cx - 0.17 * h_scale, sh_y, cz), (cx - 0.17 * h_scale, sh_y, cz, cx - 0.24 * h_scale, y0 + 0.50 * h_scale, cz - 0.05 * h_scale, r_arm), 0.0, (0.75, 0.74, 0.72), "left arm"))
         oid += 1
         prims.append(Primitive3D("capsule", oid, "blob", (cx + 0.17 * h_scale, sh_y, cz), (cx + 0.17 * h_scale, sh_y, cz, cx + 0.25 * h_scale, y0 + 0.54 * h_scale, cz + 0.04 * h_scale, r_arm), 0.0, (0.75, 0.74, 0.72), "right arm"))
         oid += 1
-        # Adult-proportion head (height ~ 1/7.5 of total height)
         head_r = 0.066 * h_scale
         prims.append(Primitive3D("ellipsoid", oid, "blob", (cx, y0 + 0.935 * h_scale, cz), (head_r * 0.86, head_r, head_r * 0.92), 0.0, (0.80, 0.78, 0.76), "head"))
-        descs.append("a tall minimalist carved marble statue figure in adult classical proportions")
+        descs.append("a tall draped classical carved stone museum statue figure in adult proportions")
 
     arch_text = arch.replace("_", " ")
-    prompt = f"A clean, photorealistic architectural photograph of {arch_text} with {', '.join(descs)}, natural soft daylight, crisp shadows, realistic materials and depth."
+    mat_text = rng.choice(MATERIAL_PALETTES)
+    light_text = rng.choice(LIGHTING_MODES)
+    cam_cue = {
+        "low_angle_dramatic": "shot from a dramatic low upward angle",
+        "high_isometric": "shot from an elevated high architectural angle",
+        "wide_28mm": "captured with a wide 28mm architectural lens",
+        "telephoto_75mm": "captured with a compressed 75mm telephoto lens",
+        "closeup_macro": "framed as a crisp close-up architectural study",
+        "eye_level": "captured at clean eye-level perspective",
+    }.get(cprof, "captured at clean eye-level perspective")
+
+    prompt = (
+        f"A crisp, photorealistic editorial architectural photograph of {arch_text} featuring {', '.join(descs)}, "
+        f"crafted in {mat_text}, {cam_cue}, {light_text}, sharp fine surface grain and true optical depth."
+    )
     return Scene3DSpec(
         archetype=arch,
         assembly=asm,
@@ -573,6 +869,8 @@ def build_random_scene_spec(
         fov_deg=fov,
         pitch_deg=pitch,
         yaw_deg=yaw,
+        roll_deg=roll,
+        camera_profile=cprof,
         cam_pos=(0.0, cam_y, 0.0),
         light_dir=light_dir,
         primitives=prims,
@@ -593,7 +891,7 @@ def render_scene_3d(
     """Vectorized runtime 3D raycast producing exact depth, camera normals, IDs, masks, and clay RGB."""
     dev = device or torch.device("cpu")
     ro = torch.tensor(spec.cam_pos, device=dev, dtype=torch.float32)
-    rd, rot = _camera_rays_torch(height, width, spec.fov_deg, spec.pitch_deg, spec.yaw_deg, dev)
+    rd, rot = _camera_rays_torch(height, width, spec.fov_deg, spec.pitch_deg, spec.yaw_deg, dev, roll_deg=spec.roll_deg)
 
     t_best = torch.full((height, width), float(far_clip), device=dev, dtype=torch.float32)
     n_best = torch.zeros((height, width, 3), device=dev, dtype=torch.float32)

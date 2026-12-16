@@ -184,9 +184,68 @@ def test_hip_adapter_zero_born_bit_exact_snap_out_and_subpredictor_learning():
 
 
 def test_all_scene3d_prompts_pass_vocabulary_linter():
+    from lucia_flow_exp.imprint_3d import CAMERA_PROFILES
     from lucia_flow_exp.imprint_layers import assert_safe_prompt
+
+    assert len(BACKGROUND_ARCHETYPES) == 20
+    assert len(BLOB_ASSEMBLIES) == 8
+    assert len(CAMERA_PROFILES) == 6
     for i, arch in enumerate(BACKGROUND_ARCHETYPES):
         for j, asm in enumerate(BLOB_ASSEMBLIES):
-            spec = build_random_scene_spec(seed=100 + i * 10 + j, archetype=arch, assembly=asm)
-            assert_safe_prompt(spec.scene_prompt, context=f"{arch}/{asm}")
+            cprof = CAMERA_PROFILES[(i + j) % len(CAMERA_PROFILES)]
+            spec = build_random_scene_spec(seed=100 + i * 10 + j, archetype=arch, assembly=asm, camera_profile=cprof)
+            assert_safe_prompt(spec.scene_prompt, context=f"{arch}/{asm}/{cprof}")
+            # Spot-render all 20 environments & 8 assemblies to guarantee finite geometry
+            if j == (i % len(BLOB_ASSEMBLIES)):
+                snap = render_scene_3d(spec, height=32, width=32)
+                assert torch.isfinite(snap.depth_inv).all()
+                assert torch.isfinite(snap.normals_cam).all()
+                assert snap.fg_mask.sum().item() > 0
+
+
+def test_patchify_matches_canonical_geofractal_c007():
+    from geofractal.model.unified_flow_dit.real_image_pipeline import patchify_latents, unpatchify_latents
+    from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d, _unpatchify_4d
+
+    x = torch.randn(2, 32, 16, 16)
+    tok_ours, gh, gw = _patchify_4d(x, patch_size=2)
+    tok_ref = patchify_latents(x, patch_size=2)
+    assert gh == 8 and gw == 8
+    assert (tok_ours - tok_ref).abs().max().item() == 0.0
+    rec_ours = _unpatchify_4d(tok_ours, gh, gw, channels=32, patch_size=2)
+    rec_ref = unpatchify_latents(tok_ref, grid_size=8, channels=32, patch_size=2)
+    assert (rec_ours - rec_ref).abs().max().item() == 0.0
+    assert (rec_ours - x).abs().max().item() == 0.0
+
+
+def test_3point_hip_adapter_and_readout_routing():
+    from geofractal.model.unified_flow_dit.flow_dit import UnifiedFlowDiT, UnifiedFlowDiTConfig
+    from geofractal.model.unified_flow_dit.lucia_scene import LuciaSceneDocumentEncoderConfig
+    from lucia_flow_exp.optim_ablation import _is_readout_matrix
+
+    assert LuciaSceneDocumentEncoderConfig is not None
+
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=16, hidden_dim=64, cond_dim=32, num_layers=6, num_heads=4,
+        mlp_ratio=2.0, find_layers=(), fast_sdpa=False,
+    )
+    dit = UnifiedFlowDiT(cfg)
+    wrapped = Hip3DWrappedUnifiedFlowDiT(
+        dit, channels=4, patch_size=2, inner_dim=32,
+        use_mid_injection=True, use_late_injection=True, with_subpredictor=True,
+    )
+    assert wrapped.hip_late is not None
+    x = torch.randn(2, 4, 16, 16)
+    t = torch.tensor([0.3, 0.7])
+    cond = torch.randn(2, 6, 32)
+    cmask = torch.ones(2, 6, dtype=torch.bool)
+    u = torch.randn(2, UNDERTONE_CHANNELS, 16, 16)
+    v_bare = wrapped(x, t, cond, cmask, undertone=None, hip_scale=1.0)
+    v_init = wrapped(x, t, cond, cmask, undertone=u, hip_scale=1.0)
+    assert (v_bare - v_init).abs().max().item() == 0.0
+    assert _is_readout_matrix("hip_late.out_proj.weight")
+    assert _is_readout_matrix("dit.blocks.0.attn.qkv.lora_B.default.weight")
+    assert _is_readout_matrix("subpredictor.head.weight")
+    assert not _is_readout_matrix("dit.blocks.0.attn.qkv.lora_A.default.weight")
+
 
