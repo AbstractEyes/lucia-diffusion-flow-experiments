@@ -18,18 +18,22 @@ from .hub_store import (
     save_adapter_bundle,
     upload_adapter_checkpoint,
 )
-from .lora_and_scene import (
-    ALL_STREAM_IDS,
-    DEFAULT_DIT_LORA_TARGETS,
-    AllLayerSceneCrossAttention,
-    DiTLoRALinear,
-    TriStreamBatch,
-    TriStreamSceneConnector,
-    UnifiedTriStreamDiTWrapper,
-    extract_unpooled_scene_token_spans,
-    sample_more_or_less_conditioning_masks,
-    trunk_fingerprint,
-)
+try:
+    from .lora_and_scene import (
+        ALL_STREAM_IDS,
+        DEFAULT_DIT_LORA_TARGETS,
+        AllLayerSceneCrossAttention,
+        DiTLoRALinear,
+        TriStreamBatch,
+        TriStreamSceneConnector,
+        UnifiedTriStreamDiTWrapper,
+        extract_unpooled_scene_token_spans,
+        sample_more_or_less_conditioning_masks,
+        trunk_fingerprint,
+    )
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("geofractal", "torch") and not (_exc.name or "").startswith("geofractal."):
+        raise
 from .optim_ablation import (
     DualOptimizer,
     assert_trainable_fp32,
