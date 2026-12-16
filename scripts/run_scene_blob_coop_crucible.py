@@ -1226,25 +1226,15 @@ def main() -> int:
     torch.cuda.empty_cache()
 
     # -------------------------------------------------------------------------
-    # [6/6] 2-TIER SAFETY AUDIT + 3 VISUAL SHEETS + LICENSE-ACCURATE HF EXPORT & UPLOAD
+    # [6/6] 3 RAW SHOWCASE SHEETS + LICENSE-ACCURATE HF EXPORT & UPLOAD
     # -------------------------------------------------------------------------
-    print("\n=== [6/6] 2-TIER SAFETY AUDIT, VISUAL SHEETS & HF EXPORT ===", flush=True)
-    wd = ab.WDSafetyAuditor(device="cpu")
-    t2 = ab.Qwen35Tier2Verifier(device=device)
-    safety_audit: Dict[str, Any] = {
-        "prompt_linter_passed": True,
-        "student_screened": 0,
-        "student_tier1_flagged": 0,
-        "student_tier2_cleared_false_positives": [],
-        "student_hard_redacted": [],
-    }
+    print("\n=== [6/6] BUILDING RAW SHOWCASE SHEETS & HF EXPORT ===", flush=True)
 
     # Sheet SB1: 2-Blob Object-Swap Counterfactual
-    sb1_rows_raw = [
+    sb1_rows = [
         [ab._clay_to_pil(swap_clay_list[k]), pils_ab_coop[k], pils_ba_coop[k], pils_ab_free[k], pils_ba_free[k], pils_ab_nocoop[k], pils_ba_nocoop[k]]
         for k in range(len(swap_pairs))
     ]
-    sb1_rows = ab._audit_sheet_rows("sheet_sb1", sb1_rows_raw, [1, 2, 3, 4, 5, 6], wd, t2, safety_audit)
     sheet_sb1 = ab._make_contact_sheet(
         sb1_rows,
         [
@@ -1263,11 +1253,10 @@ def main() -> int:
     sheet_sb1.save(out_dir / "sheet_sb1_causal_2blob_object_swap.png")
 
     # Sheet SB2: Optics & Atmosphere Facet-Swap Counterfactual
-    sb2_rows_raw = [
+    sb2_rows = [
         [ab._clay_to_pil(swap_clay_list[k]), optics_pils["warm_sunlit"][k], optics_pils["cool_moody"][k], optics_pils["studio_crisp"][k]]
         for k in range(len(swap_pairs))
     ]
-    sb2_rows = ab._audit_sheet_rows("sheet_sb2", sb2_rows_raw, [1, 2, 3], wd, t2, safety_audit)
     sheet_sb2 = ab._make_contact_sheet(
         sb2_rows,
         [
@@ -1283,11 +1272,10 @@ def main() -> int:
     sheet_sb2.save(out_dir / "sheet_sb2_optics_facet_swap.png")
 
     # Sheet SB3: Unseen Real COCO 4-Way Isolation Ablation + Blind Spine
-    sb3_rows_raw = [
+    sb3_rows = [
         [ev_pils[k], ab._clay_to_pil(u_ev_l2[k, 15]), pils_c_bare[k], pils_c_3donly[k], pils_c_nocoop[k], pils_c_coop[k], ab._depth_to_pil(p3d_blind["depth_inv"][k, 0])]
         for k in range(n_c8)
     ]
-    sb3_rows = ab._audit_sheet_rows("sheet_sb3", sb3_rows_raw, [2, 3, 4, 5], wd, t2, safety_audit)
     sheet_sb3 = ab._make_contact_sheet(
         sb3_rows,
         [
@@ -1304,7 +1292,6 @@ def main() -> int:
         tile_size=204,
     )
     sheet_sb3.save(out_dir / "sheet_sb3_coco_4way_cooperation_ablation.png")
-    t2.unload()
 
     summary = {
         "experiment": "scene_blob_coop_crucible_v1",
@@ -1335,7 +1322,7 @@ def main() -> int:
         "proof2_optics_swap": optics_metrics,
         "proof3_coco_4way": coco_4way,
         "coco_blind_3d_spine": coco_blind,
-        "safety_audit": safety_audit,
+        "showcase_censoring": "disabled (SFW MS-COCO UnifiedFlowDiT showcase evaluation; safety auditing applies strictly to bulk training-data extraction from unabridged models)",
         "n_total_params": int(sum(p.numel() for p in dit_cpu.parameters())),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

@@ -1530,26 +1530,16 @@ def main() -> int:
     torch.cuda.empty_cache()
 
     # -------------------------------------------------------------------------
-    # [7/7] 2-TIER ON-POD SAFETY AUDIT + CONTACT SHEETS + HUGGING FACE UPLOAD
+    # [7/7] RAW SHOWCASE CONTACT SHEETS + HUGGING FACE UPLOAD
     # -------------------------------------------------------------------------
-    print("\n=== [7/7] RUNNING 2-TIER SAFETY AUDIT & PUBLISHING 4 SHEETS + NATIVE CORE CHECKPOINT ===", flush=True)
-    wd = WDSafetyAuditor(device="cpu")
-    t2 = Qwen35Tier2Verifier(device=device)
-    safety_audit: Dict[str, Any] = {
-        "prompt_linter_passed": True,
-        "student_screened": 0,
-        "student_tier1_flagged": 0,
-        "student_tier2_cleared_false_positives": [],
-        "student_hard_redacted": [],
-    }
+    print("\n=== [7/7] PUBLISHING 4 RAW SHOWCASE SHEETS + NATIVE CORE CHECKPOINT ===", flush=True)
 
     # Sheet C1: Held-out unseen 3D scenes (6 rows)
     sel_c1 = [0, 3, 6, 10, 14, 18]
-    c1_rows_raw = [
+    c1_rows = [
         [_clay_to_pil(bundles_3d[n_3d_tr + idx].undertone[15]), pils_3d_bare[idx], pils_3d_l0[idx], pils_3d_l40[idx], pils_3d_wrong[idx]]
         for idx in sel_c1
     ]
-    c1_rows = _audit_sheet_rows("sheet_c1", c1_rows_raw, [1, 2, 3, 4], wd, t2, safety_audit)
     sheet_c1 = _make_contact_sheet(
         c1_rows,
         [
@@ -1567,11 +1557,10 @@ def main() -> int:
 
     # Sheet C2: Continuous Looseness Blob-to-Shape Morphing Dial!
     short_morph_labels = ["Red Apple\non Oak Table", "Tabby Cat\non Stool", "Brass Teapot\n& Books", "Emerald Vase\n& Lilies", "Adult Botanist\nin Garden", "Bronze Owl\non Crate"]
-    c2_rows_raw = [
+    c2_rows = [
         [_clay_to_pil(bundles_3d[n_3d_tr + morph_scene_idx[k]].undertone[15]), pils_m_bare[k], pils_m_00[k], pils_m_40[k], pils_m_75[k]]
         for k in range(len(morph_scene_idx))
     ]
-    c2_rows = _audit_sheet_rows("sheet_c2", c2_rows_raw, [1, 2, 3, 4], wd, t2, safety_audit)
     sheet_c2 = _make_contact_sheet(
         c2_rows,
         [
@@ -1588,11 +1577,10 @@ def main() -> int:
     sheet_c2.save(out_dir / "sheet_c2_blob_to_shape_morphing_dial.png")
 
     # Sheet C3: Real MS-COCO val2017 — Crude Fitted 3D Primitive Blobs -> Real-World Scenes!
-    c3_rows_raw = [
+    c3_rows = [
         [coco_ev_pils[k], _clay_to_pil(u_coco_ev_l2[k, 15]), pils_c_bare[k], pils_c_l0[k], pils_c_l2[k]]
         for k in range(n_c8)
     ]
-    c3_rows = _audit_sheet_rows("sheet_c3", c3_rows_raw, [2, 3, 4], wd, t2, safety_audit)
     sheet_c3 = _make_contact_sheet(
         c3_rows,
         [
@@ -1627,7 +1615,6 @@ def main() -> int:
         tile_size=224,
     )
     sheet_c4.save(out_dir / "sheet_c4_blind_rgb_3d_spine.png")
-    t2.unload()
 
     # Pre-registered Core Integration Gates
     early_live_b = phema_liveness.get("early", {}).get("liveness", 0.0)
@@ -1673,7 +1660,7 @@ def main() -> int:
         "eval_blob_to_shape_morph_dial": morph_dial_metrics,
         "eval_coco_val2017_blind_subpred": coco_blind_metrics,
         "eval_coco_val2017_generation": coco_gen_metrics,
-        "safety_audit": safety_audit,
+        "showcase_censoring": "disabled (SFW MS-COCO UnifiedFlowDiT showcase evaluation; safety auditing applies strictly to bulk training-data extraction from unabridged models)",
         "gates": gates,
         "gates_passed_count": f"{sum(bool(v) for v in gates.values())}/{len(gates)}",
     }

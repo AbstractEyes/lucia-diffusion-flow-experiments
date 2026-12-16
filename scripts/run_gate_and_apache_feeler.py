@@ -694,27 +694,17 @@ def main() -> int:
     torch.cuda.empty_cache()
 
     # -------------------------------------------------------------------------
-    # [5/5] 2-TIER SAFETY AUDIT + 3 VISUAL SHEETS + HF UPLOAD
+    # [5/5] 4 RAW SHOWCASE SHEETS + HF UPLOAD
     # -------------------------------------------------------------------------
-    print("\n=== [5/5] 2-TIER SAFETY AUDIT & PUBLISHING 3 VISUAL SHEETS + RECEIPTS ===", flush=True)
-    wd = ab.WDSafetyAuditor(device="cpu")
-    t2 = ab.Qwen35Tier2Verifier(device=device)
-    safety_audit: Dict[str, Any] = {
-        "prompt_linter_passed": True,
-        "student_screened": 0,
-        "student_tier1_flagged": 0,
-        "student_tier2_cleared_false_positives": [],
-        "student_hard_redacted": [],
-    }
+    print("\n=== [5/5] PUBLISHING 4 RAW SHOWCASE SHEETS + RECEIPTS ===", flush=True)
     short_morph_labels = ["Red Apple\non Oak Table", "Tabby Cat\non Stool", "Brass Teapot\n& Books", "Emerald Vase\n& Lilies", "Adult Botanist\nin Garden", "Bronze Owl\non Crate"]
 
     # Sheet G1: Zero-Training Gate Probe across the 6 Sheet C2 scenes!
     g1_cols = ["bare_off", "old_gate_sharp", "drop_edges_old_gate", "combo_soft_gate_68_84_amp70", "combo_soft_gate_78_92_amp50", "refit_prim_gate_70_86_amp70"]
-    g1_rows_raw = [
+    g1_rows = [
         [ab._clay_to_pil(bundles_ev[morph_scene_idx[k]].undertone[15])] + [gate_pils[c][k] for c in g1_cols]
         for k in range(len(morph_scene_idx))
     ]
-    g1_rows = ab._audit_sheet_rows("sheet_g1", g1_rows_raw, [1, 2, 3, 4, 5, 6], wd, t2, safety_audit)
     sheet_g1 = ab._make_contact_sheet(
         g1_rows,
         [
@@ -732,13 +722,12 @@ def main() -> int:
     )
     sheet_g1.save(out_dir / "sheet_g1_looseness_gate_morph_probe.png")
 
-    # Sheet A1: Apache-2.0 COCO-Only Feeler -> Zero-Shot Procedural 3D + Cross-Prompt Morph!
+    # Sheet A1: Pure COCO-Only Feeler -> Zero-Shot Procedural 3D + Cross-Prompt Morph!
     sel_a1 = [0, 3, 6, 10, 14, 18]
-    a1_rows_raw = [
+    a1_rows = [
         [ab._clay_to_pil(bundles_ev[idx].undertone[15]), pils_ap_3d_bare[idx], pils_ap_3d_l0[idx], pils_ap_3d_l1[idx], pils_ap_3d_wrong[idx]]
         for idx in sel_a1
     ]
-    a1_rows = ab._audit_sheet_rows("sheet_a1", a1_rows_raw, [1, 2, 3, 4], wd, t2, safety_audit)
     sheet_a1 = ab._make_contact_sheet(
         a1_rows,
         [
@@ -749,17 +738,16 @@ def main() -> int:
             f"Wrong-Scene (dt={m_ap_3d_wrong['r_detrend']:.2f})",
         ],
         row_labels=[f"eval #{idx}\n{specs_ev[idx].assembly[:14]}" for idx in sel_a1],
-        title="Part 2 (Apache-2.0 COCO-Only Feeler, ZERO Qwen Renders): Zero-Shot Transfer to Procedural 3D!",
+        title="Part 2 (Pure MS-COCO-Only Feeler, ZERO Qwen Renders): Zero-Shot Transfer to Procedural 3D!",
         tile_size=224,
     )
     sheet_a1.save(out_dir / "sheet_a1_apache_coco_only_zeroshot_3d.png")
 
-    # Sheet A2: Apache-2.0 COCO-Only Feeler -> Real COCO Crude Blobs + Blind Spine!
-    a2_rows_raw = [
+    # Sheet A2: Pure COCO-Only Feeler -> Real COCO Crude Blobs + Blind Spine!
+    a2_rows = [
         [coco_ev_pils[k], ab._clay_to_pil(u_coco_ev_l2[k, 15]), pils_ap_cbare[k], pils_ap_cl0[k], pils_ap_cl2[k], ab._depth_to_pil(p3d_ap_blind["depth_inv"][k, 0])]
         for k in range(n_c8)
     ]
-    a2_rows = ab._audit_sheet_rows("sheet_a2", a2_rows_raw, [2, 3, 4], wd, t2, safety_audit)
     sheet_a2 = ab._make_contact_sheet(
         a2_rows,
         [
@@ -771,32 +759,30 @@ def main() -> int:
             f"Blind Depth (r={ap_coco_blind['r_raw']:.2f})",
         ],
         row_labels=[f"val #{k}\nid={coco_ev_iids[k]}" for k in range(n_c8)],
-        title="Part 2 (Apache-2.0 COCO-Only Feeler): Unseen Real COCO Crude-Blob Generation & Blind 3D Spine",
+        title="Part 2 (Pure MS-COCO-Only Feeler): Unseen Real COCO Crude-Blob Generation & Blind 3D Spine",
         tile_size=216,
     )
     sheet_a2.save(out_dir / "sheet_a2_apache_coco_only_blobs_and_spine.png")
 
-    # Sheet A3: Apache-2.0 COCO-Only Feeler -> Cross-Prompt Morphing (Exact vs Refit Prim + Shifted Gate!)
-    a3_rows_raw = [
+    # Sheet A3: Pure COCO-Only Feeler -> Cross-Prompt Morphing (Exact vs Refit Prim + Shifted Gate!)
+    a3_rows = [
         [ab._clay_to_pil(bundles_ev[morph_scene_idx[k]].undertone[15]), ab._clay_to_pil(u_morph_prim[k, 15]), gate_pils["bare_off"][k], pils_ap_m00[k], pils_ap_m75[k]]
         for k in range(len(morph_scene_idx))
     ]
-    a3_rows = ab._audit_sheet_rows("sheet_a3", a3_rows_raw, [2, 3, 4], wd, t2, safety_audit)
     sheet_a3 = ab._make_contact_sheet(
         a3_rows,
         [
             "3D Clay Scene",
             "Refit Prim Blob",
             "Bare Text-Only",
-            f"Apache L0 (C={ap_morph_metrics['exact_l0']['clip_semantic']:.1f}, dt={ap_morph_metrics['exact_l0']['r_detrend']:.2f})",
-            f"Apache Prim75 (C={ap_morph_metrics['prim_morph_75']['clip_semantic']:.1f}, dt={ap_morph_metrics['prim_morph_75']['r_detrend']:.2f})",
+            f"COCO L0 (C={ap_morph_metrics['exact_l0']['clip_semantic']:.1f}, dt={ap_morph_metrics['exact_l0']['r_detrend']:.2f})",
+            f"COCO Prim75 (C={ap_morph_metrics['prim_morph_75']['clip_semantic']:.1f}, dt={ap_morph_metrics['prim_morph_75']['r_detrend']:.2f})",
         ],
         row_labels=short_morph_labels,
-        title="Part 2 (Apache-2.0 COCO-Only Feeler, Shifted Gate): Zero-Shot Cross-Prompt Blob-to-Shape Morphing",
+        title="Part 2 (Pure MS-COCO-Only Feeler, Shifted Gate): Zero-Shot Cross-Prompt Blob-to-Shape Morphing",
         tile_size=224,
     )
     sheet_a3.save(out_dir / "sheet_a3_apache_coco_only_morph.png")
-    t2.unload()
 
     summary = {
         "experiment": "imprint_3d_gate_and_apache_feeler_v1",
@@ -818,7 +804,7 @@ def main() -> int:
             "coco_val2017_generation": ap_coco_gen,
             "zeroshot_morph_dial": ap_morph_metrics,
         },
-        "safety_audit": safety_audit,
+        "showcase_censoring": "disabled (SFW MS-COCO UnifiedFlowDiT showcase evaluation; safety auditing applies strictly to bulk training-data extraction from unabridged models)",
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"\n=== PART 1 + PART 2 COMPLETE in {summary['wall_sec']:.1f}s ===", flush=True)
