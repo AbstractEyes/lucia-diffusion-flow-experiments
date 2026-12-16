@@ -422,7 +422,7 @@ def _load_c007_dit(device: torch.device) -> Tuple[nn.Module, torch.Tensor, torch
     from geofractal.model.unified_flow_dit.flow_dit import UnifiedFlowDiT, UnifiedFlowDiTConfig
     from geofractal.model.unified_flow_dit.lucia_scene import LuciaSceneDocumentEncoderConfig
 
-    repo = "AbstractPhil/unified-flow-dit-base-coco512-lucia2b-c007"
+    repo = "AbstractPhil/unified-flow-dit-base-coco512-lucia-2b-c007"
     hf_m = AutoModel.from_pretrained(repo, trust_remote_code=True)
     cfg = hf_m.config
     dit_cfg = UnifiedFlowDiTConfig(
@@ -791,6 +791,7 @@ def main() -> int:
     ap.add_argument("--hf-repo", default="AbstractPhil/lucia-diffusion-flow-loras")
     ap.add_argument("--hf-prefix", default="imprint_3d_full_spectrum_v1")
     ap.add_argument("--hf-dataset-repo", default="AbstractPhil/lucia-imprint3d-spectrum-200")
+    ap.add_argument("--resume-from-hf-dataset", default="")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -802,27 +803,8 @@ def main() -> int:
     tok_hf = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
 
     # -------------------------------------------------------------------------
-    # PHASE 1: 200 Full-Spectrum Runtime 3D Scenes + Qwen 2.1 Painting + WD Audit
+    # PHASE 1: 200 Full-Spectrum Runtime 3D Scenes (Live Qwen 2.1 OR Fast HF Parquet Resume)
     # -------------------------------------------------------------------------
-    n_3d_total = args.n_3d_train + args.n_3d_eval
-    print(f"=== PHASE 1: FULL 3D SPECTRUM ({n_3d_total} scenes: 20 envs x 8 assemblies x 6 cameras) ===", flush=True)
-
-    specs, snaps, bundles = [], [], []
-    for i in range(n_3d_total):
-        is_eval = i >= args.n_3d_train
-        seed = (20000 + (i - args.n_3d_train)) if is_eval else (10000 + i)
-        arch = BACKGROUND_ARCHETYPES[i % len(BACKGROUND_ARCHETYPES)]
-        asm = BLOB_ASSEMBLIES[(i // len(BACKGROUND_ARCHETYPES) + i) % len(BLOB_ASSEMBLIES)]
-        cprof = CAMERA_PROFILES[i % len(CAMERA_PROFILES)]
-        sp = build_random_scene_spec(seed=seed, archetype=arch, assembly=asm, camera_profile=cprof)
-        assert_safe_prompt(sp.scene_prompt, context=f"spectrum_{i:03d}")
-        sn = render_scene_3d(sp, height=args.resolution, width=args.resolution, device=device)
-        bu = undertone_from_scene_snap(sn, out_h=64, out_w=64, patch_size=2, min_tokens=2)
-        specs.append(sp)
-        snaps.append(sn)
-        bundles.append(bu)
-    print(f"[AUDIT] Prompt vocabulary linter PASS on all {n_3d_total} full-spectrum prompts (0 banned tokens)", flush=True)
-
     wd_auditor = WDSafetyAuditor(device="cpu")
     safety_audit: Dict[str, Any] = {
         "prompt_linter_passed": True,
@@ -839,73 +821,131 @@ def main() -> int:
         "student_hard_redacted": [],
     }
 
-    comfy = ComfyClient(args.comfy_url, Path(args.comfy_input), Path(args.comfy_output))
-    comfy.wait_ready(timeout_s=180)
-
+    specs, snaps, bundles = [], [], []
     teacher_pils: List[Image.Image] = []
     teacher_wd_records: List[Dict[str, Any]] = []
-    t_q0 = time.monotonic()
-    for i in range(n_3d_total):
-        kept_im: Optional[Image.Image] = None
-        kept_aud: Optional[Dict[str, Any]] = None
-        for attempt in range(4):
-            if attempt > 0:
-                alt_seed = 80000 + i * 29 + attempt
-                sp_alt = build_random_scene_spec(
-                    seed=alt_seed,
-                    archetype=specs[i].archetype,
-                    assembly="multi_monolith_cluster",
-                    camera_profile=specs[i].camera_profile,
+    resume_ds = args.resume_from_hf_dataset.strip()
+
+    if resume_ds:
+        from huggingface_hub import hf_hub_download
+
+        print(f"=== PHASE 1 (FAST RESUME): LOADING AUDITED FULL-SPECTRUM DATASET FROM {resume_ds} ===", flush=True)
+        tr_pq = hf_hub_download(repo_id=resume_ds, repo_type="dataset", filename="data/train-00000-of-00001.parquet", token=tok_hf or None)
+        ev_pq = hf_hub_download(repo_id=resume_ds, repo_type="dataset", filename="data/eval-00000-of-00001.parquet", token=tok_hf or None)
+        t_tr = pq.read_table(tr_pq)
+        t_ev = pq.read_table(ev_pq)
+        args.n_3d_train = int(t_tr.num_rows)
+        args.n_3d_eval = int(t_ev.num_rows)
+        n_3d_total = args.n_3d_train + args.n_3d_eval
+        for tbl in (t_tr, t_ev):
+            for r_i in range(tbl.num_rows):
+                seed = int(tbl["seed"][r_i].as_py())
+                arch = str(tbl["archetype"][r_i].as_py())
+                asm = str(tbl["assembly"][r_i].as_py())
+                cprof = str(tbl["camera_profile"][r_i].as_py())
+                prompt_saved = str(tbl["prompt"][r_i].as_py())
+                assert_safe_prompt(prompt_saved, context=f"resume_{len(specs):03d}")
+                sp = build_random_scene_spec(seed=seed, archetype=arch, assembly=asm, camera_profile=cprof)
+                sp.scene_prompt = prompt_saved
+                sn = render_scene_3d(sp, height=args.resolution, width=args.resolution, device=device)
+                bu = undertone_from_scene_snap(sn, out_h=64, out_w=64, patch_size=2, min_tokens=2)
+                rgb_bytes = tbl["rgb"][r_i].as_py()["bytes"]
+                im = Image.open(io.BytesIO(rgb_bytes)).convert("RGB").resize((args.resolution, args.resolution), Image.BICUBIC)
+                c_max = float(tbl["wd_child_max"][r_i].as_py())
+                e_max = float(tbl["wd_explicit"][r_i].as_py())
+                specs.append(sp)
+                snaps.append(sn)
+                bundles.append(bu)
+                teacher_pils.append(im)
+                teacher_wd_records.append({"child_max": c_max, "explicit": e_max})
+                safety_audit["teacher_kept"] += 1
+                safety_audit["teacher_attempts"] += 1
+                safety_audit["teacher_kept_max_scores"]["child_max"] = max(safety_audit["teacher_kept_max_scores"]["child_max"], c_max)
+                safety_audit["teacher_kept_max_scores"]["explicit"] = max(safety_audit["teacher_kept_max_scores"]["explicit"], e_max)
+        print(f"[PHASE1:RESUME] Loaded {args.n_3d_train} train + {args.n_3d_eval} eval audited 3D scenes & snapped exact geometry in {time.monotonic() - t_all0:.1f}s", flush=True)
+        dataset_publish_info: Dict[str, Any] = {"dataset_repo": resume_ds, "train_rows": args.n_3d_train, "eval_rows": args.n_3d_eval, "resumed": True}
+    else:
+        n_3d_total = args.n_3d_train + args.n_3d_eval
+        print(f"=== PHASE 1: FULL 3D SPECTRUM ({n_3d_total} scenes: 20 envs x 8 assemblies x 6 cameras) ===", flush=True)
+        for i in range(n_3d_total):
+            is_eval = i >= args.n_3d_train
+            seed = (20000 + (i - args.n_3d_train)) if is_eval else (10000 + i)
+            arch = BACKGROUND_ARCHETYPES[i % len(BACKGROUND_ARCHETYPES)]
+            asm = BLOB_ASSEMBLIES[(i // len(BACKGROUND_ARCHETYPES) + i) % len(BLOB_ASSEMBLIES)]
+            cprof = CAMERA_PROFILES[i % len(CAMERA_PROFILES)]
+            sp = build_random_scene_spec(seed=seed, archetype=arch, assembly=asm, camera_profile=cprof)
+            assert_safe_prompt(sp.scene_prompt, context=f"spectrum_{i:03d}")
+            sn = render_scene_3d(sp, height=args.resolution, width=args.resolution, device=device)
+            bu = undertone_from_scene_snap(sn, out_h=64, out_w=64, patch_size=2, min_tokens=2)
+            specs.append(sp)
+            snaps.append(sn)
+            bundles.append(bu)
+        print(f"[AUDIT] Prompt vocabulary linter PASS on all {n_3d_total} full-spectrum prompts (0 banned tokens)", flush=True)
+
+        comfy = ComfyClient(args.comfy_url, Path(args.comfy_input), Path(args.comfy_output))
+        comfy.wait_ready(timeout_s=180)
+        t_q0 = time.monotonic()
+        for i in range(n_3d_total):
+            kept_im: Optional[Image.Image] = None
+            kept_aud: Optional[Dict[str, Any]] = None
+            for attempt in range(4):
+                if attempt > 0:
+                    alt_seed = 80000 + i * 29 + attempt
+                    sp_alt = build_random_scene_spec(
+                        seed=alt_seed,
+                        archetype=specs[i].archetype,
+                        assembly="multi_monolith_cluster",
+                        camera_profile=specs[i].camera_profile,
+                    )
+                    assert_safe_prompt(sp_alt.scene_prompt, context=f"spectrum_{i:03d}_r{attempt}")
+                    sn_alt = render_scene_3d(sp_alt, height=args.resolution, width=args.resolution, device=device)
+                    bu_alt = undertone_from_scene_snap(sn_alt, out_h=64, out_w=64, patch_size=2, min_tokens=2)
+                    specs[i], snaps[i], bundles[i] = sp_alt, sn_alt, bu_alt
+
+                ctrl_name = f"spec3d_depth_{i:03d}_a{attempt}.png"
+                _depth_to_pil(snaps[i].depth_inv).save(Path(args.comfy_input) / ctrl_name)
+                graph = build_pass1_t2i_fun_control_graph(
+                    prompt=specs[i].scene_prompt,
+                    control_image_filename=ctrl_name,
+                    seed=7000 + specs[i].seed + attempt * 137,
+                    filename_prefix=f"spec3d_t_{i:03d}_a{attempt}",
+                    resolution=args.resolution,
+                    strength=0.84,
+                    start_percent=0.0,
+                    end_percent=0.88,
+                    keep_alpha=False,
                 )
-                assert_safe_prompt(sp_alt.scene_prompt, context=f"spectrum_{i:03d}_r{attempt}")
-                sn_alt = render_scene_3d(sp_alt, height=args.resolution, width=args.resolution, device=device)
-                bu_alt = undertone_from_scene_snap(sn_alt, out_h=64, out_w=64, patch_size=2, min_tokens=2)
-                specs[i], snaps[i], bundles[i] = sp_alt, sn_alt, bu_alt
+                out_img_p = comfy.run_graph(graph, timeout_s=180)
+                safety_audit["teacher_attempts"] += 1
+                im = Image.open(out_img_p).convert("RGB").resize((args.resolution, args.resolution), Image.BICUBIC)
+                aud = wd_auditor.screen(im)
+                try:
+                    Path(out_img_p).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                if aud["passed"]:
+                    for mk in safety_audit["teacher_kept_max_scores"]:
+                        safety_audit["teacher_kept_max_scores"][mk] = max(safety_audit["teacher_kept_max_scores"][mk], aud[mk])
+                    kept_im = im
+                    kept_aud = aud
+                    break
+                safety_audit["teacher_purged"] += 1
+                safety_audit["teacher_purge_events"].append({"scene_idx": i, "attempt": attempt, "archetype": specs[i].archetype, "assembly": specs[i].assembly, "reasons": aud["reasons"]})
+                print(f"[AUDIT:T1_PURGED] teacher scene {i:03d} attempt {attempt}: {aud['reasons']}", flush=True)
 
-            ctrl_name = f"spec3d_depth_{i:03d}_a{attempt}.png"
-            _depth_to_pil(snaps[i].depth_inv).save(Path(args.comfy_input) / ctrl_name)
-            graph = build_pass1_t2i_fun_control_graph(
-                prompt=specs[i].scene_prompt,
-                control_image_filename=ctrl_name,
-                seed=7000 + specs[i].seed + attempt * 137,
-                filename_prefix=f"spec3d_t_{i:03d}_a{attempt}",
-                resolution=args.resolution,
-                strength=0.84,
-                start_percent=0.0,
-                end_percent=0.88,
-                keep_alpha=False,
-            )
-            out_img_p = comfy.run_graph(graph, timeout_s=180)
-            safety_audit["teacher_attempts"] += 1
-            im = Image.open(out_img_p).convert("RGB").resize((args.resolution, args.resolution), Image.BICUBIC)
-            aud = wd_auditor.screen(im)
-            try:
-                Path(out_img_p).unlink(missing_ok=True)
-            except Exception:
-                pass
-            if aud["passed"]:
-                for mk in safety_audit["teacher_kept_max_scores"]:
-                    safety_audit["teacher_kept_max_scores"][mk] = max(safety_audit["teacher_kept_max_scores"][mk], aud[mk])
-                kept_im = im
-                kept_aud = aud
-                break
-            safety_audit["teacher_purged"] += 1
-            safety_audit["teacher_purge_events"].append({"scene_idx": i, "attempt": attempt, "archetype": specs[i].archetype, "assembly": specs[i].assembly, "reasons": aud["reasons"]})
-            print(f"[AUDIT:T1_PURGED] teacher scene {i:03d} attempt {attempt}: {aud['reasons']}", flush=True)
+            if kept_im is None or kept_aud is None:
+                raise RuntimeError(f"Scene {i:03d} failed WD-EVA02 safety audit across all 4 attempts")
+            kept_im.save(teacher_dir / f"scene_{i:03d}.png")
+            teacher_pils.append(kept_im)
+            teacher_wd_records.append(kept_aud)
+            safety_audit["teacher_kept"] += 1
+            if (i + 1) % 20 == 0 or i == n_3d_total - 1:
+                print(f"[PHASE1] Qwen 2.1 painted & audited {i + 1}/{n_3d_total} scenes (purged={safety_audit['teacher_purged']}, {time.monotonic() - t_q0:.1f}s)", flush=True)
 
-        if kept_im is None or kept_aud is None:
-            raise RuntimeError(f"Scene {i:03d} failed WD-EVA02 safety audit across all 4 attempts")
-        kept_im.save(teacher_dir / f"scene_{i:03d}.png")
-        teacher_pils.append(kept_im)
-        teacher_wd_records.append(kept_aud)
-        safety_audit["teacher_kept"] += 1
-        if (i + 1) % 20 == 0 or i == n_3d_total - 1:
-            print(f"[PHASE1] Qwen 2.1 painted & audited {i + 1}/{n_3d_total} scenes (purged={safety_audit['teacher_purged']}, {time.monotonic() - t_q0:.1f}s)", flush=True)
-
-    # Shut down ComfyUI cleanly so Phases 2-4 own 100% of GPU VRAM
-    subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
-    time.sleep(2.0)
-    torch.cuda.empty_cache()
+        subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
+        time.sleep(2.0)
+        torch.cuda.empty_cache()
+        dataset_publish_info = {}
 
     da_eval = DepthAnythingEvaluator(device)
     teacher_all_r, teacher_all_rho = [], []
@@ -919,7 +959,7 @@ def main() -> int:
     teacher_eval_rho = teacher_all_rho[args.n_3d_train:]
     print(f"[PHASE1] Teacher 3D alignment: all={np.mean(teacher_all_r):.4f} | held-out 20={np.mean(teacher_eval_r):.4f} (rho={np.mean(teacher_eval_rho):.4f})", flush=True)
 
-    # Contact Sheet 1: 10 diverse held-out environments x full 3D stack (2 rows of 5 pairs? Clean 10-row x 5-col showcase!)
+    # Contact Sheet 1: 10 diverse held-out environments x full 3D stack
     sheet1_rows = []
     for k_i in range(0, args.n_3d_eval, 2):
         gi = args.n_3d_train + k_i
@@ -937,8 +977,7 @@ def main() -> int:
         title=f"Full 3D Spectrum (20 Envs x 8 Assemblies x 6 Cameras) | Teacher Held-Out r={np.mean(teacher_eval_r):.3f}",
     ).save(out_dir / "sheet1_spectrum_20_environments_and_camera_angles.png")
 
-    dataset_publish_info: Dict[str, Any] = {}
-    if tok_hf and args.hf_dataset_repo:
+    if (not resume_ds) and tok_hf and args.hf_dataset_repo:
         dataset_publish_info = _publish_spectrum_dataset_hf(
             specs=specs, snaps=snaps, bundles=bundles, teacher_pils=teacher_pils,
             teacher_rs=teacher_all_r, teacher_wd=teacher_wd_records,
