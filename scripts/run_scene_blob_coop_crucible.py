@@ -814,7 +814,7 @@ def main() -> int:
     # -------------------------------------------------------------------------
     print("=== [1/6] LOADING 2,000 MULTI-OBJECT REAL MS-COCO PHOTOS + FITTING LABELED 3D PRIMITIVES ===", flush=True)
     coco_root = Path(args.coco_root)
-    tr_pils, tr_caps, _, tr_lmasks = _stream_coco_with_labeled_instances(
+    tr_pils, tr_caps, tr_iids, tr_lmasks = _stream_coco_with_labeled_instances(
         coco_root, "train2017", args.n_coco_train, resolution=args.resolution, seed=2026, prefer_multi_object=True
     )
     ev_pils, ev_caps, ev_iids, ev_lmasks = _stream_coco_with_labeled_instances(
@@ -1026,6 +1026,8 @@ def main() -> int:
     with torch.no_grad():
         x_zb, gh_zb, gw_zb = _patchify_4d(lat_ev[:2].to(device), 2)
         t_zb = torch.tensor([0.75, 0.75], device=device)
+        cond_zb = cond_ev[:2].to(device=device, dtype=torch.float32)
+        cmask_zb = cmask_ev[:2].to(device=device)
         sc_zb = dit.encode_scene_bundle(
             sc_pack_ev["sec_embs"][:2].to(device, dtype=torch.float32),
             sc_pack_ev["role_ids"][:2].to(device),
@@ -1034,12 +1036,12 @@ def main() -> int:
             sc_pack_ev["valid_mask"][:2].to(device),
         )
         v_pre_zb, _ = dit(
-            x_zb, t_zb, gh_zb, gw_zb, cond=cond_ev[:2].to(device), cond_valid_mask=cmask_ev[:2].to(device), find_enabled=False,
+            x_zb, t_zb, gh_zb, gw_zb, cond=cond_zb, cond_valid_mask=cmask_zb, find_enabled=False,
             scene_cond=sc_zb.scene_tokens, scene_valid_mask=sc_zb.scene_mask, scene_global=sc_zb.scene_global, scene_scale=1.0,
             imprint3d_undertone=None, imprint3d_scale=0.0, scene_blob_coop_scale=0.0,
         )
         v_all_zb, _ = dit(
-            x_zb, t_zb, gh_zb, gw_zb, cond=cond_ev[:2].to(device), cond_valid_mask=cmask_ev[:2].to(device), find_enabled=False,
+            x_zb, t_zb, gh_zb, gw_zb, cond=cond_zb, cond_valid_mask=cmask_zb, find_enabled=False,
             scene_cond=sc_zb.scene_tokens, scene_valid_mask=sc_zb.scene_mask, scene_global=sc_zb.scene_global, scene_scale=1.0,
             imprint3d_undertone=u_ev_l2[:2].to(device), imprint3d_scale=1.0, imprint3d_token_cluster_map=cm_ev_l2[:2].to(device),
             scene_blob_assign_mask=sc_pack_ev["assign_mask"][:2].to(device), scene_blob_coop_scale=1.0,
@@ -1310,6 +1312,8 @@ def main() -> int:
         "gpu": torch.cuda.get_device_name(0),
         "base_repo": "AbstractPhil/unified-flow-dit-base-coco512-lucia-2b-c007",
         "data_manifest": f"{len(tr_pils)} real MS-COCO train2017 multi-object photos ONLY (0 Qwen renders, 0 synthetic 3D teacher images)",
+        "coco_train_image_ids": [int(x) for x in tr_iids],
+        "coco_eval_image_ids": [int(x) for x in ev_iids],
         "zero_birth_max_err": zb_err,
         "taper_config": {
             "taper_lo_base": args.taper_lo_base,
