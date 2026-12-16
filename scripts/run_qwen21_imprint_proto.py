@@ -687,13 +687,24 @@ def main() -> int:
     for d in (out_dir, sheets_dir, data_dir, layers_dir / "humans", layers_dir / "objects", layers_dir / "scenes"):
         d.mkdir(parents=True, exist_ok=True)
 
+    if not args.skip_upload:
+        from huggingface_hub import HfApi
+
+        _tok = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
+        if not _tok:
+            raise RuntimeError("Missing HF_WRITE_TOKEN / HF_TOKEN for Hugging Face upload (preflight check).")
+        _who = HfApi(token=_tok).whoami()
+        print(f"[HF PREFLIGHT] Authenticated as {_who.get('name')} — write upload verified BEFORE GPU run!", flush=True)
+
     comfy = ComfyClient(args.comfy_url, Path(args.comfy_input), Path(args.comfy_output))
     comfy.wait_ready()
 
     depth_est = DepthEstimator(device="cuda")
     auditor = WDSafetyAuditor(device="cuda")
 
-    poses = sample_diverse_mannequin_poses(n_poses=args.n_poses, resolution=args.resolution)
+    # Oversample slightly (n_poses + 10) so we still land a full 50 audit-passed poses even if a few edge silhouettes purge
+    target_kept = args.n_poses
+    poses = sample_diverse_mannequin_poses(n_poses=target_kept + 10, resolution=args.resolution)
 
     # -------------------------------------------------------------------------
     # PHASE 0: 2-POSE LIVE CALIBRATION SMOKE (Pass 1A vs 1B; Pass 2 lnm T vs F)
@@ -795,9 +806,9 @@ def main() -> int:
         ).save(sheets_dir / "calibration_smoke_compare.png")
 
     # -------------------------------------------------------------------------
-    # PHASE 1: 50 POSES -> HUMAN IMPRINTS + 100 GEOMETRIC DEPTH VARIANTS
+    # PHASE 1: TARGET 50 KEPT POSES -> HUMAN IMPRINTS + 100 GEOMETRIC VARIANTS
     # -------------------------------------------------------------------------
-    print(f"\n================ PHASE 1: {len(poses)} POSES x (1 IMPRINT + 2 GEOM VARIANTS) ================", flush=True)
+    print(f"\n================ PHASE 1: TARGET {target_kept} KEPT POSES (POOL={len(poses)}) ================", flush=True)
     pose_rows_parquet: List[Dict[str, Any]] = []
     pass1_tiles: List[Tuple[str, Image.Image]] = []
     pass2_strips: List[Tuple[str, List[Image.Image]]] = []
@@ -822,7 +833,8 @@ def main() -> int:
             return False
         return True
 
-    arch_names = [a.name for a in GEOMETRIC_ARCHETYPES]
+    # Standing full-body poses use the 7 architectural room/outdoor archetypes (reserve table_and_wall for sitting/upper-body & Phase 2/3!)
+    standing_arch_names = [a.name for a in GEOMETRIC_ARCHETYPES if a.name != "table_and_wall"]
     angle_schedule = [
         (-4.0, -14.0),
         (-2.0, 12.0),
@@ -835,35 +847,47 @@ def main() -> int:
     ]
 
     for idx, item in enumerate(poses):
-        pose_id = item["pose_id"]
+        if len(pose_rows_parquet) >= target_kept:
+            break
+        pose_id = f"pose_{len(pose_rows_parquet) + 1:02d}"
         subj = ADULT_SUBJECT_CATALOG[idx % len(ADULT_SUBJECT_CATALOG)]
         mask_u8 = np.asarray(item["mask_pil"], dtype=np.uint8)
         geom = extract_pose_geometry(mask_u8)
         mann_depth = build_masked_mannequin_depth(depth_est, item["image_pil"], mask_u8)
         pose_phrase = str(item["cues"]["pose_phrase"])
 
-        # Pass 1: Adult human-form imprint (zero mannequin skin/color)
+        # Pass 1: Adult human-form imprint (zero mannequin skin/color) + low-IoU fallback retry
         p1 = run_pass1_imprint(
             comfy, depth_est, pose_id, mann_depth, mask_u8, subj, pose_phrase,
             seed=10000 + idx * 17, method=chosen_p1_method, resolution=args.resolution,
         )
+        if p1["pose_mask_iou"] < 0.40:
+            alt_method = "native_rgba" if chosen_p1_method != "native_rgba" else "studio_then_bgrm"
+            p1_alt = run_pass1_imprint(
+                comfy, depth_est, pose_id, mann_depth, mask_u8, subj, pose_phrase,
+                seed=15000 + idx * 17, method=alt_method, resolution=args.resolution,
+            )
+            if p1_alt["pose_mask_iou"] > p1["pose_mask_iou"]:
+                print(f"[RETRY P1] {pose_id} rescued IoU {p1['pose_mask_iou']:.2f} -> {p1_alt['pose_mask_iou']:.2f} via {alt_method}", flush=True)
+                p1 = p1_alt
+
         a_p1 = auditor.screen(Image.fromarray(p1["rgba"], mode="RGBA"))
         if not _record_audit(a_p1):
             audit_stats["purged_poses"] += 1
-            print(f"[PURGE] {pose_id} Pass 1 failed safety screen: {a_p1['reasons']}", flush=True)
+            print(f"[PURGE] cand#{idx+1} Pass 1 failed safety screen: {a_p1['reasons']}", flush=True)
             continue
 
         # Build feathered + inverted mask strictly from Pass 1's clean foreground alpha!
-        # Fall back to mannequin mask if alpha is unexpectedly degenerate
-        fg_mask_for_p2 = p1["fg_mask_u8"] if p1["solid_fg_frac"] >= 0.04 else mask_u8
+        fg_mask_for_p2 = p1["fg_mask_u8"] if (p1["solid_fg_frac"] >= 0.04 and p1["pose_mask_iou"] >= 0.30) else mask_u8
         mforms = make_mask_forms(fg_mask_for_p2, grow_px=12, core_erode_px=5, feather_px=12)
         p1_geom = extract_pose_geometry(fg_mask_for_p2)
 
-        # Pick 2 distinct geometric archetypes + camera angles for this pose
-        arch1 = arch_names[(idx * 2) % len(arch_names)]
-        arch2 = arch_names[(idx * 2 + 3) % len(arch_names)]
+        # Pick 2 distinct physically coherent geometric archetypes + camera angles for this pose
+        is_sitting = item["cues"]["posture"] in ("sitting", "kneeling", "crouching", "squatting")
+        arch1 = standing_arch_names[(idx * 2) % len(standing_arch_names)]
+        arch2 = "table_and_wall" if (is_sitting and idx % 2 == 0) else standing_arch_names[(idx * 2 + 3) % len(standing_arch_names)]
         p1_pitch, p1_yaw = angle_schedule[(idx * 2) % len(angle_schedule)]
-        p2_pitch, p2_yaw = angle_schedule[(idx * 2 + 1) % len(angle_schedule)]
+        p2_pitch, p2_yaw = (-10.0, 6.0) if arch2 == "table_and_wall" else angle_schedule[(idx * 2 + 1) % len(angle_schedule)]
 
         v1 = run_pass2_variant(
             comfy, depth_est, pose_id, "v1", p1["char_on_gray"], p1["fg_depth_f32"], mforms,
@@ -1483,7 +1507,8 @@ configs:
     if not args.skip_upload:
         from huggingface_hub import HfApi
 
-        api = HfApi()
+        _tok = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
+        api = HfApi(token=_tok or None)
         api.create_repo(repo_id=args.hf_repo, repo_type="dataset", private=args.hf_private, exist_ok=True)
         api.upload_folder(
             repo_id=args.hf_repo,
