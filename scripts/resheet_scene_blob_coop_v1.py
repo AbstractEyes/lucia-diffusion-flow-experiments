@@ -202,7 +202,7 @@ def main() -> int:
     n_ev = len(ev_caps)
     cond_ev, cmask_ev = all_cond[:n_ev], all_cmask[:n_ev]
     cond_neutral = all_cond[n_ev : n_ev + 1].expand(len(swap_pairs), -1, -1).contiguous()
-    cmask_neutral = all_cmask[n_ev : n_ev + 1].expand(len(swap_pairs), -1, -1).contiguous()
+    cmask_neutral = all_cmask[n_ev : n_ev + 1].expand(len(swap_pairs), -1).contiguous()
     cond_3d, cmask_3d = all_cond[n_ev + 1 :], all_cmask[n_ev + 1 :]
     uncond_emb_dev, uncond_mask_dev = uncond_emb.to(device), uncond_mask.to(device)
 
