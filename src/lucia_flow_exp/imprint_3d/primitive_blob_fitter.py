@@ -47,6 +47,7 @@ class FittedPrimitive3D:
     depth_base: float           # median inverse depth in [0, 1]
     depth_thickness: float      # relief thickness
     area_frac: float            # fraction of image pixels
+    source_idx: int = -1        # index into caller's instance_masks (-1 for depth fallback)
 
 
 def rasterize_coco_segmentation(
@@ -267,10 +268,10 @@ def fit_primitive_blobs_from_masks_and_depth(
         d_t = F.interpolate(d_t[None, None], size=(out_h, out_w), mode="bilinear", align_corners=False)[0, 0]
     d_np = d_t.clamp(0.0, 1.0).numpy()
 
-    # Prepare binary instance masks on `(out_h, out_w)`
-    norm_masks: List[np.ndarray] = []
+    # Prepare binary instance masks on `(out_h, out_w)` preserving original source index
+    norm_masks: List[Tuple[int, np.ndarray]] = []
     if instance_masks:
-        for m in instance_masks:
+        for src_i, m in enumerate(instance_masks):
             if m is None:
                 continue
             mt = m.detach().float().cpu() if isinstance(m, torch.Tensor) else torch.from_numpy(np.asarray(m, dtype=np.float32))
@@ -281,13 +282,13 @@ def fit_primitive_blobs_from_masks_and_depth(
             mb = (mt.numpy() > 0.35).astype(np.float32)
             frac = float(mb.mean())
             if min_area_frac <= frac <= 0.88:
-                norm_masks.append(mb)
+                norm_masks.append((src_i, mb))
     if not norm_masks:
-        norm_masks = _extract_fallback_fg_masks_from_depth(d_np, max_blobs=min(4, max_instances))
+        norm_masks = [(-1, mb) for mb in _extract_fallback_fg_masks_from_depth(d_np, max_blobs=min(4, max_instances))]
 
     # Build union background mask and fit clean planar horizon (zero leaked background edges!)
     fg_union = np.zeros((out_h, out_w), dtype=np.float32)
-    for mb in norm_masks:
+    for _, mb in norm_masks:
         fg_union = np.maximum(fg_union, mb)
     bg_depth, bg_normals = _fit_background_plane(d_np, 1.0 - fg_union)
 
@@ -297,7 +298,7 @@ def fit_primitive_blobs_from_masks_and_depth(
 
     rng = random.Random(int(seed))
     candidates: List[Tuple[float, FittedPrimitive3D]] = []
-    for mb in norm_masks:
+    for src_i, mb in norm_masks:
         sel = mb > 0.5
         n_px = int(sel.sum())
         if n_px < 6:
@@ -354,6 +355,7 @@ def fit_primitive_blobs_from_masks_and_depth(
                     depth_base=d_med,
                     depth_thickness=d_thick,
                     area_frac=float(n_px) / float(out_h * out_w),
+                    source_idx=int(src_i),
                 ),
             )
         )
@@ -372,6 +374,7 @@ def fit_primitive_blobs_from_masks_and_depth(
                 depth_base=pr.depth_base,
                 depth_thickness=pr.depth_thickness,
                 area_frac=pr.area_frac,
+                source_idx=pr.source_idx,
             )
         )
 
@@ -420,3 +423,72 @@ def fit_primitive_blobs_from_masks_and_depth(
         min_blob_id=ID_FIRST_BLOB,
     )
     return bundle, fitted
+
+
+@torch.no_grad()
+def build_custom_primitives_undertone(
+    primitives: Sequence[FittedPrimitive3D],
+    *,
+    out_h: int = 64,
+    out_w: int = 64,
+    patch_size: int = 2,
+    floor_slope_y: float = 0.22,
+    floor_depth_base: float = 0.34,
+    device: Optional[torch.device] = None,
+) -> BlobUndertoneBundle:
+    """Render an explicit list of user-placed `FittedPrimitive3D` blobs into the exact 16-ch undertone.
+
+    Cluster ID `1..K` is assigned in descending `depth_base` (nearest-first), matching `ZeroBornSceneBlobBridge`.
+    """
+    dev = device or torch.device("cpu")
+    ys = np.linspace(-1.0, 1.0, out_h, dtype=np.float64)
+    xs = np.linspace(-1.0, 1.0, out_w, dtype=np.float64)
+    yy, xx = np.meshgrid(ys, xs, indexing="ij")
+
+    bg_depth = np.clip(floor_depth_base + floor_slope_y * yy, 0.08, 0.75).astype(np.float32)
+    ny_bg = -floor_slope_y * 1.5
+    n_len = math.sqrt(ny_bg * ny_bg + 1.0)
+    bg_normals = np.broadcast_to(
+        np.array([0.0, ny_bg / n_len, 1.0 / n_len], dtype=np.float32)[None, None, :], (out_h, out_w, 3)
+    ).copy()
+
+    zbuf = bg_depth.copy()
+    nbuf = bg_normals.copy()
+    obj_id = np.full((out_h, out_w), ID_FLOOR, dtype=np.int64)
+    fg_mask = np.zeros((out_h, out_w), dtype=np.float32)
+
+    for idx, pr in enumerate(primitives, start=1):
+        inside, d_p, n_p = _render_single_primitive(xx, yy, pr)
+        win = inside & (d_p >= (zbuf - 0.02))
+        zbuf = np.where(win, np.maximum(d_p, bg_depth + 0.04), zbuf)
+        nbuf = np.where(win[..., None], n_p, nbuf)
+        oid = ID_FIRST_BLOB + (pr.rank_id - 1 if pr.rank_id > 0 else idx - 1)
+        obj_id = np.where(win, oid, obj_id)
+        fg_mask = np.where(win, 1.0, fg_mask)
+
+    z_metric = 1.0 / np.clip(0.18 + 0.82 * zbuf, 0.12, 1.0)
+    wx = xx.astype(np.float32) * z_metric * 0.65
+    wy = -yy.astype(np.float32) * z_metric * 0.65
+    world_pos = np.stack([wx, wy, z_metric], axis=-1).astype(np.float32)
+
+    l_dir = np.array([-0.42, 0.58, 0.697], dtype=np.float32)
+    l_dir = l_dir / np.linalg.norm(l_dir)
+    lambert = np.clip((nbuf * l_dir[None, None, :]).sum(axis=-1), 0.0, 1.0)
+    clay_luma = np.clip(0.22 + 0.72 * lambert, 0.0, 1.0).astype(np.float32)
+    surface_mask = (1.0 - fg_mask).astype(np.float32)
+
+    return build_deterministic_3d_undertone(
+        depth_inv=torch.from_numpy(zbuf).to(dev),
+        normals_cam=torch.from_numpy(nbuf).to(dev),
+        world_pos=torch.from_numpy(world_pos).to(dev),
+        object_id=torch.from_numpy(obj_id).to(dev),
+        fg_mask=torch.from_numpy(fg_mask).to(dev),
+        surface_mask=torch.from_numpy(surface_mask).to(dev),
+        clay_luma=torch.from_numpy(clay_luma).to(dev),
+        out_h=out_h,
+        out_w=out_w,
+        patch_size=patch_size,
+        min_tokens=1,
+        max_clusters=max(len(primitives), 1),
+        min_blob_id=ID_FIRST_BLOB,
+    )
