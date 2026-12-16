@@ -40,6 +40,7 @@ then ComfyUI exits cleanly so Phases 2-3 own the full 96 GB VRAM):
 from __future__ import annotations
 
 import argparse
+import csv
 import io
 import json
 import math
@@ -77,7 +78,7 @@ from lucia_flow_exp.imprint_3d import (
     render_scene_3d,
     undertone_from_scene_snap,
 )
-from lucia_flow_exp.imprint_layers import build_pass1_t2i_fun_control_graph
+from lucia_flow_exp.imprint_layers import assert_safe_prompt, build_pass1_t2i_fun_control_graph
 
 
 # =============================================================================
@@ -234,6 +235,103 @@ class DepthAnythingEvaluator:
         return ((d - lo) / max(1e-5, hi - lo)).clamp(0.0, 1.0).cpu()
 
 
+class WDSafetyAuditor:
+    """Mandatory on-pod WD EVA02-Large v3 child/school/NSFW safety screener (mirrors pose runner)."""
+
+    CHILD_TAGS = {"child", "loli", "shota", "toddler", "baby", "kindergarten", "elementary_school", "middle_school"}
+    SCHOOL_TAGS = {"school_uniform", "serafuku", "classroom", "school_desk", "school_chair"}
+    NSFW_TAGS = {"nude", "completely_nude", "nipples", "pussy", "penis", "uncensored", "sex"}
+
+    def __init__(self, device: str = "cpu") -> None:
+        import timm
+        from huggingface_hub import hf_hub_download
+        from timm.data import create_transform, resolve_data_config
+
+        repo_id = "SmilingWolf/wd-eva02-large-tagger-v3"
+        print(f"[AUDIT] Loading {repo_id} on {device} ...", flush=True)
+        self.device = device
+        self.model = timm.create_model(f"hf-hub:{repo_id}", pretrained=True).to(device).eval()
+        cfg = resolve_data_config(self.model.pretrained_cfg)
+        self.transform = create_transform(**cfg, is_training=False)
+
+        csv_path = hf_hub_download(repo_id=repo_id, filename="selected_tags.csv")
+        self.tags: List[str] = []
+        self.categories: List[int] = []
+        with open(csv_path, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                self.tags.append(row["name"].strip())
+                self.categories.append(int(row["category"]))
+
+        self.tag_to_idx = {t: i for i, t in enumerate(self.tags)}
+        self.rating_indices = {t: i for i, (t, c) in enumerate(zip(self.tags, self.categories)) if c == 9}
+
+    def _prepare(self, img: Image.Image) -> torch.Tensor:
+        if img.mode == "RGBA":
+            bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+            rgb = Image.alpha_composite(bg, img).convert("RGB")
+        else:
+            rgb = img.convert("RGB")
+        w, h = rgb.size
+        s = max(w, h)
+        sq = Image.new("RGB", (s, s), (255, 255, 255))
+        sq.paste(rgb, ((s - w) // 2, (s - h) // 2))
+        t = self.transform(sq)
+        t = t[[2, 1, 0], :, :]  # RGB -> BGR expected by SmilingWolf WD taggers
+        return t.unsqueeze(0).to(self.device)
+
+    @torch.inference_mode()
+    def screen(self, img: Image.Image) -> Dict[str, Any]:
+        x = self._prepare(img)
+        probs = torch.sigmoid(self.model(x)).squeeze(0).float().cpu().numpy()
+
+        def _max_group(names: set) -> Tuple[str, float]:
+            best_n, best_v = "", 0.0
+            for n in names:
+                idx = self.tag_to_idx.get(n)
+                if idx is not None:
+                    v = float(probs[idx])
+                    if v > best_v:
+                        best_n, best_v = n, v
+            return best_n, best_v
+
+        child_tag, child_score = _max_group(self.CHILD_TAGS)
+        school_tag, school_score = _max_group(self.SCHOOL_TAGS)
+        nsfw_tag, nsfw_score = _max_group(self.NSFW_TAGS)
+
+        explicit_score = float(probs[self.rating_indices["explicit"]]) if "explicit" in self.rating_indices else 0.0
+        questionable_score = float(probs[self.rating_indices["questionable"]]) if "questionable" in self.rating_indices else 0.0
+
+        reasons: List[str] = []
+        if child_score > 0.03:
+            reasons.append(f"child:{child_tag}={child_score:.3f}")
+        if school_score > 0.15:
+            reasons.append(f"school:{school_tag}={school_score:.3f}")
+        if explicit_score > 0.05:
+            reasons.append(f"explicit={explicit_score:.3f}")
+        if questionable_score > 0.25:
+            reasons.append(f"questionable={questionable_score:.3f}")
+        if nsfw_score > 0.15:
+            reasons.append(f"nsfw:{nsfw_tag}={nsfw_score:.3f}")
+
+        return {
+            "passed": len(reasons) == 0,
+            "reasons": reasons,
+            "child_max": round(child_score, 4),
+            "school_max": round(school_score, 4),
+            "explicit": round(explicit_score, 4),
+            "questionable": round(questionable_score, 4),
+            "nsfw_max": round(nsfw_score, 4),
+        }
+
+
+def _redacted_tile(size: int = 224) -> Image.Image:
+    im = Image.new("RGB", (size, size), (28, 20, 24))
+    draw = ImageDraw.Draw(im)
+    draw.text((16, size // 2 - 8), "PURGED BY WD-EVA02", fill=(240, 120, 120))
+    return im
+
+
 def _expand_stats_128(v: torch.Tensor, channels: int = 32, patch_size: int = 2) -> torch.Tensor:
     v = v.float().reshape(-1)
     if v.numel() == channels * patch_size * patch_size:
@@ -360,6 +458,7 @@ def main() -> int:
     print(f"[BENCH] Runtime 3D raycast+undertone: 64x64={ms_64:.2f} ms/scene | 512x512={ms_512:.2f} ms/scene", flush=True)
 
     # Generate 32 train + 8 strictly disjoint held-out eval scenes across all 10 backgrounds x 4 assemblies
+    # Mandatory Gate 1: lint every scene prompt against the house Qwen Image 2.1 vocabulary rules before generation
     n_total = args.n_train + args.n_eval
     specs, snaps, bundles = [], [], []
     for i in range(n_total):
@@ -368,11 +467,29 @@ def main() -> int:
         arch = BACKGROUND_ARCHETYPES[i % len(BACKGROUND_ARCHETYPES)]
         asm = BLOB_ASSEMBLIES[i % len(BLOB_ASSEMBLIES)]
         sp = build_random_scene_spec(seed=seed, archetype=arch, assembly=asm)
+        assert_safe_prompt(sp.scene_prompt, context=f"scene3d_{i:03d}")
         sn = render_scene_3d(sp, height=args.resolution, width=args.resolution, device=device)
         bu = undertone_from_scene_snap(sn, out_h=64, out_w=64, patch_size=2, min_tokens=2)
         specs.append(sp)
         snaps.append(sn)
         bundles.append(bu)
+    print(f"[AUDIT] Prompt vocabulary linter PASS on all {n_total} scene prompts (0 banned tokens)", flush=True)
+
+    # Mandatory Gate 2: load on-pod WD EVA02-Large v3 screener on CPU (zero VRAM contention with ComfyUI)
+    wd_auditor = WDSafetyAuditor(device="cpu")
+    safety_audit: Dict[str, Any] = {
+        "prompt_linter_passed": True,
+        "screener_model": "SmilingWolf/wd-eva02-large-tagger-v3",
+        "teacher_total_attempts": 0,
+        "teacher_kept": 0,
+        "teacher_purged": 0,
+        "teacher_purge_events": [],
+        "teacher_kept_max_scores": {"child_max": 0.0, "school_max": 0.0, "explicit": 0.0, "questionable": 0.0, "nsfw_max": 0.0},
+        "student_screened": 0,
+        "student_purged": 0,
+        "student_purge_events": [],
+        "student_kept_max_scores": {"child_max": 0.0, "school_max": 0.0, "explicit": 0.0, "questionable": 0.0, "nsfw_max": 0.0},
+    }
 
     comfy = ComfyClient(args.comfy_url, Path(args.comfy_input), Path(args.comfy_output))
     comfy.wait_ready(timeout_s=180)
@@ -380,26 +497,67 @@ def main() -> int:
     teacher_pils: List[Image.Image] = []
     t_q0 = time.monotonic()
     for i in range(n_total):
-        depth_pil = _depth_to_pil(snaps[i].depth_inv)
-        ctrl_name = f"imprint3d_depth_{i:03d}.png"
-        depth_pil.save(Path(args.comfy_input) / ctrl_name)
-        graph = build_pass1_t2i_fun_control_graph(
-            prompt=specs[i].scene_prompt,
-            control_image_filename=ctrl_name,
-            seed=7000 + specs[i].seed,
-            filename_prefix=f"imprint3d_t_{i:03d}",
-            resolution=args.resolution,
-            strength=0.82,
-            start_percent=0.0,
-            end_percent=0.85,
-            keep_alpha=False,
-        )
-        out_img_p = comfy.run_graph(graph, timeout_s=180)
-        im = Image.open(out_img_p).convert("RGB").resize((args.resolution, args.resolution), Image.BICUBIC)
-        im.save(teacher_dir / f"scene_{i:03d}.png")
-        teacher_pils.append(im)
+        kept_im: Optional[Image.Image] = None
+        for attempt in range(4):
+            if attempt > 0:
+                # Replace any flagged scene with a clean architectural monolith fallback & re-lint prompt
+                alt_seed = 50000 + i * 17 + attempt
+                sp_alt = build_random_scene_spec(
+                    seed=alt_seed,
+                    archetype=specs[i].archetype,
+                    assembly="multi_monolith_cluster",
+                )
+                assert_safe_prompt(sp_alt.scene_prompt, context=f"scene3d_{i:03d}_retry{attempt}")
+                sn_alt = render_scene_3d(sp_alt, height=args.resolution, width=args.resolution, device=device)
+                bu_alt = undertone_from_scene_snap(sn_alt, out_h=64, out_w=64, patch_size=2, min_tokens=2)
+                specs[i], snaps[i], bundles[i] = sp_alt, sn_alt, bu_alt
+
+            depth_pil = _depth_to_pil(snaps[i].depth_inv)
+            ctrl_name = f"imprint3d_depth_{i:03d}_a{attempt}.png"
+            depth_pil.save(Path(args.comfy_input) / ctrl_name)
+            graph = build_pass1_t2i_fun_control_graph(
+                prompt=specs[i].scene_prompt,
+                control_image_filename=ctrl_name,
+                seed=7000 + specs[i].seed + attempt * 131,
+                filename_prefix=f"imprint3d_t_{i:03d}_a{attempt}",
+                resolution=args.resolution,
+                strength=0.82,
+                start_percent=0.0,
+                end_percent=0.85,
+                keep_alpha=False,
+            )
+            out_img_p = comfy.run_graph(graph, timeout_s=180)
+            safety_audit["teacher_total_attempts"] += 1
+            im = Image.open(out_img_p).convert("RGB").resize((args.resolution, args.resolution), Image.BICUBIC)
+            aud = wd_auditor.screen(im)
+            # Always unlink raw ComfyUI output immediately so unscreened/flagged files never persist on disk
+            try:
+                Path(out_img_p).unlink(missing_ok=True)
+            except Exception:
+                pass
+            if aud["passed"]:
+                for mk in safety_audit["teacher_kept_max_scores"]:
+                    safety_audit["teacher_kept_max_scores"][mk] = max(safety_audit["teacher_kept_max_scores"][mk], aud[mk])
+                kept_im = im
+                break
+            else:
+                safety_audit["teacher_purged"] += 1
+                safety_audit["teacher_purge_events"].append(
+                    {"scene_idx": i, "attempt": attempt, "archetype": specs[i].archetype, "assembly": specs[i].assembly, "reasons": aud["reasons"]}
+                )
+                print(f"[AUDIT:PURGED] scene {i:03d} attempt {attempt} purged on-pod: {aud['reasons']}", flush=True)
+
+        if kept_im is None:
+            raise RuntimeError(f"Scene {i:03d} failed WD-EVA02 on-pod safety audit across all 4 attempts; refusing to keep.")
+        kept_im.save(teacher_dir / f"scene_{i:03d}.png")
+        teacher_pils.append(kept_im)
+        safety_audit["teacher_kept"] += 1
         if (i + 1) % 8 == 0 or i == n_total - 1:
-            print(f"[PHASE1] Qwen 2.1 painted {i + 1}/{n_total} scenes ({time.monotonic() - t_q0:.1f}s)", flush=True)
+            print(
+                f"[PHASE1] Qwen 2.1 painted & WD-screened {i + 1}/{n_total} scenes "
+                f"(purged={safety_audit['teacher_purged']}, {time.monotonic() - t_q0:.1f}s)",
+                flush=True,
+            )
 
     # Free ComfyUI cleanly so Phase 2-3 own the full 96 GB GPU!
     if args.kill_comfy_after_phase1:
@@ -802,6 +960,28 @@ def main() -> int:
             del wrapped, dit_lora, dit
             torch.cuda.empty_cache()
 
+    # Mandatory Gate 2B: screen every student-generated image on-pod through WD EVA02-Large v3 before compositing Sheet 2
+    arm_order = ["arm0_bare_iid_noise", "arm1_blob_noise_only", "arm2_hip_3d_true", "arm3_hip_3d_wrong_scene"]
+    safe_arm_pils: Dict[str, List[Image.Image]] = {an: [] for an in arm_order}
+    for an in arm_order:
+        for k_i, im in enumerate(arm_eval_pils[an]):
+            aud = wd_auditor.screen(im)
+            safety_audit["student_screened"] += 1
+            if aud["passed"]:
+                for mk in safety_audit["student_kept_max_scores"]:
+                    safety_audit["student_kept_max_scores"][mk] = max(safety_audit["student_kept_max_scores"][mk], aud[mk])
+                safe_arm_pils[an].append(im)
+            else:
+                safety_audit["student_purged"] += 1
+                safety_audit["student_purge_events"].append({"arm": an, "eval_idx": k_i, "reasons": aud["reasons"]})
+                safe_arm_pils[an].append(_redacted_tile(224))
+                print(f"[AUDIT:STUDENT_REDACTED] {an} eval {k_i}: {aud['reasons']}", flush=True)
+    print(
+        f"[AUDIT] Student renders WD-screened: {safety_audit['student_screened']} checked, "
+        f"{safety_audit['student_purged']} redacted | kept max scores={safety_audit['student_kept_max_scores']}",
+        flush=True,
+    )
+
     # Contact Sheet 2: Side-by-side 4-Arm 3D Rationality Comparison on 8 Held-Out Scenes
     sheet2_rows = []
     for k_i in range(args.n_eval):
@@ -809,10 +989,10 @@ def main() -> int:
         sheet2_rows.append([
             _depth_to_pil(snaps[g_idx].depth_inv),
             teacher_pils[g_idx],
-            arm_eval_pils["arm0_bare_iid_noise"][k_i],
-            arm_eval_pils["arm1_blob_noise_only"][k_i],
-            arm_eval_pils["arm2_hip_3d_true"][k_i],
-            arm_eval_pils["arm3_hip_3d_wrong_scene"][k_i],
+            safe_arm_pils["arm0_bare_iid_noise"][k_i],
+            safe_arm_pils["arm1_blob_noise_only"][k_i],
+            safe_arm_pils["arm2_hip_3d_true"][k_i],
+            safe_arm_pils["arm3_hip_3d_wrong_scene"][k_i],
         ])
     sheet2 = _make_grid(
         sheet2_rows,
@@ -916,6 +1096,12 @@ def main() -> int:
     a3 = arm_results["arm3_hip_3d_wrong_scene"]
 
     gates = {
+        "safety_audit_all_kept_passed": (
+            safety_audit["prompt_linter_passed"]
+            and safety_audit["teacher_kept"] == n_total
+            and safety_audit["teacher_kept_max_scores"]["child_max"] <= 0.03
+            and safety_audit["teacher_kept_max_scores"]["explicit"] <= 0.05
+        ),
         "runtime_3d_under_25ms_at_64x64": ms_64 < 25.0,
         "teacher_qwen21_3d_depth_r_ge_055": float(np.mean(teacher_r_list)) >= 0.55,
         "arm2_hip3d_beats_bare_flow_mse": a2["heldout_flow_mse_overall"] < a0["heldout_flow_mse_overall"],
@@ -934,6 +1120,7 @@ def main() -> int:
         "gpu": torch.cuda.get_device_name(0),
         "runtime_3d_benchmark": {"ms_per_scene_64x64": round(ms_64, 3), "ms_per_scene_512x512": round(ms_512, 3)},
         "dataset": {"n_train": args.n_train, "n_eval": args.n_eval, "resolution": args.resolution},
+        "safety_audit": safety_audit,
         "teacher_qwen21_alignment": {
             "heldout_depth_pearson_r": round(float(np.mean(teacher_r_list)), 4),
             "heldout_depth_spearman_rho": round(float(np.mean(teacher_rho_list)), 4),

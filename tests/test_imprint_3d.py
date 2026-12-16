@@ -181,3 +181,12 @@ def test_hip_adapter_zero_born_bit_exact_snap_out_and_subpredictor_learning():
     )
     assert z_samp.shape == (2, 4, 16, 16)
     assert torch.isfinite(z_samp).all()
+
+
+def test_all_scene3d_prompts_pass_vocabulary_linter():
+    from lucia_flow_exp.imprint_layers import assert_safe_prompt
+    for i, arch in enumerate(BACKGROUND_ARCHETYPES):
+        for j, asm in enumerate(BLOB_ASSEMBLIES):
+            spec = build_random_scene_spec(seed=100 + i * 10 + j, archetype=arch, assembly=asm)
+            assert_safe_prompt(spec.scene_prompt, context=f"{arch}/{asm}")
+
