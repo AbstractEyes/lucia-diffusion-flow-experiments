@@ -15,6 +15,17 @@ from .hip_adapter import (
     SubPredictor3DHead,
     compute_subpredictor_3d_loss,
 )
+from .metrics_3d import (
+    CHANNEL_GROUPS,
+    CHANNEL_NAMES,
+    coarsen_undertone_to_soft_blob,
+    compute_depth_gauges,
+    compute_laplacian_sharpness,
+    compute_write_liveness_and_erank,
+    detrend_depth_plane,
+    make_sigma_band_schedule,
+    mask_undertone_channels,
+)
 from .scene3d import (
     BACKGROUND_ARCHETYPES,
     BLOB_ASSEMBLIES,
@@ -60,4 +71,13 @@ __all__ = [
     "SubPredictor3DHead",
     "Hip3DWrappedUnifiedFlowDiT",
     "compute_subpredictor_3d_loss",
+    "CHANNEL_GROUPS",
+    "CHANNEL_NAMES",
+    "detrend_depth_plane",
+    "compute_depth_gauges",
+    "compute_laplacian_sharpness",
+    "compute_write_liveness_and_erank",
+    "make_sigma_band_schedule",
+    "mask_undertone_channels",
+    "coarsen_undertone_to_soft_blob",
 ]
