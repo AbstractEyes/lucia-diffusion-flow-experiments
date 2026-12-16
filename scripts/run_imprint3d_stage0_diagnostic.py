@@ -805,7 +805,7 @@ def main() -> int:
     for idx in sel_idx:
         sheet1_labels.append(f"eval #{idx}\n{specs[idx].assembly[:12]}")
         sheet1_rows.append([
-            _clay_to_pil(snaps[idx].clay_luma),
+            _clay_to_pil(bundles[idx].undertone[15]),
             sigma_band_pils["full"][idx],
             sigma_band_pils["t_ge_020"][idx],
             sigma_band_pils["smooth_taper"][idx],
@@ -835,7 +835,7 @@ def main() -> int:
     for idx in sel_idx[:5]:
         sheet2_labels.append(f"eval #{idx}\n{specs[idx].assembly[:12]}")
         sheet2_rows.append([
-            _clay_to_pil(snaps[idx].clay_luma),
+            _clay_to_pil(bundles[idx].undertone[15]),
             sigma_band_pils["full"][idx],
             ablation_pils["only_depth"][idx],
             ablation_pils["drop_depth"][idx],
