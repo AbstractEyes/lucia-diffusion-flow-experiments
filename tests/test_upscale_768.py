@@ -82,9 +82,9 @@ def test_natural_coco_span_matcher():
         assert ranges[i][1] <= ranges[i + 1][0]
 
 
-def _make_tiny_v2_bundle(bundle_dir: Path, *, cond_dim: int = 2048) -> None:
+def _make_tiny_v2_bundle(bundle_dir: Path, *, cond_dim: int = 2048, latent_ch: int = 4) -> None:
     cfg = UnifiedFlowDiTConfig(
-        patch_dim=16, hidden_dim=32, cond_dim=cond_dim, num_layers=2, num_heads=4,
+        patch_dim=latent_ch * 4, hidden_dim=32, cond_dim=cond_dim, num_layers=2, num_heads=4,
         mlp_ratio=2.0, layer_modes=("chordal", "softmax"), find_layers=(1,), phase_pairs=4,
         init_find_gain=4.0, fast_sdpa=True, flow_shift=2.5,
     )
@@ -93,7 +93,7 @@ def _make_tiny_v2_bundle(bundle_dir: Path, *, cond_dim: int = 2048) -> None:
     dit.attach_imprint3d(CoreImprint3DConfig(in_channels=16, inner_dim=16, patch_size=2, encoder_layers=1, with_subpredictor=True))
     dit.attach_scene_blob_bridge(SceneBlobBridgeConfig(imprint3d_dim=16, scene_dim=cond_dim, attn_dim=16, num_heads=4, max_clusters=6))
     export_hf_automodel(
-        dit, bundle_dir, grid_size=4, patch_side=2, latent_channels=4, latent_patch_size=2,
+        dit, bundle_dir, grid_size=4, patch_side=2, latent_channels=latent_ch, latent_patch_size=2,
         latent_mean=[0.0] * 128, latent_std=[1.0] * 128,
     )
 
@@ -280,3 +280,148 @@ def test_2rank_gloo_fp32_grad_sync_exact_parity_with_unused_params():
             for g2, p in zip(grads_2r, trainable)
         )
         assert max_diff < 1e-5, f"2-rank FlatFp32GradSync mismatch vs 1-rank GA=2: {max_diff}"
+
+
+def test_run_full_768_evaluation_multiaspect_end_to_end(monkeypatch):
+    """Exercise EVERY line of run_full_768_evaluation on mixed multi-aspect buckets (Sheets U1-U4 + HF bundle)."""
+    import argparse
+    import json
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        v2_dir = root / "v2"
+        _make_tiny_v2_bundle(v2_dir, latent_ch=32)
+
+        cache_dir = root / "cache"
+        out_dir = root / "out"
+        img_dir = root / "imgs"
+        cache_dir.mkdir()
+        out_dir.mkdir()
+        img_dir.mkdir()
+
+        # Create 6 multi-aspect DOCCI val images + 2 COCO val images (real PILs on disk)
+        docci_buckets = ["896x640", "640x896", "768x768", "960x576", "576x960", "896x640"]
+        docci_val = []
+        for i, bname in enumerate(docci_buckets):
+            sp = up768.ALL_BUCKETS[bname]
+            p = img_dir / f"dv_{i}.jpg"
+            Image.new("RGB", (sp.width, sp.height), (40 + i * 25, 110, 180 - i * 20)).save(p)
+            docci_val.append({
+                "id": f"docci_val_{i:04d}",
+                "source": "docci_val",
+                "bucket": bname,
+                "img_path": str(p),
+                "orig_w": sp.width,
+                "orig_h": sp.height,
+                "prompt": f"a crisp photograph number {i} of a wooden chair by a bright window",
+                "caption": f"photo {i}",
+            })
+        coco_val = []
+        for i in range(2):
+            p = img_dir / f"cv_{i}.jpg"
+            Image.new("RGB", (512, 512), (90 + i * 40, 140, 80)).save(p)
+            coco_val.append({
+                "id": f"coco_val_{i:06d}",
+                "coco_image_id": 100 + i,
+                "img_path": str(p),
+                "orig_w": 512,
+                "orig_h": 512,
+                "prompt": "a red apple beside a brass cup on a table",
+                "caption": "a red apple beside a brass cup",
+                "anns": [
+                    {"cat": "apple", "area": 40000.0, "seg": [[50, 50, 200, 50, 200, 200, 50, 200]]},
+                    {"cat": "cup", "area": 35000.0, "seg": [[280, 60, 440, 60, 440, 220, 280, 220]]},
+                ],
+            })
+        (cache_dir / "eval_manifest.json").write_text(
+            json.dumps({
+                "docci_val": docci_val,
+                "coco_val": coco_val,
+                "train_source_counts": {"docci": 8939, "coco": 30000},
+                "train_bucket_counts": {"896x640": 6861},
+                "total_train": 55677,
+            }),
+            encoding="utf-8",
+        )
+
+        # Lightweight mocks for Depth-Anything, Lucia 2B encoder, FLUX.2 VAE, CLIP scorer, and 2-step ODE!
+        class _FakeDA:
+            def __init__(self, device=None):
+                self.model = torch.nn.Linear(1, 1)
+
+            def predict_batch(self, pils, out_h=64, out_w=64, batch_size=8):
+                ys = torch.linspace(0.2, 0.8, out_h).view(out_h, 1).expand(out_h, out_w)
+                xs = torch.linspace(0.1, 0.9, out_w).view(1, out_w).expand(out_h, out_w)
+                d = (0.5 * ys + 0.5 * xs).clamp(0.0, 1.0)
+                return [d.clone() for _ in pils]
+
+        class _FakeClip:
+            def __init__(self, device=None):
+                pass
+
+            def score_pairs(self, pils, prompts):
+                return [30.5 for _ in pils]
+
+        def _fake_encode(flat_ps, device=None, max_length=128, batch_size=32):
+            N = len(flat_ps)
+            c = torch.randn((N, 12, 2048), dtype=torch.float32) * 0.05
+            m = torch.ones((N, 12), dtype=torch.bool)
+            o = torch.zeros((N, 12), dtype=torch.long)
+            o[:, 2:5] = 1
+            o[:, 6:9] = 2
+            uc = torch.zeros((1, 12, 2048), dtype=torch.float32)
+            um = torch.ones((1, 12), dtype=torch.bool)
+            return c, m, o, uc, um
+
+        def _fake_vae_enc(vae, pils, device=None, batch_size=1):
+            outs = []
+            for p in pils:
+                outs.append(torch.randn((1, 32, p.height // 8, p.width // 8), dtype=torch.float32) * 0.1)
+            return torch.cat(outs, dim=0)
+
+        def _fake_vae_dec(vae, z, mean_128, std_128, device=None, batch_size=1):
+            B, _, lh, lw = z.shape
+            return [Image.new("RGB", (lw * 8, lh * 8), (120, 140, 160)) for _ in range(B)]
+
+        orig_sample = up768.sample_dit_multiaspect
+
+        def _fast_sample(*a, **kw):
+            kw["steps"] = 1
+            return orig_sample(*a, **kw)
+
+        monkeypatch.setattr(up768.ab, "DepthAnythingEstimator", _FakeDA)
+        monkeypatch.setattr(up768.ab, "_load_flux2_vae", lambda device=None: object())
+        monkeypatch.setattr(up768.ab, "_vae_encode_pils", _fake_vae_enc)
+        monkeypatch.setattr(up768.ab, "_vae_decode_latents", _fake_vae_dec)
+        monkeypatch.setattr(up768.gf, "ClipScorer", _FakeClip)
+        monkeypatch.setattr(up768.sb2, "_encode_full_sequence_with_blob_owners", _fake_encode)
+        monkeypatch.setattr(up768, "sample_dit_multiaspect", _fast_sample)
+
+        dit, mean_128, std_128, _ = up768.load_v2_dit_fp32(str(v2_dir), torch.device("cpu"))
+        args = argparse.Namespace(
+            base_repo=str(v2_dir),
+            cache_dir=str(cache_dir),
+            out_dir=str(out_dir),
+            hf_model_repo="AbstractPhil/test-768-v1",
+            hf_upload_repo="AbstractPhil/test-loras",
+            hf_upload_prefix="test_prefix",
+            skip_upload=True,
+            skip_automodel_upload=True,
+        )
+        summary = up768.run_full_768_evaluation(
+            args, dit, mean_128, std_128, {"steps": 9000, "total_views": 576000}, torch.device("cpu")
+        )
+        assert (out_dir / "summary.json").is_file()
+        for fn in (
+            "sheet_u1_768_docci_val_and_baseline_compare.png",
+            "sheet_u2_768_causal_2blob_swap_and_optics.png",
+            "sheet_u3a_768_docci_3d_and_blind_spine.png",
+            "sheet_u3b_512_coco_val_4way_zero_regression.png",
+            "sheet_u4_768_multiaspect_showcase.png",
+        ):
+            assert (out_dir / fn).is_file(), f"Missing sheet {fn}"
+        assert (out_dir / "hf_bundle" / "model.safetensors").is_file()
+        assert (out_dir / "hf_bundle" / "README.md").is_file()
+        assert summary["u4_multiaspect_768_showcase"]["n_images"] == 12
+

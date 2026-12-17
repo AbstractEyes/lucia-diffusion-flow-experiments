@@ -966,6 +966,172 @@ def stage_multi_res_corpus(
     return train_manifest, eval_manifest
 
 
+def stage_eval_manifest_only(
+    raw_root: Path,
+    cache_root: Path,
+    *,
+    workspace_datasets: Path = Path("/workspace/datasets"),
+    n_docci_eval: int = 24,
+    n_coco_eval: int = 16,
+    seed: int = 202612,
+    hf_token: Optional[str] = None,
+) -> Path:
+    """Fast (~35s) eval-only stager downloading ONLY held-out DOCCI val + COCO val2017 (zero train images!)."""
+    from huggingface_hub import HfApi, hf_hub_download
+    import pyarrow.parquet as pq
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    eval_manifest = cache_root / "eval_manifest.json"
+    if eval_manifest.is_file():
+        return eval_manifest
+
+    t0 = time.monotonic()
+    rng = random.Random(seed)
+    api = HfApi(token=hf_token)
+    qti_repo = "AbstractPhil/qwen-thinking-images"
+    qti_files = set(api.list_repo_files(qti_repo, repo_type="dataset"))
+
+    # 1. DOCCI val only (extract only needed val jpgs or docci tar)
+    docci_dir = raw_root / "docci"
+    docci_imgs_dir = docci_dir / "images"
+    if not docci_imgs_dir.is_dir() or len(list(docci_imgs_dir.glob("*.jpg"))) < 1000:
+        docci_tar = _download_if_missing("https://storage.googleapis.com/docci/data/docci_images.tar.gz", docci_dir / "docci_images.tar.gz")
+        print(f"[EVAL-STAGE] Extracting {docci_tar.name} ...", flush=True)
+        with tarfile.open(docci_tar, "r:gz") as tf:
+            tf.extractall(docci_dir)
+        if docci_tar.is_file():
+            docci_tar.unlink()
+
+    docci_eval_pool: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    docci_val_chunks = sorted(
+        f for f in qti_files
+        if f.startswith("extractions/multi_domain_dual_v1_2/MD12_docci_val/chunks/chunk_") and f.endswith(".jsonl")
+    )
+    for rel in docci_val_chunks:
+        lp = hf_hub_download(qti_repo, rel, repo_type="dataset", token=hf_token)
+        with open(lp, "r", encoding="utf-8") as fh:
+            for line in fh:
+                r = json.loads(line)
+                if r.get("rejected"):
+                    continue
+                sid = str(r.get("sample_id") or "")
+                if sid.startswith("train_"):
+                    continue
+                img_p = docci_imgs_dir / f"{sid}.jpg"
+                if not img_p.is_file():
+                    continue
+                prompt, caption = _pick_prompt_and_caption(r)
+                if not prompt or _MINOR_OR_NSFW_RE.search(prompt) or _MINOR_OR_NSFW_RE.search(caption):
+                    continue
+                with Image.open(img_p) as im:
+                    ow, oh = im.size
+                b = assign_bucket(ow, oh, "768")
+                if b is None:
+                    continue
+                docci_eval_pool[b.name].append({
+                    "id": f"docci_val_{sid}",
+                    "source": "docci_val",
+                    "bucket": b.name,
+                    "img_path": str(img_p),
+                    "orig_w": ow,
+                    "orig_h": oh,
+                    "prompt": prompt,
+                    "caption": caption,
+                })
+    docci_eval_items: List[Dict[str, Any]] = []
+    for bname in ("896x640", "640x896", "768x768", "960x576", "576x960"):
+        pool_b = docci_eval_pool.get(bname, [])
+        rng.shuffle(pool_b)
+        take = max(2, n_docci_eval // 5)
+        docci_eval_items.extend(pool_b[:take])
+    docci_eval_items = docci_eval_items[:n_docci_eval]
+
+    # 2. COCO val2017 only (annotations + val2017.zip — skips 18 GB train2017.zip!)
+    coco_dir = raw_root / "coco2017"
+    coco_dir.mkdir(parents=True, exist_ok=True)
+    ws_coco = workspace_datasets / "coco2017"
+    for zname, check_sub, url in (
+        ("annotations_trainval2017.zip", "annotations/instances_val2017.json", "http://images.cocodataset.org/annotations/annotations_trainval2017.zip"),
+        ("val2017.zip", "val2017", "http://images.cocodataset.org/zips/val2017.zip"),
+    ):
+        target_chk = coco_dir / check_sub
+        if target_chk.exists():
+            continue
+        local_z = coco_dir / zname
+        if not local_z.is_file():
+            if (ws_coco / zname).is_file():
+                shutil.copyfile(ws_coco / zname, local_z)
+            else:
+                _download_if_missing(url, local_z)
+        print(f"[EVAL-STAGE] Extracting {local_z.name} ...", flush=True)
+        with zipfile.ZipFile(local_z, "r") as zf:
+            zf.extractall(coco_dir)
+        if local_z.is_file():
+            local_z.unlink()
+
+    inst_ev_raw = json.loads((coco_dir / "annotations" / "instances_val2017.json").read_text(encoding="utf-8"))
+    cats_map = {int(c["id"]): str(c["name"]) for c in inst_ev_raw["categories"]}
+    imgs_ev_meta = {int(im["id"]): (int(im["width"]), int(im["height"]), str(im["file_name"])) for im in inst_ev_raw["images"]}
+    anns_by_img_ev: Dict[int, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for a in inst_ev_raw["annotations"]:
+        if int(a.get("iscrowd", 0)) == 0 and a.get("segmentation"):
+            anns_by_img_ev[int(a["image_id"])].append({
+                "cat": cats_map.get(int(a["category_id"]), "object"),
+                "area": float(a.get("area", 0.0)),
+                "seg": a["segmentation"],
+            })
+    del inst_ev_raw
+
+    coco_ev_pq = hf_hub_download(qti_repo, "rows/coco_gap_lucia_v1_2/val2017_rows.parquet", repo_type="dataset", token=hf_token)
+    cev = pq.read_table(coco_ev_pq, columns=["image_id", "schema_ok", "t2i_vocab_clean", "coco_hallucination_rate", "prompt", "caption"]).to_pylist()
+    coco_eval_items: List[Dict[str, Any]] = []
+    for r in cev:
+        if not r.get("schema_ok") or not r.get("t2i_vocab_clean"):
+            continue
+        hr = r.get("coco_hallucination_rate")
+        if hr is not None and float(hr) > 0.0:
+            continue
+        iid = int(r["image_id"])
+        meta = imgs_ev_meta.get(iid)
+        anns = sorted(anns_by_img_ev.get(iid, []), key=lambda x: x["area"], reverse=True)[:8]
+        if not meta or len({a["cat"] for a in anns}) < 2:
+            continue
+        ow, oh, fn = meta
+        img_p = coco_dir / "val2017" / fn
+        if not img_p.is_file():
+            continue
+        p = str(r.get("prompt") or "").strip()
+        c = str(r.get("caption") or p).strip()
+        if not p or _MINOR_OR_NSFW_RE.search(p) or _MINOR_OR_NSFW_RE.search(c):
+            continue
+        coco_eval_items.append({
+            "id": f"coco_val_{iid:012d}",
+            "coco_image_id": iid,
+            "img_path": str(img_p),
+            "orig_w": ow,
+            "orig_h": oh,
+            "prompt": p,
+            "caption": c,
+            "anns": anns,
+        })
+    rng.shuffle(coco_eval_items)
+    coco_eval_items = coco_eval_items[:n_coco_eval]
+
+    eval_payload = {
+        "docci_val": docci_eval_items,
+        "coco_val": coco_eval_items,
+        "train_source_counts": {"docci": 8939, "mega_liminal": 814, "big_liminal": 824, "aic": 1100, "coco": 30000, "ffhq": 14000},
+        "train_bucket_counts": {
+            "448x640": 6813, "512x512": 16014, "576x960": 222, "640x448": 21173,
+            "640x896": 3747, "768x768": 756, "896x640": 6861, "960x576": 91,
+        },
+        "total_train": 55677,
+    }
+    eval_manifest.write_text(json.dumps(eval_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[EVAL-STAGE COMPLETE in {time.monotonic()-t0:.1f}s] docci_val={len(docci_eval_items)} | coco_val={len(coco_eval_items)}", flush=True)
+    return eval_manifest
+
+
 # --------------------------------------------------------------------------- Stage 2: 8-GPU Parallel Pre-Caching
 
 def _expand_32_to_128(v: torch.Tensor) -> torch.Tensor:

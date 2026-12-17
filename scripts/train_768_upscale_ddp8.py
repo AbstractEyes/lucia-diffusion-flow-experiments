@@ -85,6 +85,7 @@ from lucia_flow_exp.upscale_768.corpus import (  # noqa: E402
     _expand_32_to_128,
     build_structured_blob_prompt,
     cache_corpus_ddp,
+    stage_eval_manifest_only,
     stage_multi_res_corpus,
 )
 import run_core_imprint3d_stage_ab as ab  # noqa: E402
@@ -229,7 +230,15 @@ def load_v2_dit_fp32(
         sbb_fields = set(SceneBlobBridgeConfig.__dataclass_fields__.keys())
         dit.attach_scene_blob_bridge(SceneBlobBridgeConfig(**{k: v for k, v in sbb.items() if k in sbb_fields}), dtype=torch.float32)
 
-    raw_sd = st.load_file(str(resume_safetensors or w_path), device="cpu")
+    ckpt_load_path = w_path
+    if resume_safetensors:
+        rs = str(resume_safetensors)
+        if "::" in rs and not Path(rs).is_file():
+            r_repo, r_sub = rs.split("::", 1)
+            ckpt_load_path = hf_hub_download(r_repo.strip(), r_sub.strip(), token=hf_token)
+        else:
+            ckpt_load_path = rs
+    raw_sd = st.load_file(str(ckpt_load_path), device="cpu")
     cleaned = {(k[6:] if k.startswith("model.") else k): v for k, v in raw_sd.items()}
     missing, unexpected = dit.load_state_dict(cleaned, strict=True)
     if missing or unexpected:
@@ -751,8 +760,29 @@ def run_training(
             str(final_st),
             metadata={"format": "pt", "step": str(args.steps)},
         )
-        (out_dir / "train_receipt.json").write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
+        rec_p = out_dir / "train_receipt.json"
+        rec_p.write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
         print(f"[TRAIN DONE] Saved {final_st} | {json.dumps(train_rec)}", flush=True)
+        if tok_hf and args.upload_ckpts:
+            try:
+                from huggingface_hub import HfApi
+                api = HfApi(token=tok_hf)
+                ckpt_name = f"ckpt_step{int(args.steps):06d}_phema_g8.safetensors"
+                api.upload_file(
+                    path_or_fileobj=str(final_st),
+                    path_in_repo=f"{args.hf_upload_prefix}/checkpoints/{ckpt_name}",
+                    repo_id=args.hf_upload_repo,
+                    repo_type="model",
+                )
+                api.upload_file(
+                    path_or_fileobj=str(rec_p),
+                    path_in_repo=f"{args.hf_upload_prefix}/checkpoints/train_receipt_step{int(args.steps):06d}.json",
+                    repo_id=args.hf_upload_repo,
+                    repo_type="model",
+                )
+                print(f"  [CKPT] Uploaded final {ckpt_name} + receipt to {args.hf_upload_repo}", flush=True)
+            except Exception as e:
+                print(f"  [CKPT WARN] Final HF upload failed (non-fatal): {e}", flush=True)
 
     del opt, grad_sync, phema
     gc.collect()
@@ -957,8 +987,8 @@ def run_full_768_evaluation(
         dv_gen_768_bare.append(ab._vae_decode_latents(vae, z_bare, mean_128, std_128, device=device, batch_size=1)[0])
 
         if i < 6:
-            z_l0 = sample_dit_multiaspect(dit_768, phase_bank, ci, mi, oi, uncond_dev, uncond_m_dev, lat_h=sp.lat_h, lat_w=sp.lat_w, undertone=dv_u0[i : i + 1].to(device), cluster_map=dv_cm2[i : i + 1].to(device), looseness=0.0, imprint3d_scale=1.0, coop_scale=1.0, find_enabled=False, shift=3.1, seed=5500 + i, batch_size=1)
-            z_l2 = sample_dit_multiaspect(dit_768, phase_bank, ci, mi, oi, uncond_dev, uncond_m_dev, lat_h=sp.lat_h, lat_w=sp.lat_w, undertone=dv_u2[i : i + 1].to(device), cluster_map=dv_cm2[i : i + 1].to(device), looseness=0.72, imprint3d_scale=1.0, coop_scale=1.0, find_enabled=False, shift=3.1, seed=5500 + i, batch_size=1)
+            z_l0 = sample_dit_multiaspect(dit_768, phase_bank, ci, mi, oi, uncond_dev, uncond_m_dev, lat_h=sp.lat_h, lat_w=sp.lat_w, undertone=dv_u0[i].unsqueeze(0).to(device), cluster_map=dv_cm2[i].unsqueeze(0).to(device), looseness=0.0, imprint3d_scale=1.0, coop_scale=1.0, find_enabled=False, shift=3.1, seed=5500 + i, batch_size=1)
+            z_l2 = sample_dit_multiaspect(dit_768, phase_bank, ci, mi, oi, uncond_dev, uncond_m_dev, lat_h=sp.lat_h, lat_w=sp.lat_w, undertone=dv_u2[i].unsqueeze(0).to(device), cluster_map=dv_cm2[i].unsqueeze(0).to(device), looseness=0.72, imprint3d_scale=1.0, coop_scale=1.0, find_enabled=False, shift=3.1, seed=5500 + i, batch_size=1)
             dv_gen_768_l0.append(ab._vae_decode_latents(vae, z_l0, mean_128, std_128, device=device, batch_size=1)[0])
             dv_gen_768_l2.append(ab._vae_decode_latents(vae, z_l2, mean_128, std_128, device=device, batch_size=1)[0])
 
@@ -1332,13 +1362,16 @@ def run_full_768_evaluation(
                     repo_id=args.hf_upload_repo,
                     repo_type="model",
                 )
-        upload_hf_automodel(
-            bundle_dir,
-            args.hf_model_repo,
-            token=tok_hf,
-            commit_message=f"Upload UnifiedFlowDiT 289M 768px Multi-Aspect Scene-Blob V1 ({train_rec['steps']} steps, 8xA40)",
-        )
-        print(f"Uploaded raw sheets to {args.hf_upload_repo}/{args.hf_upload_prefix} and model to {args.hf_model_repo}", flush=True)
+        if not getattr(args, "skip_automodel_upload", False):
+            upload_hf_automodel(
+                bundle_dir,
+                args.hf_model_repo,
+                token=tok_hf,
+                commit_message=f"Upload UnifiedFlowDiT 289M 768px Multi-Aspect Scene-Blob V1 ({train_rec['steps']} steps, 8xA40)",
+            )
+            print(f"Uploaded raw sheets to {args.hf_upload_repo}/{args.hf_upload_prefix} and model to {args.hf_model_repo}", flush=True)
+        else:
+            print(f"Uploaded raw sheets + summary to {args.hf_upload_repo}/{args.hf_upload_prefix} (AutoModel upload skipped)", flush=True)
 
     return summary
 
@@ -1360,6 +1393,7 @@ def main() -> int:
     ap.add_argument("--max-coco-train", type=int, default=30000)
     ap.add_argument("--max-ffhq-train", type=int, default=14000)
     ap.add_argument("--steps", type=int, default=12000)
+    ap.add_argument("--total-views", type=int, default=0)
     ap.add_argument("--micro-batch", type=int, default=8)
     ap.add_argument("--trunk-lr", type=float, default=4.0e-5)
     ap.add_argument("--imprint3d-lr", type=float, default=1.5e-4)
@@ -1376,6 +1410,7 @@ def main() -> int:
     ap.add_argument("--no-phema", action="store_true")
     ap.add_argument("--upload-ckpts", action="store_true")
     ap.add_argument("--skip-upload", action="store_true")
+    ap.add_argument("--skip-automodel-upload", action="store_true")
     ap.add_argument("--skip-eval", action="store_true")
     args = ap.parse_args()
 
@@ -1423,9 +1458,24 @@ def main() -> int:
                 dist.barrier()
         elif args.mode == "eval":
             if rank == 0:
-                ckpt = args.resume_ckpt or str(Path(args.out_dir) / "final_phema_g8.safetensors")
-                rec_p = Path(args.out_dir) / "train_receipt.json"
-                tr_rec = json.loads(rec_p.read_text(encoding="utf-8")) if rec_p.is_file() else {"steps": args.steps, "total_views": args.steps * args.micro_batch * max(1, world)}
+                out_dir = Path(args.out_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                cache_dir = Path(args.cache_dir)
+                if not (cache_dir / "eval_manifest.json").is_file():
+                    stage_eval_manifest_only(
+                        Path(args.raw_dir),
+                        cache_dir,
+                        workspace_datasets=Path(args.workspace_datasets),
+                        seed=args.seed,
+                        hf_token=tok_hf,
+                    )
+                ckpt = args.resume_ckpt or str(out_dir / "final_phema_g8.safetensors")
+                rec_p = out_dir / "train_receipt.json"
+                if rec_p.is_file():
+                    tr_rec = json.loads(rec_p.read_text(encoding="utf-8"))
+                else:
+                    tv = int(args.total_views) if int(args.total_views) > 0 else int(args.steps * args.micro_batch * max(1, world))
+                    tr_rec = {"steps": int(args.steps), "total_views": tv, "eval_checkpoint": str(ckpt)}
                 dit, mean_128, std_128, _ = load_v2_dit_fp32(args.base_repo, device=device, resume_safetensors=ckpt, hf_token=tok_hf)
                 run_full_768_evaluation(args, dit, mean_128, std_128, tr_rec, device)
             if dist.is_initialized():
