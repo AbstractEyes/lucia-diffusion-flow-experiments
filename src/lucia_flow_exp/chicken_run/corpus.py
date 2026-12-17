@@ -473,19 +473,22 @@ def stage_apache_base_manifest(
 # --------------------------------------------------------------------------- Fast Parquet WebP Reader
 
 class _ParquetImageReader:
-    """Caches currently-open Parquet table column bytes per file to avoid redundant reads during caching."""
+    """Caches all requested image columns for the currently-open Parquet file to avoid FUSE thrashing."""
 
     def __init__(self) -> None:
-        self._cache_key: Optional[Tuple[str, str]] = None
-        self._col_data: Optional[List[bytes]] = None
+        self._cache_path: Optional[str] = None
+        self._cols: Dict[str, List[bytes]] = {}
 
     def read_rgb(self, pq_path: str, row_idx: int, col: str, target_w: int, target_h: int) -> Image.Image:
-        key = (pq_path, col)
-        if self._cache_key != key:
+        if self._cache_path != pq_path:
+            self._cols.clear()
+            self._cache_path = pq_path
+        col_data = self._cols.get(col)
+        if col_data is None:
             tbl = pq.read_table(pq_path, columns=[col])
-            self._col_data = tbl.column(col).to_pylist()
-            self._cache_key = key
-        raw_b = self._col_data[row_idx]
+            col_data = tbl.column(col).to_pylist()
+            self._cols[col] = col_data
+        raw_b = col_data[row_idx]
         with Image.open(io.BytesIO(raw_b)) as im:
             rgb = im.convert("RGB")
             if rgb.size != (target_w, target_h):
@@ -493,8 +496,8 @@ class _ParquetImageReader:
             return rgb
 
     def close(self) -> None:
-        self._cache_key = None
-        self._col_data = None
+        self._cache_path = None
+        self._cols.clear()
 
 
 # --------------------------------------------------------------------------- 4-GPU Parallel Sharded Pre-Cache
@@ -564,15 +567,18 @@ def cache_apache_corpus_ddp(
     stats_file = Path(latent_stats_path) if latent_stats_path else (cache_root / "latent_stats_apache.json")
     done_marker = shards_dir / f".rank{rank}_done.json"
 
-    # Sort by (bucket, pq, row) so Parquet reader hits sequential files with zero thrashing!
+    # Sort by (pq, col, row) and slice CONTIGUOUS blocks per rank so each GPU reads each Parquet AT MOST ONCE!
     by_bucket_all: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for r in manifest_rows:
         by_bucket_all[r["bucket"]].append(r)
     my_buckets: Dict[str, List[Dict[str, Any]]] = {}
     total_mine = 0
     for bname in sorted(by_bucket_all.keys()):
-        rows_b = sorted(by_bucket_all[bname], key=lambda x: (x["pq"], x["row"]))
-        sub = rows_b[rank::world_size]
+        rows_b = sorted(by_bucket_all[bname], key=lambda x: (x["pq"], x["col"], x["row"]))
+        nb = len(rows_b)
+        c0 = (nb * rank) // max(world_size, 1)
+        c1 = (nb * (rank + 1)) // max(world_size, 1)
+        sub = rows_b[c0:c1]
         if sub:
             my_buckets[bname] = sub
             total_mine += len(sub)
@@ -610,34 +616,48 @@ def cache_apache_corpus_ddp(
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     # -----------------------------------------------------------------
-    # PASS 1: FLUX.2 VAE (fp32) + Empirical Pure-Apache Latent Stats
+    # PASS 1+2 FUSED: FLUX.2 VAE (fp32) + Depth-Anything-V2-Small (bf16)
+    # Reads every WebP Parquet from network FUSE AT MOST ONCE!
     # -----------------------------------------------------------------
     vae = AutoencoderKLFlux2.from_pretrained(
         "black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32
     ).to(device).eval()
     vae.requires_grad_(False)
 
-    # Compute pure-Apache empirical mean/std ONCE on rank 0 if not yet saved
+    # Compute pure-Apache empirical mean/std in PARALLEL across ALL GPUs if not yet saved
     if not stats_file.is_file():
+        ts = time.monotonic()
+        rng_st = random.Random(seed)
+        sample_pool = list(manifest_rows)
+        rng_st.shuffle(sample_pool)
+        sample_pool = sorted(
+            sample_pool[: min(2048, len(sample_pool))],
+            key=lambda x: (x["pq"], x["col"], x["row"]),
+        )
+        ns = len(sample_pool)
+        s0 = (ns * rank) // max(world_size, 1)
+        s1 = (ns * (rank + 1)) // max(world_size, 1)
+        my_pool = sample_pool[s0:s1]
+        sum_c = torch.zeros(32, dtype=torch.float64, device=device)
+        sq_c = torch.zeros(32, dtype=torch.float64, device=device)
+        cnt_t = torch.zeros(1, dtype=torch.float64, device=device)
+        for i in range(0, len(my_pool), 32):
+            ch = my_pool[i : i + 32]
+            pils = [reader.read_rgb(it["pq"], it["row"], it["col"], 256, 256) for it in ch]
+            arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
+            x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
+            z = vae.encode(x).latent_dist.mean.double()  # [B, 32, 32, 32]
+            sum_c += z.sum(dim=(0, 2, 3))
+            sq_c += (z * z).sum(dim=(0, 2, 3))
+            cnt_t += float(z.shape[0] * z.shape[2] * z.shape[3])
+        if dist.is_initialized():
+            dist.all_reduce(sum_c, op=dist.ReduceOp.SUM)
+            dist.all_reduce(sq_c, op=dist.ReduceOp.SUM)
+            dist.all_reduce(cnt_t, op=dist.ReduceOp.SUM)
         if rank == 0:
-            rng_st = random.Random(seed)
-            sample_pool = list(manifest_rows)
-            rng_st.shuffle(sample_pool)
-            sample_pool = sorted(sample_pool[: min(2048, len(sample_pool))], key=lambda x: (x["pq"], x["row"]))
-            sum_c = torch.zeros(32, dtype=torch.float64)
-            sq_c = torch.zeros(32, dtype=torch.float64)
-            cnt_px = 0
-            for i in range(0, len(sample_pool), 32):
-                ch = sample_pool[i : i + 32]
-                pils = [reader.read_rgb(it["pq"], it["row"], it["col"], 256, 256) for it in ch]
-                arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
-                x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
-                z = vae.encode(x).latent_dist.mean.double().cpu()  # [B, 32, 32, 32]
-                sum_c += z.sum(dim=(0, 2, 3))
-                sq_c += (z * z).sum(dim=(0, 2, 3))
-                cnt_px += int(z.shape[0] * z.shape[2] * z.shape[3])
-            mean_32 = (sum_c / max(cnt_px, 1)).float()
-            var_32 = (sq_c / max(cnt_px, 1) - mean_32.double().pow(2)).clamp_min(1e-6)
+            cnt_px = max(float(cnt_t.item()), 1.0)
+            mean_32 = (sum_c.cpu() / cnt_px).float()
+            var_32 = (sq_c.cpu() / cnt_px - mean_32.double().pow(2)).clamp_min(1e-6)
             std_32 = var_32.sqrt().float()
             stats_file.parent.mkdir(parents=True, exist_ok=True)
             stats_file.write_text(
@@ -649,7 +669,10 @@ def cache_apache_corpus_ddp(
                 }, indent=2),
                 encoding="utf-8",
             )
-            print(f"[CACHE r0] Saved empirical Apache FLUX.2 latent stats ({len(sample_pool)} imgs) -> {stats_file}", flush=True)
+            print(
+                f"[CACHE r0] Saved empirical Apache FLUX.2 latent stats ({len(sample_pool)} imgs across {world_size} GPUs in {time.monotonic()-ts:.1f}s) -> {stats_file}",
+                flush=True,
+            )
         if dist.is_initialized():
             dist.barrier()
 
@@ -657,56 +680,38 @@ def cache_apache_corpus_ddp(
     mean_32 = torch.tensor(st_j["mean_32"], dtype=torch.float32)
     std_32 = torch.tensor(st_j["std_32"], dtype=torch.float32)
 
-    vae_bs_map = {"256": 64, "512": 32, "768": 16, "1024": 8}
-    vae_bs = vae_bs_map[stage]
-    for bname in pending_buckets:
-        lat_tmp = tmp_dir / f"{bname}_lat.pt"
-        if lat_tmp.is_file():
-            continue
-        spec = ALL_CHICKEN_BUCKETS[bname]
-        items = my_buckets[bname]
-        lats = torch.empty((len(items), 32, spec.lat_h, spec.lat_w), dtype=torch.float16)
-        tb = time.monotonic()
-        for i in range(0, len(items), vae_bs):
-            ch = items[i : i + vae_bs]
-            pils = [reader.read_rgb(it["pq"], it["row"], it["col"], spec.width, spec.height) for it in ch]
-            arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
-            x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
-            z = _normalize_flux2_latents(vae.encode(x).latent_dist.mean, mean_32, std_32)
-            lats[i : i + len(ch)].copy_(z.to(dtype=torch.float16, device="cpu"))
-        torch.save(lats, lat_tmp)
-        del lats
-        if rank == 0:
-            print(f"[CACHE r0 PASS1 VAE] {bname}: {len(items):,} latents in {time.monotonic()-tb:.1f}s", flush=True)
-    del vae
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    # -----------------------------------------------------------------
-    # PASS 2: Depth-Anything-V2-Small (Apache-2.0) -> u_l0 + u_l2 + cm_l2 + edit_bbox
-    # -----------------------------------------------------------------
     da_id = "depth-anything/Depth-Anything-V2-Small-hf"
     da_proc = AutoImageProcessor.from_pretrained(da_id)
     da_mod = AutoModelForDepthEstimation.from_pretrained(da_id).to(device).eval()
     da_mod.requires_grad_(False)
-    depth_bs = 64 if stage in ("256", "512") else 32
 
+    fused_bs_map = {"256": 64, "512": 32, "768": 16, "1024": 8}
+    fused_bs = fused_bs_map[stage]
     for bname in pending_buckets:
+        lat_tmp = tmp_dir / f"{bname}_lat.pt"
         geo_tmp = tmp_dir / f"{bname}_geo.pt"
-        if geo_tmp.is_file():
+        if lat_tmp.is_file() and geo_tmp.is_file():
             continue
         spec = ALL_CHICKEN_BUCKETS[bname]
         items = my_buckets[bname]
         N = len(items)
+        lats = torch.empty((N, 32, spec.lat_h, spec.lat_w), dtype=torch.float16)
         u_l0 = torch.empty((N, 16, spec.lat_h, spec.lat_w), dtype=torch.float16)
         u_l2 = torch.empty((N, 16, spec.lat_h, spec.lat_w), dtype=torch.float16)
         cm_l2 = torch.empty((N, spec.gh, spec.gw), dtype=torch.uint8)
         edit_bb = torch.zeros((N, 4), dtype=torch.float32)
         tb = time.monotonic()
+        next_log = 512
 
-        for i in range(0, N, depth_bs):
-            ch = items[i : i + depth_bs]
+        for i in range(0, N, fused_bs):
+            ch = items[i : i + fused_bs]
             pils = [reader.read_rgb(it["pq"], it["row"], it["col"], spec.width, spec.height) for it in ch]
+            # 1) FLUX.2 VAE fp32 encode
+            arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
+            x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
+            z = _normalize_flux2_latents(vae.encode(x).latent_dist.mean, mean_32, std_32)
+            lats[i : i + len(ch)].copy_(z.to(dtype=torch.float16, device="cpu"))
+            # 2) Depth-Anything-V2-Small bf16 + u_l0 + u_l2 + cm_l2
             inp = da_proc(images=pils, return_tensors="pt").to(device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pred = da_mod(**inp).predicted_depth
@@ -734,12 +739,19 @@ def cache_apache_corpus_ddp(
                     adj = _bbox_for_fit_crop(it["orig_w"], it["orig_h"], spec.width, spec.height, it["edit_bbox"])
                     edit_bb[gi] = torch.tensor(adj, dtype=torch.float32)
 
+            done_n = i + len(ch)
+            if rank == 0 and done_n >= next_log and done_n < N:
+                rate = done_n / max(time.monotonic() - tb, 1e-3)
+                print(f"[CACHE r0 PASS1+2 VAE+3D] {bname}: {done_n:,}/{N:,} ({rate:.1f} img/s)", flush=True)
+                next_log += 512
+
+        torch.save(lats, lat_tmp)
         torch.save({"u_l0": u_l0, "u_l2": u_l2, "cm_l2": cm_l2, "edit_bbox": edit_bb}, geo_tmp)
-        del u_l0, u_l2, cm_l2, edit_bb
+        del lats, u_l0, u_l2, cm_l2, edit_bb
         if rank == 0:
-            print(f"[CACHE r0 PASS2 3D-GEO] {bname}: {N:,} undertones+primitives in {time.monotonic()-tb:.1f}s", flush=True)
+            print(f"[CACHE r0 PASS1+2 VAE+3D] {bname}: {N:,} rows done in {time.monotonic()-tb:.1f}s", flush=True)
     reader.close()
-    del da_mod, da_proc
+    del vae, da_mod, da_proc
     gc.collect()
     torch.cuda.empty_cache()
 
