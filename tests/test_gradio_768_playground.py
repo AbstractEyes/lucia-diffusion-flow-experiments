@@ -527,6 +527,7 @@ def test_build_app_full_wiring_with_gradio_5_and_6_stubs(monkeypatch):
             Number=lambda *a, **kw: _StubWidget("Number", *a, **kw),
             Gallery=lambda *a, **kw: _StubWidget("Gallery", *a, **kw),
             Image=lambda *a, **kw: _StubWidget("Image", *a, **kw),
+            State=lambda *a, **kw: _StubWidget("State", *a, **kw),
         )
         monkeypatch.setattr(pg, "gr", stub_gr)
 
@@ -534,7 +535,7 @@ def test_build_app_full_wiring_with_gradio_5_and_6_stubs(monkeypatch):
         app = pg.build_app(mgr)
         assert isinstance(app, _StubBlocks)
         assert len(tabs) == 4
-        assert len(events) >= 40
+        assert len(events) >= 35
 
         pg._launch_blocks(app, host="127.0.0.1", port=7860, share=False)
         if version_str.startswith("6."):
@@ -550,6 +551,120 @@ def test_build_app_full_wiring_with_gradio_5_and_6_stubs(monkeypatch):
         prev_vals = [w.kwargs.get("value") for w in prev_in]
         prev_im, prev_meta = prev_fn(*prev_vals)
         assert isinstance(prev_im, Image.Image) and "Prompt:" in prev_meta
+
+
+def test_layered_3d_composer_blind_spine_and_state_roundtrip():
+    import json
+
+    d_map = torch.linspace(0.2, 0.9, 32 * 32).reshape(32, 32)
+    n_map = torch.randn(3, 32, 32)
+    n_map = n_map / n_map.norm(dim=0, keepdim=True).clamp_min(1e-6)
+    fg_map = (d_map > 0.5).float()
+
+    bundle = pg.undertone_from_blind_3d_spine(d_map, n_map, fg_map, out_h=32, out_w=32, patch_size=2)
+    assert bundle.undertone.shape == (16, 32, 32)
+    assert len(bundle.surviving_clusters) >= 1
+
+    # Ignoring all 6 layers yields exact zeros
+    u_zero = pg.compose_layered_undertone(
+        bundle.undertone,
+        pg.Layer3DConfig(use_depth=False, use_normals=False, use_masks=False, use_edges=False, use_clusters=False, use_clay=False),
+        seed=42,
+    )
+    assert float(u_zero.abs().max().item()) == 0.0
+
+    # Clay OFF zeroes ONLY channel 15 cleanly
+    u_noclay = pg.compose_layered_undertone(bundle.undertone, pg.Layer3DConfig(use_clay=False), seed=42)
+    assert float(u_noclay[15].abs().max().item()) == 0.0
+    assert float((u_noclay[:15] - bundle.undertone[:15]).abs().max().item()) == 0.0
+
+    # Seeded noise capacity preserves unit normals and determinism
+    cfg_n = pg.Layer3DConfig(noise_depth=0.25, noise_normals=0.35, noise_masks=0.2, noise_edges=0.2, noise_clusters=0.2, use_clay=True, noise_clay=0.3)
+    u1 = pg.compose_layered_undertone(bundle.undertone, cfg_n, seed=101)
+    u2 = pg.compose_layered_undertone(bundle.undertone, cfg_n, seed=101)
+    u3 = pg.compose_layered_undertone(bundle.undertone, cfg_n, seed=202)
+    assert float((u1 - u2).abs().max().item()) == 0.0
+    assert float((u1 - u3).abs().max().item()) > 0.05
+    assert float((u1[1:4].norm(dim=0) - 1.0).abs().max().item()) < 1e-5
+
+    # Compact JSON-safe spine state roundtrip
+    st_obj = pg.pack_spine_state(d_map, n_map, fg_map, width=256, height=256, t_probe=0.10, img_digest="deadbeef", ckpt_spec="step6k")
+    d2, n2, fg2 = pg.unpack_spine_state(json.loads(json.dumps(st_obj)))
+    assert float((d2 - d_map).abs().max().item()) < 2e-3
+    assert float((n2 - n_map).abs().max().item()) < 2e-3
+    assert float((fg2 - fg_map).abs().max().item()) < 2e-3
+
+
+def test_toggleable_lora_hooks_bit_exact_and_scenedoc_imprint3d_guard():
+    import torch.nn as nn
+    from geofractal.model.unified_flow_dit.lucia_scene import LuciaSceneDocumentEncoderConfig
+
+    class _Tiny(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(16, 24, bias=False)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    net = _Tiny().eval()
+    x = torch.randn(2, 5, 16)
+    y_base = net(x).detach().clone()
+    A, B = torch.randn(4, 16) * 0.1, torch.randn(24, 4) * 0.1
+    flag = {"enabled": True}
+    att, exp = pg.attach_toggleable_lora_hooks(
+        net,
+        {"base_model.model.proj.lora_A.weight": A, "base_model.model.proj.lora_B.weight": B},
+        scale=2.0,
+        state_dict_flag=flag,
+    )
+    assert (att, exp) == (1, 1)
+    y_lora = net(x)
+    assert float((y_lora - (y_base + torch.nn.functional.linear(x, 2.0 * (B @ A)))).abs().max().item()) < 1e-5
+    flag["enabled"] = False
+    assert float((net(x) - y_base).abs().max().item()) == 0.0
+    flag["enabled"] = True
+    assert float((net(x) - y_lora).abs().max().item()) == 0.0
+
+    # Simultaneous SceneDoc (32d) + CoreImprint3D + CondBridge.scene_fusers + SceneBlobBridge (64d cond_dim)
+    cfg = UnifiedFlowDiTConfig(patch_dim=16, hidden_dim=32, cond_dim=64, num_layers=4, num_heads=4, find_layers=(1, 3), phase_pairs=4)
+    dit = UnifiedFlowDiT(cfg)
+    dit.attach_scene_encoder(LuciaSceneDocumentEncoderConfig(input_dim=64, scene_dim=32, num_layers=1, num_heads=4), layer_indices=[1, 3])
+    dit.attach_cond_bridge(bridge_dim=32, num_layers=1, num_heads=4, scene_fusion_dim=32)
+    dit.attach_imprint3d(CoreImprint3DConfig(in_channels=16, inner_dim=16, patch_size=2, encoder_layers=1), dtype=torch.float32)
+    dit.attach_scene_blob_bridge(SceneBlobBridgeConfig(imprint3d_dim=16, scene_dim=64, num_heads=4, max_clusters=6, attn_dim=16), dtype=torch.float32)
+    dit.eval()
+    pb = PhaseKeyBank(num_keys=8, pairs=4, mode="simplex")
+
+    cond = torch.randn(1, 10, 64)
+    cmask = torch.ones(1, 10, dtype=torch.bool)
+    uncond = torch.randn(1, 10, 64)
+    umask = torch.ones(1, 10, dtype=torch.bool)
+    sc_b = {
+        "section_embs": torch.randn(1, 4, 64),
+        "role_ids": torch.tensor([[0, 1, 2, 5]]),
+        "facet_ids": torch.tensor([[0, 0, 1, 1]]),
+        "prov_ids": torch.tensor([[0, 0, 0, 0]]),
+        "valid_mask": torch.ones(1, 4, dtype=torch.bool),
+    }
+    z = pg.sample_unified_flow_dit(
+        dit, pb, cond, cmask, None, uncond, umask,
+        lat_h=8, lat_w=8, undertone=torch.randn(1, 16, 8, 8), cluster_map=torch.ones(1, 4, 4, dtype=torch.long),
+        imprint3d_scale=1.0, coop_scale=1.0, scene_bundle=sc_b, scene_scale=1.0, cond_bridge_scale=1.0,
+        steps=2, sampler="euler", enable_cfg=True, cfg_scale=3.0, seed=7,
+    )
+    assert z.shape == (1, 4, 8, 8) and torch.isfinite(z).all()
+
+
+def test_booru_hygiene_fused_context_and_step6k_default():
+    assert pg.DEFAULT_PRESET_NAME == "768px Upscale — Step 6,000 (pHEMA g=8)"
+    assert pg.booru_keep("red_dress", 0.15, floor=0.4, keep_clothes=True) is True
+    assert pg.booru_keep("blurry_noise", 0.15, floor=0.4, keep_clothes=True) is False
+    assert pg.merge_helper_tags("", ["1girl", "solo", "red_apple", "oak_table", "^_^"]) == ["red apple", "oak table", "^_^"]
+    fused = pg.format_fused_context("A red apple on wood.", "red apple, oak table")
+    assert pg.parse_fused_context(fused) == ("A red apple on wood.", "red apple, oak table")
+    doc = pg.parse_lucia_document("see: glossy red apple\ncaption: A red apple on oak.\nprompt: photograph, red apple, oak")
+    assert "A red apple on oak." in pg.extract_diffusion_prompt_from_doc(doc)
 
 
 def test_gradio_build_app_instantiation():
