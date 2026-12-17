@@ -132,7 +132,7 @@ def test_build_706m_meta_all_parameters_routed_to_muon_adam():
     assert pc["scene_muon"] > 0 and pc["imprint3d_muon"] > 0 and pc["trunk_muon"] > 0 and pc["coop_muon"] > 0
 
 
-def test_whole_piece_forward_backward_edit_weighted_step_cpu():
+def test_whole_piece_forward_backward_edit_weighted_step_cpu(tmp_path):
     """End-to-end synthetic whole-piece forward + backward + Muon/Adam step exercises ALL organs simultaneously."""
     cfg = UnifiedFlowDiTConfig(
         patch_dim=128,
@@ -218,3 +218,29 @@ def test_whole_piece_forward_backward_edit_weighted_step_cpu():
     }
     assert all(organs_with_grad.values()), f"Zero gradients on some organ(s): {organs_with_grad}"
     opt.step()
+
+    # Also verify HF AutoModel export compiles and writes Apache-2.0 LICENSE + config.json + model.safetensors!
+    from geofractal.model.unified_flow_dit import export_hf_automodel
+    exp_dir = tmp_path / "hf_exp"
+    export_hf_automodel(
+        dit,
+        out_dir=exp_dir,
+        grid_size=8,
+        patch_side=2,
+        repo_id="AbstractPhil/lucia-diffusion-chicken-run",
+        vae_id="black-forest-labs/FLUX.2-klein-4B",
+        text_encoder_id="Qwen/Qwen3.5-2B",
+        lora_adapter_id="AbstractPhil/qwen3.5-2b-think-symbolic-image",
+        latent_channels=32,
+        latent_patch_size=2,
+        latent_mean=[0.0] * 128,
+        latent_std=[1.0] * 128,
+        track_name="chicken-run-apache-toy",
+        license_id="apache-2.0",
+        license_name="Apache License 2.0",
+        datasets=["nhr_edit"],
+        receipt={"steps": 3, "stage": "256"},
+    )
+    assert (exp_dir / "config.json").is_file()
+    assert (exp_dir / "model.safetensors").is_file()
+    assert "license: apache-2.0" in (exp_dir / "README.md").read_text(encoding="utf-8")

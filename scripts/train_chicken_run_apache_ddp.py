@@ -1114,15 +1114,23 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
 
         # Export clean Apache-2.0 HF AutoModel + upload to AbstractPhil/lucia-diffusion-chicken-run!
         export_dir = out_dir / f"hf_export_stage{stage}"
+        sq_spec = STAGE_BUCKETS[stage][0]
+        img_fs = [eval_rec["sheet_path"]] if (eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file()) else None
         export_hf_automodel(
             dit,
-            export_dir=export_dir,
+            out_dir=export_dir,
+            grid_size=sq_spec.gh,
+            patch_side=2,
             repo_id=args.hf_upload_repo,
             vae_id="black-forest-labs/FLUX.2-klein-4B",
             text_encoder_id="Qwen/Qwen3.5-2B",
             lora_adapter_id="AbstractPhil/qwen3.5-2b-think-symbolic-image",
+            latent_channels=32,
+            latent_patch_size=2,
             latent_mean=_expand_32_to_128(mean_32).tolist(),
             latent_std=_expand_32_to_128(std_32).tolist(),
+            track_name=f"chicken-run-apache-{args.arch}-stage{stage}px",
+            image_files=img_fs,
             license_id="apache-2.0",
             license_name="Apache License 2.0",
             license_note=(
@@ -1130,7 +1138,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 "zero-attribution Apache-2.0 / MIT / CC0-CDLA datasets (NHR-Edit, OmniEdit, PD12M, Flickr2K, "
                 "Apply-Texture) with Apache-2.0 FLUX.2-klein-4B VAE, Qwen3.5-2B + Lucia 2B, and Depth-Anything-V2-Small."
             ),
-            metrics={**train_rec, **eval_rec},
+            datasets=list(APACHE_BASE_DATASETS),
+            receipt={**train_rec, **eval_rec},
         )
         if tok_hf and args.upload_hf:
             from huggingface_hub import HfApi
