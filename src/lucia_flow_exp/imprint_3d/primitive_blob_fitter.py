@@ -114,6 +114,80 @@ def rasterize_coco_segmentation(
     return None
 
 
+def rasterize_coco_segmentation_aspect(
+    segmentation: Any,
+    orig_h: int,
+    orig_w: int,
+    target_h: int,
+    target_w: int,
+    out_h: int,
+    out_w: int,
+) -> Optional[np.ndarray]:
+    """Rasterize a COCO polygon or uncompressed RLE matching `ImageOps.fit(im, (target_w, target_h))`.
+
+    Supports arbitrary rectangular multi-aspect buckets (e.g. `640x448`, `448x640`, `896x640`)
+    so COCO instance masks stay aligned pixel-for-pixel with center-cropped multi-aspect images.
+    """
+    if not segmentation or orig_h <= 0 or orig_w <= 0:
+        return None
+    # Exact center-crop box computed by PIL.ImageOps.fit(im, (target_w, target_h))
+    orig_ar = float(orig_w) / float(orig_h)
+    tgt_ar = float(target_w) / float(target_h)
+    if orig_ar > tgt_ar:
+        crop_h = float(orig_h)
+        crop_w = crop_h * tgt_ar
+    else:
+        crop_w = float(orig_w)
+        crop_h = crop_w / tgt_ar
+    x0 = (float(orig_w) - crop_w) * 0.5
+    y0 = (float(orig_h) - crop_h) * 0.5
+    sx = float(out_w) / max(1.0, crop_w)
+    sy = float(out_h) / max(1.0, crop_h)
+
+    if isinstance(segmentation, list):
+        canvas = Image.new("L", (out_w, out_h), 0)
+        draw = ImageDraw.Draw(canvas)
+        drew_any = False
+        for poly in segmentation:
+            if not isinstance(poly, (list, tuple)) or len(poly) < 6:
+                continue
+            pts = [
+                ((float(poly[i]) - x0) * sx, (float(poly[i + 1]) - y0) * sy)
+                for i in range(0, len(poly) - 1, 2)
+            ]
+            draw.polygon(pts, fill=255)
+            drew_any = True
+        if not drew_any:
+            return None
+        return (np.asarray(canvas, dtype=np.float32) > 127.0).astype(np.float32)
+
+    if isinstance(segmentation, dict) and isinstance(segmentation.get("counts"), list):
+        h_rle, w_rle = int(segmentation["size"][0]), int(segmentation["size"][1])
+        counts = segmentation["counts"]
+        flat = np.zeros(h_rle * w_rle, dtype=np.uint8)
+        pos = 0
+        val = 0
+        for c in counts:
+            c_int = int(c)
+            if val == 1:
+                flat[pos : pos + c_int] = 1
+            pos += c_int
+            val = 1 - val
+        full = flat.reshape((h_rle, w_rle), order="F")
+        ix0 = max(0, int(round(x0)))
+        iy0 = max(0, int(round(y0)))
+        ix1 = min(w_rle, max(ix0 + 1, int(round(x0 + crop_w))))
+        iy1 = min(h_rle, max(iy0 + 1, int(round(y0 + crop_h))))
+        cropped = full[iy0:iy1, ix0:ix1]
+        if cropped.size == 0:
+            return None
+        m_t = torch.from_numpy(cropped.astype(np.float32))[None, None]
+        m_r = F.interpolate(m_t, size=(out_h, out_w), mode="area")[0, 0].numpy()
+        return (m_r > 0.35).astype(np.float32)
+
+    return None
+
+
 def _fit_background_plane(depth_np: np.ndarray, bg_mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Fit a smooth 2D linear plane `a*x + b*y + c` to background pixels -> `(plane_depth, plane_normals[H,W,3])`."""
     H, W = depth_np.shape
