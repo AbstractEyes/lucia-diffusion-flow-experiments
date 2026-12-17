@@ -244,3 +244,62 @@ def test_whole_piece_forward_backward_edit_weighted_step_cpu(tmp_path):
     assert (exp_dir / "config.json").is_file()
     assert (exp_dir / "model.safetensors").is_file()
     assert "license: apache-2.0" in (exp_dir / "README.md").read_text(encoding="utf-8")
+
+
+def test_scenedoc_spans_and_ode_eval_path():
+    """Verify SceneDoc span rendering, sample_chicken_ode (bare + SceneDoc + L2), and blind 3D spine depth_inv gauges."""
+    from geofractal.model.unified_flow_dit.lucia_scene import (
+        parse_lucia_document,
+        render_with_section_spans,
+    )
+    from lucia_flow_exp.imprint_3d.metrics_3d import compute_depth_gauges
+
+    raw_doc = (
+        "see: a ceramic red mug resting on a sunlit oak desk\n"
+        "hold: matte glazed clay cylinder with curved handle\n"
+        "place: rule of thirds, mug left of center on oak grain\n"
+        "light: warm morning window light, soft shadows, f/2.8 shallow depth of field\n"
+        "feel: calm quiet morning atmosphere\n"
+        "prompt: A red ceramic mug on an oak desk in morning window light.\n"
+        "caption: Red mug on desk.\n"
+    )
+    doc = parse_lucia_document(raw_doc, depth="deep")
+    rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
+    assert "caption:" not in rtxt.lower()
+    assert len(spans) >= 4
+    for sec, c0, c1 in spans:
+        assert c1 > c0
+        assert 0 <= int(sec.role_id) < 24
+        assert 0 <= int(sec.facet_id) < 5
+
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=128, hidden_dim=64, cond_dim=64, num_layers=2, num_heads=4,
+        mlp_ratio=2.0, rotary_kind="golden_irrational", find_layers=(1,), phase_pairs=8, fast_sdpa=False,
+    )
+    dit = UnifiedFlowDiT(cfg).eval()
+    dit.attach_scene_encoder(LuciaSceneDocumentEncoderConfig(input_dim=64, scene_dim=64, num_layers=1, num_heads=4), layer_indices=(0,))
+    dit.attach_cond_bridge(bridge_dim=64, num_layers=1, num_heads=4, mlp_ratio=2.0, scene_fusion_dim=64)
+    dit.attach_imprint3d(CoreImprint3DConfig(inner_dim=32, mid_layer_idx=1, late_layer_idx=1))
+    dit.attach_scene_blob_bridge(SceneBlobBridgeConfig(imprint3d_dim=32, scene_dim=64, num_heads=4))
+
+    cond = torch.randn(1, 8, 64)
+    cmask = torch.ones(1, 8, dtype=torch.bool)
+    uncond = torch.zeros(1, 8, 64)
+    umask = torch.ones(1, 8, dtype=torch.bool)
+    u_l2 = torch.randn(1, 16, 16, 16)
+    cm_l2 = torch.zeros(1, 8, 8, dtype=torch.long)
+    z_out = trainer.sample_chicken_ode(
+        dit, cond, cmask, uncond, umask,
+        lat_h=16, lat_w=16, undertone=u_l2, cluster_map=cm_l2, looseness=0.72, imprint3d_scale=1.0, steps=2, seed=7,
+    )
+    assert z_out.shape == (1, 32, 16, 16) and torch.isfinite(z_out).all()
+
+    gt_tok, gh, gw = _patchify_4d(z_out, 2)
+    _, pred_spine, _ = dit.forward_with_imprint3d(
+        gt_tok, torch.tensor([0.02]), gh, gw, cond=uncond, cond_valid_mask=umask,
+        imprint3d_undertone=None, imprint3d_scale=0.0, scene_blob_coop_scale=0.0, return_imprint3d_pred=True,
+    )
+    assert pred_spine is not None and "depth_inv" in pred_spine
+    gauges = compute_depth_gauges(pred_spine["depth_inv"][0, 0], u_l2[0, 0])
+    assert "r_raw" in gauges and "r_detrend" in gauges
+

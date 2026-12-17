@@ -670,7 +670,7 @@ def run_stage_visual_eval(
         if not raw_d.strip():
             continue
         doc = parse_lucia_document(raw_d, depth="deep")
-        rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=True)
+        rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
         enc_d = tok([rtxt if rtxt.strip() else "see: scene"], truncation=True, max_length=MAX_DOC_TOKENS, return_offsets_mapping=True, return_tensors="pt")
         offs = enc_d.pop("offset_mapping")[0].tolist()
         id_d, am_d = enc_d["input_ids"].to(device), enc_d["attention_mask"].to(device)
@@ -744,8 +744,8 @@ def run_stage_visual_eval(
             return_imprint3d_pred=True,
         )
     spine_metrics = []
-    if pred_spine is not None and "depth" in pred_spine:
-        pd = pred_spine["depth"].float().squeeze(1)
+    if pred_spine is not None and ("depth_inv" in pred_spine or "depth" in pred_spine):
+        pd = (pred_spine.get("depth_inv") if "depth_inv" in pred_spine else pred_spine["depth"]).float().squeeze(1)
         gd = u_l0[:, 0].float()
         for bi in range(N_ev):
             spine_metrics.append(compute_depth_gauges(pd[bi], gd[bi]))

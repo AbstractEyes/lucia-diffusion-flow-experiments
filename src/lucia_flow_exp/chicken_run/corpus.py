@@ -814,7 +814,7 @@ def cache_apache_corpus_ddp(
         for raw_doc in doc_texts:
             if raw_doc and raw_doc.strip():
                 doc = parse_lucia_document(raw_doc, depth="deep")
-                rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=True)
+                rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
                 rendered.append(rtxt if rtxt.strip() else "see: scene")
                 span_lists.append(spans[:MAX_SCENE_SECTIONS])
             else:
