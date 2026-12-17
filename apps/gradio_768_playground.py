@@ -206,8 +206,8 @@ except ImportError:
 
 DEFAULT_BASE_V2_REPO = "AbstractPhil/unified-flow-dit-c007-scene-blob-coop-v2"
 DEFAULT_OUT_MODEL_REPO = "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1"
-DEFAULT_UPLOAD_REPO = "AbstractPhil/lucia-diffusion-flow-loras"
-DEFAULT_UPLOAD_PREFIX = "upscale_768_scene_blob_v1"
+DEFAULT_UPLOAD_REPO = DEFAULT_OUT_MODEL_REPO
+DEFAULT_UPLOAD_PREFIX = ""
 
 DEFAULT_VAE_ID = "black-forest-labs/FLUX.2-klein-4B"
 DEFAULT_TEXT_ENCODER_ID = "Qwen/Qwen3.5-2B"
@@ -217,36 +217,37 @@ DEFAULT_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 CUSTOM_PRESET_LABEL = "Custom Local / HF Path"
 
 CHECKPOINT_PRESETS: Dict[str, str] = {
-    "768px Upscale — Step 6,000 (pHEMA g=8)": (
-        f"{DEFAULT_UPLOAD_REPO}::{DEFAULT_UPLOAD_PREFIX}/checkpoints/ckpt_step006000_phema_g8.safetensors"
-    ),
     "768px Upscale — Step 9,000 (pHEMA g=8)": (
-        f"{DEFAULT_UPLOAD_REPO}::{DEFAULT_UPLOAD_PREFIX}/checkpoints/ckpt_step009000_phema_g8.safetensors"
+        f"{DEFAULT_OUT_MODEL_REPO}::checkpoints/ckpt_step009000_phema_g8.safetensors"
+    ),
+    "768px Upscale — Step 6,000 (pHEMA g=8)": (
+        f"{DEFAULT_OUT_MODEL_REPO}::checkpoints/ckpt_step006000_phema_g8.safetensors"
     ),
     "768px Upscale — Step 3,000 (pHEMA g=8)": (
-        f"{DEFAULT_UPLOAD_REPO}::{DEFAULT_UPLOAD_PREFIX}/checkpoints/ckpt_step003000_phema_g8.safetensors"
+        f"{DEFAULT_OUT_MODEL_REPO}::checkpoints/ckpt_step003000_phema_g8.safetensors"
     ),
-    "768px Upscale — Final V1 (AutoModel Repo)": DEFAULT_OUT_MODEL_REPO,
     "512px Baseline — Scene-Blob Coop V2": DEFAULT_BASE_V2_REPO,
     CUSTOM_PRESET_LABEL: "",
 }
 
-DEFAULT_PRESET_NAME = "768px Upscale — Step 6,000 (pHEMA g=8)"
+DEFAULT_PRESET_NAME = "768px Upscale — Step 9,000 (pHEMA g=8)"
 DEFAULT_CHECKPOINT_SPEC = CHECKPOINT_PRESETS[DEFAULT_PRESET_NAME]
 
 RESOLUTION_PRESETS: Dict[str, Optional[Tuple[int, int]]] = {
-    "768x768 (1:1)": (768, 768),
     "896x640 (7:5)": (896, 640),
     "640x896 (5:7)": (640, 896),
     "960x576 (5:3)": (960, 576),
     "576x960 (3:5)": (576, 960),
+    "768x768 (1:1)": (768, 768),
     "512x512 (1:1)": (512, 512),
     "640x448 (10:7)": (640, 448),
     "448x640 (7:10)": (448, 640),
     "Custom": None,
 }
 
-DEFAULT_RESOLUTION_PRESET = "768x768 (1:1)"
+DEFAULT_RESOLUTION_PRESET = "896x640 (7:5)"
+DEFAULT_WIDTH = 896
+DEFAULT_HEIGHT = 640
 
 PROMPT_PRESETS: Dict[str, str] = {
     "Adult Portrait": (
@@ -382,7 +383,7 @@ class Layer3DConfig:
     noise_edges: float = 0.0
     use_clusters: bool = True
     noise_clusters: float = 0.0
-    use_clay: bool = False
+    use_clay: bool = True
     noise_clay: float = 0.0
 
     def any_active(self) -> bool:
@@ -422,9 +423,9 @@ def parse_layer_3d_args(args_12: Sequence[Any]) -> Layer3DConfig:
     )
 
 
-def parse_checkpoint_spec(spec: str, *, base_repo: str = DEFAULT_BASE_V2_REPO) -> CheckpointSpec:
+def parse_checkpoint_spec(spec: str, *, base_repo: str = DEFAULT_OUT_MODEL_REPO) -> CheckpointSpec:
     raw = (spec or "").strip()
-    base = (base_repo or DEFAULT_BASE_V2_REPO).strip()
+    base = (base_repo or DEFAULT_OUT_MODEL_REPO).strip()
     if not raw:
         raw = base
 
@@ -481,17 +482,28 @@ def parse_checkpoint_spec(spec: str, *, base_repo: str = DEFAULT_BASE_V2_REPO) -
     )
 
 
-def snap_resolution(width: int, height: int, *, min_size: int = 256, max_size: int = 1024, step: int = 16) -> Tuple[int, int]:
-    w = max(int(min_size), min(int(max_size), int(round(float(width) / step)) * step))
-    h = max(int(min_size), min(int(max_size), int(round(float(height) / step)) * step))
+def _safe_dim(val: Any, fallback: int) -> float:
+    if val is None or val == "":
+        return float(fallback)
+    try:
+        f = float(val)
+        return float(fallback) if (math.isnan(f) or math.isinf(f)) else f
+    except (TypeError, ValueError):
+        return float(fallback)
+
+
+def snap_resolution(width: Any, height: Any, *, min_size: int = 256, max_size: int = 1024, step: int = 16) -> Tuple[int, int]:
+    w = max(int(min_size), min(int(max_size), int(round(_safe_dim(width, DEFAULT_WIDTH) / step)) * step))
+    h = max(int(min_size), min(int(max_size), int(round(_safe_dim(height, DEFAULT_HEIGHT) / step)) * step))
     return w, h
 
 
-def resolve_flow_shift(width: int, height: int, shift: float, auto_shift: bool = True) -> float:
-    return (3.1 if (int(width) * int(height) >= 500_000) else 2.5) if auto_shift else float(shift)
+def resolve_flow_shift(width: Any, height: Any, shift: float, auto_shift: bool = True) -> float:
+    w, h = snap_resolution(width, height)
+    return (3.1 if (int(w) * int(h) >= 500_000) else 2.5) if auto_shift else float(shift)
 
 
-def resolve_resolution_from_preset(preset: str, custom_w: int, custom_h: int) -> Tuple[int, int]:
+def resolve_resolution_from_preset(preset: str, custom_w: Any, custom_h: Any) -> Tuple[int, int]:
     pair = RESOLUTION_PRESETS.get(preset)
     return snap_resolution(pair[0], pair[1]) if pair is not None else snap_resolution(custom_w, custom_h)
 
@@ -1109,7 +1121,7 @@ def load_dit_from_spec(
     spec: CheckpointSpec | str,
     device: torch.device,
     *,
-    base_repo: str = DEFAULT_BASE_V2_REPO,
+    base_repo: str = DEFAULT_OUT_MODEL_REPO,
     hf_token: Optional[str] = None,
 ) -> Tuple[UnifiedFlowDiT, torch.Tensor, torch.Tensor, Dict[str, Any]]:
     """Load `UnifiedFlowDiT` in strict `fp32` master precision from any local/HF specifier."""
@@ -1469,7 +1481,7 @@ class ModelManager:
         device: Optional[torch.device] = None,
         low_vram: bool = True,
         autocast_dtype: Optional[str] = None,
-        base_repo: str = DEFAULT_BASE_V2_REPO,
+        base_repo: str = DEFAULT_OUT_MODEL_REPO,
         default_spec: str = DEFAULT_CHECKPOINT_SPEC,
         max_cache_entries: int = 64,
     ) -> None:
@@ -2063,9 +2075,12 @@ def _launch_blocks(blocks: Any, *, host: str, port: int, share: bool) -> None:
     blocks.launch(**_safe_kwargs(blocks.launch, l_kwargs))
 
 
-def _build_layer_3d_controls(*, default_use_clay: bool, open_accordion: bool) -> List[Any]:
+def _build_layer_3d_controls(*, default_use_clay: bool = True, open_accordion: bool = False) -> List[Any]:
     with gr.Accordion("Layered 3D Undertone Flags & Noise Capacity (16-ch Control)", open=open_accordion):
-        gr.Markdown("Toggle individual 3D undertone layers **ON/OFF** and inject seeded **Noise Capacity** (`0.0`=lock, `0.2-0.5`=creative refine, `1.0`=pure noise).")
+        gr.Markdown(
+            "Toggle individual 3D undertone layers **ON/OFF** and inject seeded **Noise Capacity** (`0.0`=lock, `0.2-0.5`=refine, `1.0`=noise). "
+            "*Note: all 6 layers ON (`noise=0.0`) matches Step 9k training; channel dropout & noise capacity are experimental until 6-layer dropout training.*"
+        )
         with gr.Row():
             u_depth = gr.Checkbox(label="Use Depth (ch 0)", value=True, scale=1)
             n_depth = gr.Slider(label="Depth Noise", minimum=0.0, maximum=1.0, step=0.05, value=0.0, scale=2)
@@ -2091,7 +2106,7 @@ def build_app(
     *,
     initial_preset: Optional[str] = None,
     initial_custom_path: str = "",
-    initial_base_repo: str = DEFAULT_BASE_V2_REPO,
+    initial_base_repo: str = DEFAULT_OUT_MODEL_REPO,
 ) -> Any:
     if gr is None:
         raise ImportError("`gradio` is required to build the UI. Install it with `pip install gradio`.")
@@ -2145,11 +2160,11 @@ def build_app(
     def on_clear_cache():
         return f"{mgr.status_markdown()}  \n*{mgr.clear_prompt_cache()}*"
 
-    def on_res_preset_change(preset_name: str, cur_w: int, cur_h: int, cur_shift: float, auto_shift: bool):
+    def on_res_preset_change(preset_name: str, cur_w: Any, cur_h: Any, cur_shift: float, auto_shift: bool):
         w, h = resolve_resolution_from_preset(preset_name, cur_w, cur_h)
         return w, h, resolve_flow_shift(w, h, cur_shift, auto_shift)
 
-    def on_wh_or_autoshift_change(w: int, h: int, cur_shift: float, auto_shift: bool):
+    def on_wh_or_autoshift_change(w: Any, h: Any, cur_shift: float, auto_shift: bool):
         w_s, h_s = snap_resolution(w, h)
         return resolve_flow_shift(w_s, h_s, cur_shift, auto_shift)
 
@@ -2166,7 +2181,7 @@ def build_app(
         p, s = (stage3_prompt or "").strip(), (stage3_scenedoc or "").strip()
         if not p and not s:
             raise gr.Error("Run Introspect (Stage 3) first.")
-        return p, s, bool(s), "*Sent Stage 3 Lucia Prompt & SceneDoc -> Tab 1!*"
+        return p, s, False, "*Sent Stage 3 Lucia Prompt & SceneDoc -> Tab 1 (Use Scene Inference left OFF for 768 Step 9k; enable only on 512px V2 or after SceneDoc co-train).*"
 
     def on_clear_introspect():
         return "", "", "", "", "", "*Cleared cached Stage 1 / 2 / 3 introspect outputs.*"
@@ -2178,7 +2193,12 @@ def build_app(
         t0 = time.monotonic()
         raw_doc, wf = mgr.expand_prompt_to_scenedoc(prompt, depth=str(depth or "medium"))
         n_sec = len(parse_lucia_document(raw_doc, depth=str(depth or "medium")).sections(include_unknown=False))
-        return raw_doc, True, f"**Expanded SceneDoc** (`{n_sec}` sections, `well_formed={wf}`, `{time.monotonic()-t0:.2f}s`)", mgr.status_markdown()
+        return (
+            raw_doc,
+            False,
+            f"**Expanded SceneDoc** (`{n_sec}` sections, `well_formed={wf}`, `{time.monotonic()-t0:.2f}s`) — *Use Scene Inference left OFF on 768 Step 9k (SceneDoc organs frozen at C007-512); enable manually for 512px V2 testing.*",
+            mgr.status_markdown(),
+        )
 
     def run_t2i(
         prompt: str, use_scene: bool, scene_scale: float, cb_scale: float, scenedoc_text: str,
@@ -2324,26 +2344,28 @@ def build_app(
             eff_scenedoc, s3_prm, _ = mgr.run_stage3_lucia_doc(img, s1, s2_tags)
             if not eff_prompt:
                 eff_prompt = s3_prm
-            eff_use_scene = True
         fitted, depth_inv, bundle, u_in = _extract_photo_bundle(img, depth_source, mode, sigma, policy, max_blobs, w, h, eff_seed, layer_cfg)
         clay_im = clay_and_clusters_to_pil(BlobUndertoneBundle(u_in, bundle.cluster_map, bundle.token_cluster_map, bundle.surviving_clusters, bundle.pruned_object_ids), max_side=448)
         cond, cmask, owner = mgr.encode_prompt(eff_prompt, ())
         uncond, umask = mgr.encode_uncond(neg_prompt if use_custom_neg else " ")
-        sc_b, eff_sc = None, 0.0
+        sc_b, eff_sc, sc_info = None, 0.0, "OFF"
         if eff_use_scene and float(scene_scale) > 0.0 and eff_scenedoc:
-            sc_b, _, _ = mgr.encode_scenedoc_bundle(eff_scenedoc)
+            sc_b, n_sec, _ = mgr.encode_scenedoc_bundle(eff_scenedoc)
             eff_sc = float(scene_scale)
+            sc_info = f"ON ({n_sec} sections, scale={eff_sc:.2f})"
         eff_i3d = float(i3d_scale) if layer_cfg.any_active() else 0.0
+        eff_coop = float(coop_scale) if (enable_bridge and eff_i3d > 0.0) else 0.0
+        bridge_note = "bypassed (SceneDoc dim 768 != 2048)" if (eff_coop > 0.0 and eff_sc > 0.0) else f"{eff_coop:.2f}"
         z = mgr.sample_latents(
             cond, cmask, owner, uncond, umask,
             lat_h=h // 8, lat_w=w // 8, undertone=u_in.unsqueeze(0), cluster_map=bundle.token_cluster_map.unsqueeze(0),
-            looseness=float(looseness), imprint3d_scale=eff_i3d, coop_scale=(float(coop_scale) if (enable_bridge and eff_i3d > 0.0) else 0.0),
+            looseness=float(looseness), imprint3d_scale=eff_i3d, coop_scale=eff_coop,
             find_enabled=False, scene_bundle=sc_b, scene_scale=eff_sc, cond_bridge_scale=float(cb_scale),
             steps=int(steps), sampler=sampler, enable_cfg=bool(enable_cfg), cfg_scale=float(cfg_scale), shift=eff_shift, seeds=[eff_seed],
         )
         out_im = mgr.vae_decode_latents(z)[0]
         prev_gal = [(depth_to_pil(depth_inv, target_size=clay_im.size), f"{depth_source} Depth"), (clay_im, mode)]
-        return prev_gal, [(out_im, f"Reskinned ({w}x{h})"), (fitted, "Source")], eff_prompt, eff_scenedoc, eff_use_scene, f"**Layers:** `{layer_cfg.summary()}` | **Wall:** `{time.monotonic()-t0:.2f}s`", mgr.status_markdown()
+        return prev_gal, [(out_im, f"Reskinned ({w}x{h})"), (fitted, "Source")], eff_prompt, eff_scenedoc, eff_use_scene, f"**Layers:** `{layer_cfg.summary()}` | **Scene:** `{sc_info}` | **Bridge:** `{bridge_note}` | **Wall:** `{time.monotonic()-t0:.2f}s`", mgr.status_markdown()
 
     # ---- Tab 4 Handlers ----
     def run_blind_3d_probe(img, res_preset, width, height, t_probe):
@@ -2365,7 +2387,7 @@ def build_app(
         s2_fused = format_fused_context(s1, s2_tags)
         s3_doc, s3_prm, wf = mgr.run_stage3_lucia_doc(img, s1, s2_tags, depth=str(lucia_depth or "medium"))
         fb_tail = f"  \n> **Tagger note:** {fb_note}" if fb_note else ""
-        return s1, s2_tags, s2_fused, s3_doc, s3_prm, s3_prm, True, f"**Introspect Complete** (`{time.monotonic()-t0:.2f}s`, `{used_repo}`, `well_formed={wf}`){fb_tail}", mgr.status_markdown()
+        return s1, s2_tags, s2_fused, s3_doc, s3_prm, s3_prm, False, f"**Introspect Complete** (`{time.monotonic()-t0:.2f}s`, `{used_repo}`, `well_formed={wf}`) — *Prompt filled; Use Scene Inference left OFF on 768 Step 9k so SceneBlobBridge stays active.*{fb_tail}", mgr.status_markdown()
 
     def run_introspect_stage3_only(img, s1, s2_tags, s2_fused, lucia_depth):
         if img is None:
@@ -2373,7 +2395,7 @@ def build_app(
         t0 = time.monotonic()
         c, t = parse_fused_context(s2_fused, fallback_caption=s1, fallback_tags=s2_tags)
         s3_doc, s3_prm, wf = mgr.run_stage3_lucia_doc(img, c, t, depth=str(lucia_depth or "medium"))
-        return format_fused_context(c, t), s3_doc, s3_prm, s3_prm, True, f"**Stage 3 Re-run Complete** (`{time.monotonic()-t0:.2f}s`, `well_formed={wf}`)", mgr.status_markdown()
+        return format_fused_context(c, t), s3_doc, s3_prm, s3_prm, False, f"**Stage 3 Re-run Complete** (`{time.monotonic()-t0:.2f}s`, `well_formed={wf}`) — *Prompt filled; Use Scene Inference left OFF on 768 Step 9k.*", mgr.status_markdown()
 
     def run_tab4_generate(hf_token, img, res_preset, width, height, t_probe, spine_state, introspect_on, tagger_repo, lucia_depth, s1, s2_tags, s2_fused, s3_doc, s3_prm, gen_prompt, use_scene, scene_scale, cb_scale, use_custom_neg, neg_prompt, looseness, i3d_scale, enable_bridge, coop_scale, steps, sampler, enable_cfg, cfg_scale, flow_shift, auto_shift, seed, randomize_seed, *layer_args):
         if img is None and spine_state is None:
@@ -2399,10 +2421,9 @@ def build_app(
         eff_prompt, eff_use_scene, i_status = (gen_prompt or "").strip(), bool(use_scene), "*Introspect OFF.*"
         if bool(introspect_on):
             if s3d_o:
-                eff_use_scene = True
                 if not eff_prompt:
                     eff_prompt = s3p_o or extract_diffusion_prompt_from_doc(parse_lucia_document(s3d_o))
-                i_status = "*Reused populated Stage 3 SceneDoc & Prompt.*"
+                i_status = "*Reused populated Stage 3 Prompt & SceneDoc (Use Scene Inference preserved as selected).*"
             else:
                 if img is None:
                     raise gr.Error("Image required for auto-introspect.")
@@ -2415,8 +2436,7 @@ def build_app(
                 s3d_o, s3p_o, wf = mgr.run_stage3_lucia_doc(img, c_eff, t_eff, depth=str(lucia_depth or "medium"))
                 if not eff_prompt:
                     eff_prompt = s3p_o
-                eff_use_scene = True
-                i_status = f"**Auto-Introspect Ran** (`well_formed={wf}`)"
+                i_status = f"**Auto-Introspect Ran** (`well_formed={wf}`) — *Prompt filled; Use Scene Inference preserved as selected.*"
         if not eff_prompt:
             eff_prompt = s3p_o or s1_o or "crisp natural photograph, realistic textures"
         bundle = undertone_from_blind_3d_spine(d_t, n_t, fg_t, out_h=h // 8, out_w=w // 8, patch_size=2)
@@ -2430,10 +2450,12 @@ def build_app(
             eff_sc = float(scene_scale)
             sc_info = f"ON ({n_sec} sections, scale={eff_sc:.2f})"
         eff_i3d = float(i3d_scale) if layer_cfg.any_active() else 0.0
+        eff_coop = float(coop_scale) if (enable_bridge and eff_i3d > 0.0) else 0.0
+        bridge_note = "bypassed (SceneDoc dim 768 != 2048)" if (eff_coop > 0.0 and eff_sc > 0.0) else f"{eff_coop:.2f}"
         z = mgr.sample_latents(
             cond, cmask, owner, uncond, umask,
             lat_h=h // 8, lat_w=w // 8, undertone=u_comp.unsqueeze(0), cluster_map=bundle.token_cluster_map.unsqueeze(0),
-            looseness=float(looseness), imprint3d_scale=eff_i3d, coop_scale=(float(coop_scale) if (enable_bridge and eff_i3d > 0.0) else 0.0),
+            looseness=float(looseness), imprint3d_scale=eff_i3d, coop_scale=eff_coop,
             find_enabled=False, scene_bundle=sc_b, scene_scale=eff_sc, cond_bridge_scale=float(cb_scale),
             steps=int(steps), sampler=sampler, enable_cfg=bool(enable_cfg), cfg_scale=float(cfg_scale), shift=eff_shift, seeds=[eff_seed],
         )
@@ -2441,13 +2463,17 @@ def build_app(
         gal = [(out_im, f"Native 3D Gen ({w}x{h} | seed={eff_seed})"), (vis, "Active 16-ch Layers")]
         if fitted is not None:
             gal.append((fitted, "Source"))
-        meta = f"**Spine:** `{spine_note}` | **Layers:** `{layer_cfg.summary()}` | **Scene:** `{sc_info}` | **Wall:** `{time.monotonic()-t0:.2f}s`"
+        meta = f"**Spine:** `{spine_note}` | **Layers:** `{layer_cfg.summary()}` | **Scene:** `{sc_info}` | **Bridge:** `{bridge_note}` | **Wall:** `{time.monotonic()-t0:.2f}s`"
         return fitted, depth_to_pil(d_t, target_size=(w, h)), normals_to_pil(n_t, target_size=(w, h)), mask_to_pil(fg_t, target_size=(w, h)), out_state, s1_o, s2t_o, s2f_o, s3d_o, s3p_o, eff_prompt, eff_use_scene, i_status, gal, meta, mgr.status_markdown()
 
     # ---- Layout ----
     blocks = _create_blocks("UnifiedFlowDiT 289M — 512 -> 768 Full-Organ Studio")
     with blocks:
-        gr.Markdown("# UnifiedFlowDiT (289M) — 512 → 768 Full-Organ Studio\nLocal playground with **Step 6,000** default, **Native 3D Spine** direct layered generation, **SceneDoc Inference**, and **3-Stage `introspect`**.")
+        gr.Markdown(
+            "# UnifiedFlowDiT (289M) — 512 → 768 Full-Organ Studio\n"
+            "Local playground with **Step 9,000** (`AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1`) default, **Native 3D Spine** direct layered generation, **SceneDoc Inference**, and **3-Stage `introspect`**.  \n"
+            "*Tip: `896×640`, `640×896`, and `960×576` are best-supported for Step 9k scenes/architecture/interiors; use `512×512` for portraits & multi-object still lifes until native high-res portrait coverage is added.*"
+        )
         with gr.Group():
             with gr.Row():
                 ckpt_preset = gr.Dropdown(label="Checkpoint Preset", choices=preset_names, value=default_preset, scale=3)
@@ -2474,14 +2500,14 @@ def build_app(
             with gr.Tab("1. Text-to-Image + Scene Inference"):
                 with gr.Row():
                     with gr.Column(scale=5):
-                        t1_prompt = gr.Textbox(label="Prompt", lines=4, value=PROMPT_PRESETS["Still Life"])
+                        t1_prompt = gr.Textbox(label="Prompt", lines=4, value=PROMPT_PRESETS["Architecture"])
                         with gr.Row():
                             for pname, ptext in PROMPT_PRESETS.items():
                                 gr.Button(pname, variant="secondary").click(fn=_make_const_fn(ptext), inputs=[], outputs=[t1_prompt])
                         with gr.Accordion("Scene Inference (LuciaSceneDocumentEncoder + CondBridge.scene_fusers)", open=False):
                             with gr.Row():
                                 t1_use_scene = gr.Checkbox(label="Use Scene Inference (SceneDoc)", value=False)
-                                t1_scene_scale = gr.Slider(label="Scene Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
+                                t1_scene_scale = gr.Slider(label="Scene Scale (0.0 on 768 Step 9k — frozen C007-512 SceneDoc)", minimum=0.0, maximum=2.0, step=0.05, value=0.0)
                                 t1_cb_scale = gr.Slider(label="Cond Bridge Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                             with gr.Row():
                                 t1_expand_depth = gr.Dropdown(label="Depth", choices=list(LUCIA_DEPTH_CHOICES), value="medium")
@@ -2491,8 +2517,8 @@ def build_app(
                         t1_neg = gr.Textbox(label="Negative Prompt", value=" ", lines=1)
                         with gr.Row():
                             t1_res = gr.Dropdown(label="Resolution Preset", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t1_w = gr.Slider(label="Width", minimum=256, maximum=1024, step=16, value=768)
-                            t1_h = gr.Slider(label="Height", minimum=256, maximum=1024, step=16, value=768)
+                            t1_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
+                            t1_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
                         with gr.Row():
                             t1_steps = gr.Slider(label="Steps", minimum=4, maximum=60, step=1, value=28)
                             t1_sampler = gr.Radio(label="ODE Sampler", choices=sampler_choices, value="midpoint")
@@ -2559,8 +2585,8 @@ def build_app(
                         t2_layer_inputs = _build_layer_3d_controls(default_use_clay=True, open_accordion=False)
                         with gr.Row():
                             t2_res = gr.Dropdown(label="Resolution Preset", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t2_w = gr.Slider(label="Width", minimum=256, maximum=1024, step=16, value=768)
-                            t2_h = gr.Slider(label="Height", minimum=256, maximum=1024, step=16, value=768)
+                            t2_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
+                            t2_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
                         with gr.Row():
                             t2_steps = gr.Slider(label="Steps", minimum=4, maximum=60, step=1, value=28)
                             t2_sampler = gr.Radio(label="ODE Sampler", choices=sampler_choices, value="midpoint")
@@ -2577,7 +2603,7 @@ def build_app(
                             t2_gen_btn = gr.Button("Generate 3D Scene", variant="primary")
                             t2_swap_btn = gr.Button("Generate + Causal Swap A|B vs B|A", variant="primary")
                     with gr.Column(scale=5):
-                        init_bu, init_p, _, init_lbls = build_blob_scene_bundle([BlobSpec(*r) for r in blob_defaults], width=768, height=768, optics_text=DEFAULT_OPTICS_TEXT)
+                        init_bu, init_p, _, init_lbls = build_blob_scene_bundle([BlobSpec(*r) for r in blob_defaults], width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, optics_text=DEFAULT_OPTICS_TEXT)
                         t2_preview = gr.Image(label="Live 3D Preview", value=clay_and_clusters_to_pil(init_bu, blob_labels=init_lbls, max_side=448), type="pil", height=320)
                         t2_gallery = gr.Gallery(label="3D Output", columns=2, height=420)
                         t2_meta = gr.Markdown(value=f"**Prompt:** `{init_p}`", elem_classes=["meta-box"])
@@ -2601,26 +2627,26 @@ def build_app(
                             t3_sigma = gr.Slider(label="Sigma", minimum=1.0, maximum=6.0, step=0.25, value=3.0)
                             t3_policy = gr.Dropdown(label="Shape Policy", choices=["aspect_heuristic", "random", "ellipsoid", "capsule", "box"], value="aspect_heuristic")
                             t3_max_blobs = gr.Slider(label="Max Blobs", minimum=1, maximum=6, step=1, value=4)
-                        t3_layer_inputs = _build_layer_3d_controls(default_use_clay=False, open_accordion=False)
+                        t3_layer_inputs = _build_layer_3d_controls(default_use_clay=True, open_accordion=False)
                         t3_prompt = gr.Textbox(label="New Reskin Prompt", lines=3, value="")
                         with gr.Accordion("Scene Inference & Auto-Introspect", open=False):
                             t3_introspect = gr.Checkbox(label="introspect (auto-run if SceneDoc empty)", value=False)
                             t3_tagger = gr.Dropdown(label="Tagger", choices=list(TAGGER_CHOICES), value=DEFAULT_TAGGER_REPO)
                             t3_use_scene = gr.Checkbox(label="Use Scene Inference", value=False)
-                            t3_scene_scale = gr.Slider(label="Scene Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
+                            t3_scene_scale = gr.Slider(label="Scene Scale (0.0 on 768 Step 9k — frozen C007-512 SceneDoc)", minimum=0.0, maximum=2.0, step=0.05, value=0.0)
                             t3_cb_scale = gr.Slider(label="Cond Bridge Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                             t3_scenedoc = gr.Textbox(label="SceneDoc", lines=4, value="")
                         t3_use_neg = gr.Checkbox(label="Custom negative", value=False)
                         t3_neg = gr.Textbox(label="Negative", value=" ")
                         with gr.Row():
-                            t3_loose = gr.Slider(label="Looseness", minimum=0.0, maximum=1.0, step=0.02, value=0.35)
+                            t3_loose = gr.Slider(label="Looseness (0.0=exact 3D lock, 0.72=morph)", minimum=0.0, maximum=1.0, step=0.02, value=0.0)
                             t3_i3d_scale = gr.Slider(label="Imprint3D Scale", minimum=0.0, maximum=1.5, step=0.05, value=1.0)
                             t3_bridge_on = gr.Checkbox(label="Bridge", value=True)
                             t3_coop_scale = gr.Slider(label="Coop Scale", minimum=0.0, maximum=1.5, step=0.05, value=1.0)
                         with gr.Row():
                             t3_res = gr.Dropdown(label="Resolution", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t3_w = gr.Slider(label="Width", minimum=256, maximum=1024, step=16, value=768)
-                            t3_h = gr.Slider(label="Height", minimum=256, maximum=1024, step=16, value=768)
+                            t3_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
+                            t3_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
                         with gr.Row():
                             t3_steps = gr.Slider(label="Steps", minimum=4, maximum=60, step=1, value=28)
                             t3_sampler = gr.Radio(label="Sampler", choices=sampler_choices, value="midpoint")
@@ -2641,6 +2667,9 @@ def build_app(
                         t3_meta = gr.Markdown(value="*Upload a photo.*", elem_classes=["meta-box"])
                 t3_mode.change(fn=on_photo_mode_change, inputs=[t3_mode], outputs=[t3_loose])
                 t3_res.change(fn=on_res_preset_change, inputs=[t3_res, t3_w, t3_h, t3_shift, t3_auto_shift], outputs=[t3_w, t3_h, t3_shift])
+                t3_w.change(fn=on_wh_or_autoshift_change, inputs=[t3_w, t3_h, t3_shift, t3_auto_shift], outputs=[t3_shift])
+                t3_h.change(fn=on_wh_or_autoshift_change, inputs=[t3_w, t3_h, t3_shift, t3_auto_shift], outputs=[t3_shift])
+                t3_auto_shift.change(fn=on_wh_or_autoshift_change, inputs=[t3_w, t3_h, t3_shift, t3_auto_shift], outputs=[t3_shift])
                 t3_prev_btn.click(fn=run_photo_preview, inputs=[t3_img, t3_depth_src, t3_mode, t3_sigma, t3_policy, t3_max_blobs, t3_res, t3_w, t3_h, t3_seed, *t3_layer_inputs], outputs=[t3_prev_gal, t3_meta, status_md])
                 t3_run_btn.click(fn=run_photo_reskin, inputs=[hf_token_box, t3_img, t3_depth_src, t3_mode, t3_sigma, t3_policy, t3_max_blobs, t3_prompt, t3_introspect, t3_tagger, t3_use_scene, t3_scene_scale, t3_cb_scale, t3_scenedoc, t3_use_neg, t3_neg, t3_loose, t3_i3d_scale, t3_bridge_on, t3_coop_scale, t3_res, t3_w, t3_h, t3_steps, t3_sampler, t3_cfg_on, t3_cfg, t3_shift, t3_auto_shift, t3_seed, t3_rand, *t3_layer_inputs], outputs=[t3_prev_gal, t3_out_gal, t3_prompt, t3_scenedoc, t3_use_scene, t3_meta, status_md])
 
@@ -2651,8 +2680,8 @@ def build_app(
                         t4_img = gr.Image(label="Input RGB Image", type="pil", height=300)
                         with gr.Row():
                             t4_res = gr.Dropdown(label="Bucket", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t4_w = gr.Slider(label="Width", minimum=256, maximum=1024, step=16, value=768)
-                            t4_h = gr.Slider(label="Height", minimum=256, maximum=1024, step=16, value=768)
+                            t4_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
+                            t4_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
                         t4_t = gr.Slider(label="Probe t", minimum=0.01, maximum=0.50, step=0.01, value=0.10)
                         t4_probe_btn = gr.Button("1. Probe Native 3D Spine", variant="primary")
                         t4_probe_meta = gr.Markdown(value="*Ready.*", elem_classes=["meta-box"])
@@ -2686,11 +2715,11 @@ def build_app(
                         t4_gen_prompt = gr.Textbox(label="Generation Prompt", lines=3, value="")
                         with gr.Row():
                             t4_use_scene = gr.Checkbox(label="Use Scene Inference (SceneDoc)", value=False)
-                            t4_scene_scale = gr.Slider(label="Scene Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
+                            t4_scene_scale = gr.Slider(label="Scene Scale (0.0 on 768 Step 9k — frozen C007-512 SceneDoc)", minimum=0.0, maximum=2.0, step=0.05, value=0.0)
                             t4_cb_scale = gr.Slider(label="Cond Bridge Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
-                        t4_layer_inputs = _build_layer_3d_controls(default_use_clay=False, open_accordion=True)
+                        t4_layer_inputs = _build_layer_3d_controls(default_use_clay=True, open_accordion=True)
                         with gr.Row():
-                            t4_loose = gr.Slider(label="Looseness", minimum=0.0, maximum=1.0, step=0.02, value=0.35)
+                            t4_loose = gr.Slider(label="Looseness (0.0=exact 3D lock, 0.72=morph)", minimum=0.0, maximum=1.0, step=0.02, value=0.0)
                             t4_i3d_scale = gr.Slider(label="Imprint3D Scale", minimum=0.0, maximum=1.5, step=0.05, value=1.0)
                             t4_bridge_on = gr.Checkbox(label="Bridge", value=True)
                             t4_coop_scale = gr.Slider(label="Coop Scale", minimum=0.0, maximum=1.5, step=0.05, value=1.0)
@@ -2713,6 +2742,9 @@ def build_app(
                         t4_gen_meta = gr.Markdown(value="*Ready.*", elem_classes=["meta-box"])
 
                 t4_res.change(fn=on_res_preset_change, inputs=[t4_res, t4_w, t4_h, t4_shift, t4_auto_shift], outputs=[t4_w, t4_h, t4_shift])
+                t4_w.change(fn=on_wh_or_autoshift_change, inputs=[t4_w, t4_h, t4_shift, t4_auto_shift], outputs=[t4_shift])
+                t4_h.change(fn=on_wh_or_autoshift_change, inputs=[t4_w, t4_h, t4_shift, t4_auto_shift], outputs=[t4_shift])
+                t4_auto_shift.change(fn=on_wh_or_autoshift_change, inputs=[t4_w, t4_h, t4_shift, t4_auto_shift], outputs=[t4_shift])
                 t1_send_t4_btn.click(fn=on_send_t1_to_t4, inputs=[t1_gallery], outputs=[t4_img, t4_probe_meta])
                 t4_send_t1_btn.click(fn=on_send_stage3_to_t1, inputs=[t4_stage3_prompt_box, t4_stage3_scenedoc_box], outputs=[t1_prompt, t1_scenedoc, t1_use_scene, t4_introspect_status])
                 t4_clear_intro_btn.click(fn=on_clear_introspect, inputs=[], outputs=[t4_stage1_box, t4_stage2_tags_box, t4_stage2_fused_box, t4_stage3_scenedoc_box, t4_stage3_prompt_box, t4_introspect_status])
@@ -2728,8 +2760,8 @@ def build_app(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Local Gradio Playground for UnifiedFlowDiT (289M) Full-Organ Studio")
-    ap.add_argument("--ckpt", default="", help="Checkpoint to pre-select/load (defaults to 768px Step 6,000 pHEMA g=8).")
-    ap.add_argument("--base-repo", default=DEFAULT_BASE_V2_REPO, help="Base HF repo ID or local dir providing config.json.")
+    ap.add_argument("--ckpt", default="", help="Checkpoint to pre-select/load (defaults to 768px Step 9,000 pHEMA g=8).")
+    ap.add_argument("--base-repo", default=DEFAULT_OUT_MODEL_REPO, help="Base HF repo ID or local dir providing config.json.")
     ap.add_argument("--host", default="127.0.0.1", help="Server bind host.")
     ap.add_argument("--port", type=int, default=7860, help="Server bind port.")
     ap.add_argument("--share", action="store_true", help="Create a public Gradio share link.")

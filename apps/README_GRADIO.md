@@ -75,32 +75,28 @@ Then open `http://127.0.0.1:7860` in your browser!
 ### Load Specific Checkpoints via CLI (or Hot-Swap Live in the UI)
 
 ```bash
-# 768px Step 3,000 (explicit)
+# 768px Step 9,000 (default)
 python apps/gradio_768_playground.py \
-  --ckpt "AbstractPhil/lucia-diffusion-flow-loras::upscale_768_scene_blob_v1/checkpoints/ckpt_step003000_phema_g8.safetensors" \
+  --ckpt "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1::checkpoints/ckpt_step009000_phema_g8.safetensors" \
   --preload
 
-# 768px Step 6,000 or Step 9,000
+# 768px Step 6,000 or Step 3,000
 python apps/gradio_768_playground.py \
-  --ckpt "AbstractPhil/lucia-diffusion-flow-loras::upscale_768_scene_blob_v1/checkpoints/ckpt_step006000_phema_g8.safetensors"
+  --ckpt "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1::checkpoints/ckpt_step006000_phema_g8.safetensors"
 
-# 768px Final V1 AutoModel repo
-python apps/gradio_768_playground.py \
-  --ckpt "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1"
-
-# 512px Baseline Scene-Blob Coop V2 (available right now!)
+# 512px Baseline Scene-Blob Coop V2
 python apps/gradio_768_playground.py \
   --ckpt "AbstractPhil/unified-flow-dit-c007-scene-blob-coop-v2"
 
 # Any local downloaded .safetensors file (uses --base-repo for config.json unless sibling config.json exists)
 python apps/gradio_768_playground.py \
-  --ckpt "/path/to/ckpt_step003000_phema_g8.safetensors"
+  --ckpt "/path/to/ckpt_step009000_phema_g8.safetensors"
 ```
 
 ```powershell
 # Windows PowerShell example with a local .safetensors file + 24 GB GPU (no CPU offload)
 python apps\gradio_768_playground.py `
-  --ckpt "C:\models\ckpt_step003000_phema_g8.safetensors" `
+  --ckpt "C:\models\ckpt_step009000_phema_g8.safetensors" `
   --no-low-vram `
   --preload
 ```
@@ -109,8 +105,8 @@ python apps\gradio_768_playground.py `
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--ckpt` | Step 3,000 preset | Checkpoint specifier: `repo_id::path_in_repo`, HF repo ID, local HF directory, or local `.safetensors` file. |
-| `--base-repo` | `AbstractPhil/unified-flow-dit-c007-scene-blob-coop-v2` | Config source used when loading a raw `.safetensors` file without a sibling `config.json`. |
+| `--ckpt` | Step 9,000 preset | Checkpoint specifier: `repo_id::path_in_repo`, HF repo ID, local HF directory, or local `.safetensors` file. |
+| `--base-repo` | `AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1` | Config source used when loading a raw `.safetensors` file without a sibling `config.json`. |
 | `--host` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN access). |
 | `--port` | `7860` | Server port. |
 | `--share` | off | Create a public Gradio share URL. |

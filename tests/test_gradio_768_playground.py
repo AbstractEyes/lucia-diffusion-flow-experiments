@@ -94,14 +94,14 @@ def _make_tiny_v2_bundle(bundle_dir: Path, *, cond_dim: int = 64) -> UnifiedFlow
 # --------------------------------------------------------------------------- 1. Checkpoint Spec Parsing & Local Loader
 
 def test_parse_checkpoint_spec_all_formats():
-    # HF repo::subpath (3k / 6k / 9k checkpoints)
-    sp_3k = pg.parse_checkpoint_spec(
-        "AbstractPhil/lucia-diffusion-flow-loras::upscale_768_scene_blob_v1/checkpoints/ckpt_step003000_phema_g8.safetensors"
+    # HF repo::subpath (3k / 6k / 9k checkpoints in dedicated 768 model repo)
+    sp_9k = pg.parse_checkpoint_spec(
+        "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1::checkpoints/ckpt_step009000_phema_g8.safetensors"
     )
-    assert sp_3k.kind == "hf_subpath"
-    assert sp_3k.repo_id == "AbstractPhil/lucia-diffusion-flow-loras"
-    assert sp_3k.filename == "upscale_768_scene_blob_v1/checkpoints/ckpt_step003000_phema_g8.safetensors"
-    assert sp_3k.config_source == pg.DEFAULT_BASE_V2_REPO
+    assert sp_9k.kind == "hf_subpath"
+    assert sp_9k.repo_id == "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1"
+    assert sp_9k.filename == "checkpoints/ckpt_step009000_phema_g8.safetensors"
+    assert sp_9k.config_source == pg.DEFAULT_OUT_MODEL_REPO
 
     # HF AutoModel repo ID
     sp_v1 = pg.parse_checkpoint_spec("AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1")
@@ -403,7 +403,7 @@ def test_cli_args_and_compat_helpers():
     assert ns_def.share is False
     assert ns_def.no_low_vram is False
     assert ns_def.preload is False
-    assert ns_def.base_repo == pg.DEFAULT_BASE_V2_REPO
+    assert ns_def.base_repo == pg.DEFAULT_OUT_MODEL_REPO
 
     ns_custom = pg.parse_args([
         "--ckpt", "local.safetensors",
@@ -656,8 +656,14 @@ def test_toggleable_lora_hooks_bit_exact_and_scenedoc_imprint3d_guard():
     assert z.shape == (1, 4, 8, 8) and torch.isfinite(z).all()
 
 
-def test_booru_hygiene_fused_context_and_step6k_default():
-    assert pg.DEFAULT_PRESET_NAME == "768px Upscale — Step 6,000 (pHEMA g=8)"
+def test_booru_hygiene_fused_context_and_step9k_v3_defaults():
+    assert pg.DEFAULT_PRESET_NAME == "768px Upscale — Step 9,000 (pHEMA g=8)"
+    assert pg.DEFAULT_OUT_MODEL_REPO in pg.DEFAULT_CHECKPOINT_SPEC
+    assert "lucia-diffusion-flow-loras" not in pg.DEFAULT_CHECKPOINT_SPEC
+    assert pg.DEFAULT_RESOLUTION_PRESET == "896x640 (7:5)"
+    assert pg.Layer3DConfig().use_clay is True
+    assert pg.snap_resolution(None, "") == (896, 640)
+    assert pg.snap_resolution(7, 7688) == (256, 1024)
     assert pg.booru_keep("red_dress", 0.15, floor=0.4, keep_clothes=True) is True
     assert pg.booru_keep("blurry_noise", 0.15, floor=0.4, keep_clothes=True) is False
     assert pg.merge_helper_tags("", ["1girl", "solo", "red_apple", "oak_table", "^_^"]) == ["red apple", "oak table", "^_^"]

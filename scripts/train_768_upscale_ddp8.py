@@ -96,8 +96,14 @@ import run_scene_blob_coop_v2 as sb2  # noqa: E402
 
 DEFAULT_BASE_V2_REPO = "AbstractPhil/unified-flow-dit-c007-scene-blob-coop-v2"
 DEFAULT_OUT_MODEL_REPO = "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1"
-DEFAULT_UPLOAD_REPO = "AbstractPhil/lucia-diffusion-flow-loras"
-DEFAULT_UPLOAD_PREFIX = "upscale_768_scene_blob_v1"
+DEFAULT_UPLOAD_REPO = DEFAULT_OUT_MODEL_REPO
+DEFAULT_UPLOAD_PREFIX = ""
+
+
+def _join_repo_path(prefix: str, rel_path: str) -> str:
+    p = (prefix or "").strip().strip("/")
+    r = (rel_path or "").strip().lstrip("/")
+    return f"{p}/{r}" if p else r
 
 # Target mixed-resolution source weights (60% native 768px / 40% native 512px)
 TARGET_SOURCE_WEIGHTS: Dict[str, float] = {
@@ -712,9 +718,11 @@ def run_training(
                 if tok_hf and args.upload_ckpts:
                     try:
                         from huggingface_hub import HfApi
-                        HfApi(token=tok_hf).upload_file(
+                        api = HfApi(token=tok_hf)
+                        api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
+                        api.upload_file(
                             path_or_fileobj=str(ckpt_p),
-                            path_in_repo=f"{args.hf_upload_prefix}/checkpoints/{ckpt_p.name}",
+                            path_in_repo=_join_repo_path(args.hf_upload_prefix, f"checkpoints/{ckpt_p.name}"),
                             repo_id=args.hf_upload_repo,
                             repo_type="model",
                         )
@@ -767,16 +775,17 @@ def run_training(
             try:
                 from huggingface_hub import HfApi
                 api = HfApi(token=tok_hf)
+                api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
                 ckpt_name = f"ckpt_step{int(args.steps):06d}_phema_g8.safetensors"
                 api.upload_file(
                     path_or_fileobj=str(final_st),
-                    path_in_repo=f"{args.hf_upload_prefix}/checkpoints/{ckpt_name}",
+                    path_in_repo=_join_repo_path(args.hf_upload_prefix, f"checkpoints/{ckpt_name}"),
                     repo_id=args.hf_upload_repo,
                     repo_type="model",
                 )
                 api.upload_file(
                     path_or_fileobj=str(rec_p),
-                    path_in_repo=f"{args.hf_upload_prefix}/checkpoints/train_receipt_step{int(args.steps):06d}.json",
+                    path_in_repo=_join_repo_path(args.hf_upload_prefix, f"checkpoints/train_receipt_step{int(args.steps):06d}.json"),
                     repo_id=args.hf_upload_repo,
                     repo_type="model",
                 )
@@ -1354,11 +1363,13 @@ def run_full_768_evaluation(
 
     if tok_hf and not args.skip_upload:
         api = HfApi(token=tok_hf)
+        api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
+        eval_prefix = args.hf_upload_prefix or f"eval_step{int(train_rec['steps']):06d}"
         for fp in [out_dir / "summary.json", *sheet_files]:
             if fp.is_file():
                 api.upload_file(
                     path_or_fileobj=str(fp),
-                    path_in_repo=f"{args.hf_upload_prefix}/{fp.name}",
+                    path_in_repo=_join_repo_path(eval_prefix, fp.name),
                     repo_id=args.hf_upload_repo,
                     repo_type="model",
                 )
@@ -1369,9 +1380,9 @@ def run_full_768_evaluation(
                 token=tok_hf,
                 commit_message=f"Upload UnifiedFlowDiT 289M 768px Multi-Aspect Scene-Blob V1 ({train_rec['steps']} steps, 8xA40)",
             )
-            print(f"Uploaded raw sheets to {args.hf_upload_repo}/{args.hf_upload_prefix} and model to {args.hf_model_repo}", flush=True)
+            print(f"Uploaded raw sheets to {args.hf_upload_repo}/{eval_prefix} and model to {args.hf_model_repo}", flush=True)
         else:
-            print(f"Uploaded raw sheets + summary to {args.hf_upload_repo}/{args.hf_upload_prefix} (AutoModel upload skipped)", flush=True)
+            print(f"Uploaded raw sheets + summary to {args.hf_upload_repo}/{eval_prefix} (AutoModel upload skipped)", flush=True)
 
     return summary
 
