@@ -1014,7 +1014,7 @@ def stage_eval_manifest_only(
                 r = json.loads(line)
                 if r.get("rejected"):
                     continue
-                sid = str(r.get("sample_id") or "")
+                sid = str(r.get("source_id") or "")
                 if sid.startswith("train_"):
                     continue
                 img_p = docci_imgs_dir / f"{sid}.jpg"
