@@ -1,0 +1,220 @@
+"""Offline unit + synthetic whole-piece smoke tests for `chicken-run-apache` (`UnifiedFlowDiT` v2)."""
+from __future__ import annotations
+
+import io
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+from PIL import Image
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+if str(_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "scripts"))
+
+from lucia_flow_exp.chicken_run.corpus import (  # noqa: E402
+    APACHE_BASE_TIERS,
+    ApacheMmapBucketStore,
+    assign_stage_bucket,
+    stage_apache_base_manifest,
+)
+import train_chicken_run_apache_ddp as trainer  # noqa: E402
+from geofractal.model.unified_flow_dit import (  # noqa: E402
+    CoreImprint3DConfig,
+    SceneBlobBridgeConfig,
+    UnifiedFlowDiT,
+    UnifiedFlowDiTConfig,
+    build_core_imprint3d_param_groups,
+    compute_subpredictor_3d_loss,
+)
+from geofractal.model.unified_flow_dit.lucia_scene import (  # noqa: E402
+    LuciaSceneDocumentEncoderConfig,
+)
+from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d  # noqa: E402
+import run_core_imprint3d_stage_ab as ab  # noqa: E402
+
+
+def _make_webp_bytes(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="WEBP", quality=90)
+    return buf.getvalue()
+
+
+def test_stage_apache_manifest_enforces_zero_ccby_and_zero_leak(tmp_path):
+    """Pure Apache base manifest must reject CC-BY/NC rows, join edit pairs + singles, and enforce train/val split."""
+    vol = tmp_path / "vol"
+    (vol / "nhr_edit").mkdir(parents=True)
+    (vol / "pd12m_highres").mkdir(parents=True)
+    (vol / "commoncatalog_sq").mkdir(parents=True)
+
+    wb = _make_webp_bytes(1024, 1024, (80, 140, 200))
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "pair_id": "nhredit-p1-1",
+                "src_sample_id": "nhredit-p1-1-src",
+                "dst_sample_id": "nhredit-p1-1-dst",
+                "width": 1024,
+                "height": 1024,
+                "src_width": 1024,
+                "src_height": 1024,
+                "src_image_webp": wb,
+                "dst_image_webp": wb,
+                "edit_diff_geometry_json": json.dumps({"diff_bbox_norm": [0.2, 0.2, 0.6, 0.7], "is_localized_edit": True}),
+            }
+        ]),
+        vol / "nhr_edit" / "pairs_0000.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist([{"sample_id": "pd12m-val-1", "width": 1200, "height": 800, "image_webp": wb}]),
+        vol / "pd12m_highres" / "shard_0000.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist([{"sample_id": "ccby-1", "width": 1024, "height": 1024, "image_webp": wb}]),
+        vol / "commoncatalog_sq" / "shard_0000.parquet",
+    )
+
+    rows_j = tmp_path / "rows.jsonl"
+    sample_rows = [
+        {"sample_id": "nhredit-p1-1-src", "dataset": "nhr_edit", "license_tier": "apache_2_0", "split": "train", "rejected": None, "wordings": {"prompt": "A red mug on an oak desk.", "caption": "Red mug on desk."}, "text": "see: a red ceramic mug\nplace: on an oak desk\nlight: warm window light"},
+        {"sample_id": "nhredit-p1-1-dst", "dataset": "nhr_edit", "license_tier": "apache_2_0", "split": "train", "rejected": None, "wordings": {"prompt": "A brass lamp beside a red mug on an oak desk.", "caption": "Lamp and mug."}, "text": "see: a brass lamp and red mug\nplace: on an oak desk\nlight: warm glow"},
+        {"sample_id": "pd12m-val-1", "dataset": "pd12m_highres", "license_tier": "cc0_cdla", "split": "val", "rejected": None, "wordings": {"prompt": "Snowy mountain peaks under clear blue sky.", "caption": "Mountain peaks."}, "text": "see: jagged snow peaks\nlight: bright noon sun"},
+        {"sample_id": "ccby-1", "dataset": "commoncatalog_sq", "license_tier": "cc_by", "split": "train", "rejected": None, "wordings": {"prompt": "A green forest path.", "caption": "Forest path."}, "text": "see: green trees"},
+        {"sample_id": "ffhq-bad", "dataset": "ffhq", "license_tier": "non_commercial", "split": "train", "rejected": None, "wordings": {"prompt": "Portrait.", "caption": "Portrait."}, "text": "see: portrait"},
+    ]
+    rows_j.write_text("\n".join(json.dumps(r) for r in sample_rows) + "\n", encoding="utf-8")
+
+    out = tmp_path / "man"
+    msum = stage_apache_base_manifest(
+        volume_dir=vol,
+        out_dir=out,
+        stage="256",
+        allow_cc_by=False,
+        local_jsonl_paths=[rows_j],
+    )
+    assert msum["train_joined"] == 2
+    assert msum["val_joined"] == 1
+    assert set(msum["train_by_dataset"].keys()) == {"nhr_edit"}
+    tr = json.loads((out / "train_manifest_256.json").read_text())
+    assert all(r["license_tier"] in APACHE_BASE_TIERS for r in tr)
+    assert tr[0]["is_localized_edit"] is True
+    assert tr[0]["edit_bbox"] == [0.2, 0.2, 0.6, 0.7]
+
+
+def test_build_706m_meta_all_parameters_routed_to_muon_adam():
+    """Verify Option C (706M) instantiates cleanly and 100.0% of parameters are routed into Muon/AdamW groups."""
+    with torch.device("meta"):
+        dit = trainer.build_chicken_run_dit("706m", device=torch.device("meta"))
+    tot = sum(p.numel() for p in dit.parameters())
+    assert 690_000_000 <= tot <= 725_000_000, f"Unexpected 706M param count: {tot:,}"
+
+    groups, p_stats = build_core_imprint3d_param_groups(
+        dit,
+        trunk_lr=2e-4,
+        imprint3d_lr=2e-4,
+        scene_lr=2e-4,
+        coop_lr=2e-4,
+        train_find_gain=True,
+        muon_lr_ratio=3.0,
+        weight_decay=0.01,
+    )
+    routed = {id(p) for g in groups for p in g["params"]}
+    missing = [n for n, p in dit.named_parameters() if id(p) not in routed]
+    assert not missing, f"Unrouted parameters found: {missing}"
+    pc = p_stats["param_counts"]
+    assert pc["scene_muon"] > 0 and pc["imprint3d_muon"] > 0 and pc["trunk_muon"] > 0 and pc["coop_muon"] > 0
+
+
+def test_whole_piece_forward_backward_edit_weighted_step_cpu():
+    """End-to-end synthetic whole-piece forward + backward + Muon/Adam step exercises ALL organs simultaneously."""
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=128,
+        hidden_dim=64,
+        cond_dim=64,
+        num_layers=4,
+        num_heads=4,
+        mlp_ratio=2.0,
+        rotary_kind="golden_irrational",
+        find_layers=(1, 3),
+        phase_pairs=8,
+        fast_sdpa=False,
+    )
+    dit = UnifiedFlowDiT(cfg)
+    dit.attach_scene_encoder(LuciaSceneDocumentEncoderConfig(input_dim=64, scene_dim=64, num_layers=1, num_heads=4), layer_indices=(0, 2))
+    dit.attach_cond_bridge(bridge_dim=64, num_layers=1, num_heads=4, mlp_ratio=2.0, scene_fusion_dim=64)
+    dit.attach_imprint3d(CoreImprint3DConfig(inner_dim=32, mid_layer_idx=2, late_layer_idx=3))
+    dit.attach_scene_blob_bridge(SceneBlobBridgeConfig(imprint3d_dim=32, scene_dim=64, num_heads=4))
+
+    groups, _ = build_core_imprint3d_param_groups(
+        dit, trunk_lr=1e-3, imprint3d_lr=1e-3, scene_lr=1e-3, coop_lr=1e-3, train_find_gain=True, muon_lr_ratio=2.0
+    )
+    opt = ab.DifferentialMuonAdamOptimizer(groups)
+
+    B, H, W = 2, 16, 16  # 128px toy latents -> 8x8 patches
+    x0 = torch.randn(B, 32, H, W)
+    eps = torch.randn_like(x0)
+    t = torch.tensor([0.35, 0.72])
+    xt = (1.0 - t[:, None, None, None]) * x0 + t[:, None, None, None] * eps
+    v_tgt = eps - x0
+    x_tok, gh, gw = _patchify_4d(xt, 2)
+    v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
+
+    cond = torch.randn(B, 12, 64)
+    cmask = torch.ones(B, 12, dtype=torch.bool)
+    sec_embs = torch.randn(B, 6, 64)
+    sec_roles = torch.randint(0, 10, (B, 6))
+    sec_facets = torch.randint(0, 5, (B, 6))
+    sec_provs = torch.zeros(B, 6, dtype=torch.long)
+    sec_valid = torch.tensor([[True, True, True, False, False, False], [False] * 6])
+    facet_only = torch.tensor([True, False])
+
+    u_in = torch.randn(B, 16, H, W)
+    u_gt = torch.sigmoid(torch.randn(B, 16, H, W))
+    cm_l2 = torch.randint(0, 4, (B, gh, gw))
+    edit_bb = torch.tensor([[0.25, 0.25, 0.75, 0.75], [0.0, 0.0, 0.0, 0.0]])
+    sp_w = trainer.build_edit_spatial_weight_map(edit_bb, gh, gw, boost=1.75)
+    assert abs(float(sp_w[0].mean().item()) - 1.0) < 1e-4
+    assert float(sp_w[0].max().item()) > float(sp_w[0].min().item())
+
+    # Run 3 steps so zero-born residual projections (patch_out, out_proj) wake up and backprop reaches ALL organs!
+    for _step in range(3):
+        opt.zero_grad(set_to_none=True)
+        sc_enc = dit.scene_encoder(sec_embs, sec_roles, sec_facets, sec_provs, sec_valid, facet_only_mask=facet_only)
+        v_pred_tok, pred_3d, _ = dit.forward_with_imprint3d(
+            x_tok, t, gh, gw,
+            cond=cond, cond_valid_mask=cmask,
+            scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
+            scene_scale=1.0,
+            imprint3d_undertone=u_in, imprint3d_looseness=torch.tensor([0.0, 0.75]),
+            imprint3d_active_mask=torch.tensor([1.0, 1.0]), imprint3d_token_cluster_map=cm_l2,
+            scene_blob_coop_scale=1.0, return_imprint3d_pred=True,
+        )
+        l_flow, l_vel, l_grad = trainer.compute_weighted_highres_flow_loss(
+            v_pred_tok, v_tgt_tok, t, gh, gw, spatial_weight=sp_w, x0_weight=0.20, grad_weight=0.10
+        )
+        l3 = compute_subpredictor_3d_loss(pred_3d, u_gt)["loss_3d"]
+        loss = l_flow + 0.08 * l3
+        assert torch.isfinite(loss)
+        loss.backward()
+        if _step < 2:
+            opt.step()
+
+    # By step 3, gradients MUST flow into ALL 7 organs (zero dormant / zero dead branches!)
+    organs_with_grad = {
+        "trunk": any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in dit.blocks.parameters()),
+        "cond_bridge": any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in dit.cond_bridge.parameters()),
+        "scene_encoder": any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in dit.scene_encoder.parameters()),
+        "scene_conditioners": any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in dit.scene_conditioners.parameters()),
+        "imprint3d_encoder": any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in dit.imprint3d_encoder.parameters()),
+        "imprint3d_subpredictor": any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in dit.imprint3d_subpredictor.parameters()),
+        "scene_blob_bridge": any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in dit.scene_blob_bridge.parameters()),
+    }
+    assert all(organs_with_grad.values()), f"Zero gradients on some organ(s): {organs_with_grad}"
+    opt.step()

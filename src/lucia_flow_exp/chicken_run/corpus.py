@@ -1,0 +1,1050 @@
+"""Clean-Room Apache-2.0 (`chicken-run-apache`) Corpus Joiner, 4-GPU Parallel Cache & Mmap Store.
+
+Joins verified `q=95` WebP Parquet shards on RunPod Global Volume `thick_yellow_salamander`
+(`/workspace/datasets/commercial_highres_v1/<dataset>/`) 1-to-1 by `sample_id` against Dual-Pass
+Lucia 9B v1.2 extractions in `AbstractPhil/qwen-thinking-images` (`extractions/commercial_highres_v1/`).
+
+Hard Invariants:
+  1. Pure Apache-2.0 / MIT / CC0-CDLA Base (by default, `allow_cc_by=False`):
+     - ONLY `license_tier in {"apache_2_0", "mit", "cc0_cdla"}` and verified pure-Apache datasets
+       (`nhr_edit`, `nhr_edit_w2`, `omniedit_3d`, `omniedit_w2`, `pd12m_highres`, `pd12m_modern_w2`,
+       `flickr2k_apache`, `apply_texture_qwen`) may enter the manifest.
+     - ZERO COCO, ZERO FFHQ, ZERO NC, ZERO CC-BY contamination!
+  2. Whole-Piece Dual Conditioning Cached Together (ZERO dormant organs!):
+     - Primary text: Lucia `prompt:` / `caption:` penultimate hidden states (`[T, 2048] bf16`, ragged).
+     - Structured SceneDoc: parsed 24-role / 5-facet Pentachoron `LuciaSceneDocument` section vectors
+       (`sec_embs [S, 2048] bf16`, `sec_roles`, `sec_facets`, `sec_provs`, ragged) extracted from the
+       exact same Lucia 2B (`Qwen/Qwen3.5-2B` + `qwen3.5-2b-think-symbolic-image`) pass!
+     - 3D Imprint Geometry: `Depth-Anything-V2-Small-hf` (`Apache-2.0`) exact `u_l0`, analytical Level-2
+       primitive blobs (`u_l2`, `cm_l2`), AND pixel-aligned edit-mask bounding box (`edit_bbox [4]`)!
+  3. Consistent Latent Normalization Across Stages (`256 -> 512 -> 768 -> 1024`):
+     - Computes clean empirical FLUX.2 `32-ch` `mean` / `std` once on the pure-Apache corpus (or loads
+       saved `latent_stats.json` from an earlier stage so latent scaling never shifts across stages!).
+"""
+from __future__ import annotations
+
+import collections
+import gc
+import io
+import json
+import math
+import os
+import random
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pyarrow.parquet as pq
+import torch
+import torch.distributed as dist
+from PIL import Image, ImageOps
+
+from geofractal.model.unified_flow_dit.lucia_scene import (
+    PROVENANCE_TO_ID,
+    parse_lucia_document,
+    render_with_section_spans,
+)
+from ..imprint_3d.blob_undertone import extract_undertone_from_real_image
+from ..imprint_3d.primitive_blob_fitter import fit_primitive_blobs_from_masks_and_depth
+
+# --------------------------------------------------------------------------- License & Dataset Registry
+
+APACHE_BASE_TIERS: frozenset[str] = frozenset({"apache_2_0", "mit", "cc0_cdla"})
+CC_BY_TIERS: frozenset[str] = frozenset({"apache_2_0", "mit", "cc0_cdla", "cc_by"})
+
+APACHE_BASE_DATASETS: Tuple[str, ...] = (
+    "nhr_edit",
+    "nhr_edit_w2",
+    "omniedit_3d",
+    "omniedit_w2",
+    "pd12m_highres",
+    "pd12m_modern_w2",
+    "flickr2k_apache",
+    "apply_texture_qwen",
+)
+
+CC_BY_EXTRA_DATASETS: Tuple[str, ...] = (
+    "commoncatalog_sq",
+    "commoncatalog_ar",
+    "openimages_bbox",
+    "abo_objects",
+    "fashionpedia_highres",
+)
+
+EDIT_PAIR_DATASET_SET: frozenset[str] = frozenset({
+    "nhr_edit",
+    "nhr_edit_w2",
+    "omniedit_3d",
+    "omniedit_w2",
+    "apply_texture_qwen",
+})
+
+SOURCE_TO_INT: Dict[str, int] = {
+    "nhr_edit": 0,
+    "nhr_edit_w2": 1,
+    "omniedit_3d": 2,
+    "omniedit_w2": 3,
+    "pd12m_highres": 4,
+    "pd12m_modern_w2": 5,
+    "flickr2k_apache": 6,
+    "apply_texture_qwen": 7,
+    "commoncatalog_sq": 8,
+    "commoncatalog_ar": 9,
+    "openimages_bbox": 10,
+    "abo_objects": 11,
+    "fashionpedia_highres": 12,
+}
+INT_TO_SOURCE: Dict[int, str] = {v: k for k, v in SOURCE_TO_INT.items()}
+
+MAX_CLUSTERS = 6
+MAX_SEQ_LEN = 128
+MAX_SCENE_SECTIONS = 24
+MAX_DOC_TOKENS = 640
+
+_SAFETY_BLOCK_RE = re.compile(
+    r"\b(child|children|kid|kids|baby|babies|toddler|toddlers|infant|infants|"
+    r"boy|boys|girl|girls|teen|teenager|teenagers|schoolboy|schoolgirl|schoolchild|"
+    r"kindergarten|newborn|youth|minor|minors|adolescent|loli|shota|"
+    r"nude|naked|lingerie|bikini|underwear|bra|panties|nsfw|erotic|topless|genitals)\b",
+    re.IGNORECASE,
+)
+
+
+# --------------------------------------------------------------------------- Multi-Stage Resolution Buckets
+
+@dataclass(frozen=True)
+class BucketSpec:
+    name: str
+    width: int   # divisible by 16
+    height: int  # divisible by 16
+    stage: str   # "256" | "512" | "768" | "1024"
+    flow_shift: float
+
+    @property
+    def lat_h(self) -> int:
+        return self.height // 8
+
+    @property
+    def lat_w(self) -> int:
+        return self.width // 8
+
+    @property
+    def gh(self) -> int:
+        return self.height // 16
+
+    @property
+    def gw(self) -> int:
+        return self.width // 16
+
+    @property
+    def aspect(self) -> float:
+        return float(self.width) / float(self.height)
+
+
+BUCKETS_256: Tuple[BucketSpec, ...] = (
+    BucketSpec("256x256", 256, 256, "256", 1.5),
+    BucketSpec("320x224", 320, 224, "256", 1.5),
+    BucketSpec("224x320", 224, 320, "256", 1.5),
+    BucketSpec("320x192", 320, 192, "256", 1.5),
+    BucketSpec("192x320", 192, 320, "256", 1.5),
+)
+
+BUCKETS_512: Tuple[BucketSpec, ...] = (
+    BucketSpec("512x512", 512, 512, "512", 2.5),
+    BucketSpec("640x448", 640, 448, "512", 2.5),
+    BucketSpec("448x640", 448, 640, "512", 2.5),
+    BucketSpec("640x384", 640, 384, "512", 2.5),
+    BucketSpec("384x640", 384, 640, "512", 2.5),
+)
+
+BUCKETS_768: Tuple[BucketSpec, ...] = (
+    BucketSpec("768x768", 768, 768, "768", 3.1),
+    BucketSpec("896x640", 896, 640, "768", 3.1),
+    BucketSpec("640x896", 640, 896, "768", 3.1),
+    BucketSpec("960x576", 960, 576, "768", 3.1),
+    BucketSpec("576x960", 576, 960, "768", 3.1),
+)
+
+BUCKETS_1024: Tuple[BucketSpec, ...] = (
+    BucketSpec("1024x1024", 1024, 1024, "1024", 3.5),
+    BucketSpec("1152x896", 1152, 896, "1024", 3.5),
+    BucketSpec("896x1152", 896, 1152, "1024", 3.5),
+    BucketSpec("1280x768", 1280, 768, "1024", 3.5),
+    BucketSpec("768x1280", 768, 1280, "1024", 3.5),
+)
+
+STAGE_BUCKETS: Dict[str, Tuple[BucketSpec, ...]] = {
+    "256": BUCKETS_256,
+    "512": BUCKETS_512,
+    "768": BUCKETS_768,
+    "1024": BUCKETS_1024,
+}
+
+ALL_CHICKEN_BUCKETS: Dict[str, BucketSpec] = {
+    b.name: b for pool in STAGE_BUCKETS.values() for b in pool
+}
+
+
+def assign_stage_bucket(orig_w: int, orig_h: int, stage: str) -> Optional[BucketSpec]:
+    """Assign closest aspect-ratio bucket for `stage` with native-resolution safety gates."""
+    if orig_w <= 0 or orig_h <= 0:
+        return None
+    if stage not in STAGE_BUCKETS:
+        raise ValueError(f"Unsupported stage={stage!r}; expected one of {sorted(STAGE_BUCKETS)}")
+    min_side = min(orig_w, orig_h)
+    if stage == "768" and min_side < 640:
+        return None
+    if stage == "1024" and min_side < 768:
+        return None
+    ar = float(orig_w) / float(orig_h)
+    return min(STAGE_BUCKETS[stage], key=lambda b: abs(math.log(ar / b.aspect)))
+
+
+# --------------------------------------------------------------------------- Volume Parquet Indexer & HF Caption Joiner
+
+def index_volume_webp_parquets(
+    volume_dir: Path,
+    allowed_datasets: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Index packed `commercial_highres_v1` WebP Parquets into `sample_id -> location` (fast metadata-only scan)."""
+    index: Dict[str, Dict[str, Any]] = {}
+    for ds in allowed_datasets:
+        ds_dir = volume_dir / ds
+        if not ds_dir.is_dir():
+            continue
+        is_edit = ds in EDIT_PAIR_DATASET_SET
+        pattern = "pairs_*.parquet" if is_edit else "shard_*.parquet"
+        for pq_path in sorted(ds_dir.glob(pattern)):
+            pf = pq.ParquetFile(pq_path)
+            names = set(pf.schema_arrow.names)
+            if is_edit:
+                want = [c for c in ("src_sample_id", "dst_sample_id", "width", "height", "src_width", "src_height", "edit_diff_geometry_json") if c in names]
+            else:
+                want = [c for c in ("sample_id", "width", "height") if c in names]
+            tbl = pf.read(columns=want)
+            n = len(tbl)
+            cols = {c: tbl.column(c).to_pylist() for c in want}
+            if is_edit:
+                src_ids = cols["src_sample_id"]
+                dst_ids = cols["dst_sample_id"]
+                ws = cols.get("width", [1024] * n)
+                hs = cols.get("height", [1024] * n)
+                sws = cols.get("src_width", ws)
+                shs = cols.get("src_height", hs)
+                ed_js = cols.get("edit_diff_geometry_json", [""] * n)
+                for row_i in range(n):
+                    diff_bbox = [0.0, 0.0, 0.0, 0.0]
+                    is_loc = False
+                    if ed_js[row_i]:
+                        try:
+                            dg = json.loads(ed_js[row_i])
+                            bb = dg.get("diff_bbox_norm")
+                            if isinstance(bb, list) and len(bb) == 4 and bool(dg.get("is_localized_edit")):
+                                diff_bbox = [float(v) for v in bb]
+                                is_loc = True
+                        except Exception:
+                            pass
+                    s_sid = str(src_ids[row_i])
+                    d_sid = str(dst_ids[row_i])
+                    index[s_sid] = {
+                        "pq": str(pq_path),
+                        "row": row_i,
+                        "col": "src_image_webp",
+                        "w": int(sws[row_i] or ws[row_i] or 1024),
+                        "h": int(shs[row_i] or hs[row_i] or 1024),
+                        "dataset": ds,
+                        "edit_bbox": diff_bbox if is_loc else [0.0, 0.0, 0.0, 0.0],
+                        "is_localized_edit": is_loc,
+                    }
+                    index[d_sid] = {
+                        "pq": str(pq_path),
+                        "row": row_i,
+                        "col": "dst_image_webp",
+                        "w": int(ws[row_i] or 1024),
+                        "h": int(hs[row_i] or 1024),
+                        "dataset": ds,
+                        "edit_bbox": diff_bbox if is_loc else [0.0, 0.0, 0.0, 0.0],
+                        "is_localized_edit": is_loc,
+                    }
+            else:
+                sids = cols["sample_id"]
+                ws = cols.get("width", [1024] * n)
+                hs = cols.get("height", [1024] * n)
+                for row_i in range(n):
+                    index[str(sids[row_i])] = {
+                        "pq": str(pq_path),
+                        "row": row_i,
+                        "col": "image_webp",
+                        "w": int(ws[row_i] or 1024),
+                        "h": int(hs[row_i] or 1024),
+                        "dataset": ds,
+                        "edit_bbox": [0.0, 0.0, 0.0, 0.0],
+                        "is_localized_edit": False,
+                    }
+    return index
+
+
+def load_hf_extraction_rows(
+    *,
+    dataset_repo: str = "AbstractPhil/qwen-thinking-images",
+    prefix: str = "extractions/commercial_highres_v1/",
+    include_partial_chunks: bool = True,
+    hf_token: Optional[str] = None,
+    local_jsonl_paths: Optional[Sequence[Path]] = None,
+) -> List[Dict[str, Any]]:
+    """Download & deduplicate Dual-Pass Lucia 9B v1.2 extraction rows from HF dataset repo (or local JSONLs)."""
+    paths: List[Path] = []
+    if local_jsonl_paths is not None:
+        paths = [Path(p) for p in local_jsonl_paths]
+    else:
+        from huggingface_hub import HfApi, hf_hub_download
+
+        api = HfApi(token=hf_token or None)
+        files = api.list_repo_files(dataset_repo, repo_type="dataset")
+        pref = prefix.strip("/") + "/"
+        rows_files = sorted(f for f in files if f.startswith(pref) and f.endswith("/rows.jsonl"))
+        done_folders = {os.path.dirname(f) for f in rows_files}
+        pick = list(rows_files)
+        if include_partial_chunks:
+            chunks = sorted(
+                f for f in files
+                if f.startswith(pref)
+                and "/chunks/chunk_" in f
+                and f.endswith(".jsonl")
+                and f.split("/chunks/")[0] not in done_folders
+            )
+            pick.extend(chunks)
+        for rf in pick:
+            lp = hf_hub_download(dataset_repo, rf, repo_type="dataset", token=hf_token or None)
+            paths.append(Path(lp))
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for p in paths:
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                r = json.loads(s)
+                sid = str(r.get("sample_id") or "")
+                if sid:
+                    by_id[sid] = r
+    return [by_id[k] for k in sorted(by_id.keys())]
+
+
+def stage_apache_base_manifest(
+    *,
+    volume_dir: Path,
+    out_dir: Path,
+    stage: str = "256",
+    allow_cc_by: bool = False,
+    dataset_repo: str = "AbstractPhil/qwen-thinking-images",
+    prefix: str = "extractions/commercial_highres_v1/",
+    include_partial_chunks: bool = True,
+    hf_token: Optional[str] = None,
+    local_jsonl_paths: Optional[Sequence[Path]] = None,
+    max_val_eval: int = 64,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Join volume WebP Parquets with HF Lucia 9B captions and emit clean train/val manifests."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    allowed_tiers = CC_BY_TIERS if allow_cc_by else APACHE_BASE_TIERS
+    allowed_datasets = (APACHE_BASE_DATASETS + CC_BY_EXTRA_DATASETS) if allow_cc_by else APACHE_BASE_DATASETS
+    allowed_ds_set = set(allowed_datasets)
+
+    t0 = time.monotonic()
+    vol_index = index_volume_webp_parquets(Path(volume_dir), allowed_datasets)
+    raw_rows = load_hf_extraction_rows(
+        dataset_repo=dataset_repo,
+        prefix=prefix,
+        include_partial_chunks=include_partial_chunks,
+        hf_token=hf_token,
+        local_jsonl_paths=local_jsonl_paths,
+    )
+
+    train_rows: List[Dict[str, Any]] = []
+    val_rows: List[Dict[str, Any]] = []
+    stats = collections.Counter()
+    ds_train_counts = collections.Counter()
+    ds_val_counts = collections.Counter()
+    bucket_counts = collections.Counter()
+
+    for r in raw_rows:
+        if r.get("rejected") is not None:
+            stats["skipped_rejected"] += 1
+            continue
+        tier = str(r.get("license_tier") or "")
+        ds = str(r.get("dataset") or "")
+        if tier not in allowed_tiers or ds not in allowed_ds_set:
+            stats["skipped_license_or_dataset"] += 1
+            continue
+        sid = str(r.get("sample_id") or "")
+        loc = vol_index.get(sid)
+        if loc is None:
+            stats["skipped_not_on_volume"] += 1
+            continue
+        wordings = r.get("wordings") or {}
+        prompt_txt = str(wordings.get("prompt") or "").strip()
+        caption_txt = str(wordings.get("caption") or "").strip()
+        doc_txt = str(r.get("text") or "").strip()
+        if not prompt_txt and not caption_txt:
+            stats["skipped_empty_text"] += 1
+            continue
+        if _SAFETY_BLOCK_RE.search(f"{prompt_txt} {caption_txt}") is not None:
+            stats["skipped_safety_gate"] += 1
+            continue
+
+        bkt = assign_stage_bucket(loc["w"], loc["h"], stage=stage)
+        if bkt is None:
+            stats["skipped_res_gate"] += 1
+            continue
+
+        # Hard license purity invariant — NEVER allow non-Apache/MIT/CC0 into pure Apache base!
+        assert tier in allowed_tiers, f"License violation: {tier!r} on {sid}"
+        if not allow_cc_by:
+            assert tier != "cc_by", f"CC-BY leaked into pure Apache base on {sid}"
+
+        rec = {
+            "sample_id": sid,
+            "dataset": ds,
+            "license_tier": tier,
+            "split": str(r.get("split") or "train"),
+            "bucket": bkt.name,
+            "pq": loc["pq"],
+            "row": loc["row"],
+            "col": loc["col"],
+            "orig_w": loc["w"],
+            "orig_h": loc["h"],
+            "prompt": prompt_txt or caption_txt,
+            "caption": caption_txt or prompt_txt,
+            "doc_text": doc_txt,
+            "edit_bbox": loc["edit_bbox"],
+            "is_localized_edit": bool(loc["is_localized_edit"]),
+        }
+        if rec["split"] == "val":
+            val_rows.append(rec)
+            ds_val_counts[ds] += 1
+        else:
+            train_rows.append(rec)
+            ds_train_counts[ds] += 1
+            bucket_counts[bkt.name] += 1
+
+    # Hard train/val zero-leak check
+    tr_ids = {x["sample_id"] for x in train_rows}
+    va_ids = {x["sample_id"] for x in val_rows}
+    assert not (tr_ids & va_ids), "Train/val sample_id overlap detected!"
+
+    # Deterministic balanced eval subset from held-out val
+    rng = random.Random(seed)
+    val_eval = list(val_rows)
+    rng.shuffle(val_eval)
+    val_eval = val_eval[: int(max_val_eval)]
+
+    train_p = out_dir / f"train_manifest_{stage}.json"
+    val_p = out_dir / f"val_manifest_{stage}.json"
+    eval_p = out_dir / f"eval_manifest_{stage}.json"
+    summary = {
+        "stage": stage,
+        "allow_cc_by": bool(allow_cc_by),
+        "allowed_tiers": sorted(allowed_tiers),
+        "volume_indexed": len(vol_index),
+        "hf_rows_loaded": len(raw_rows),
+        "train_joined": len(train_rows),
+        "val_joined": len(val_rows),
+        "val_eval_selected": len(val_eval),
+        "train_by_dataset": dict(sorted(ds_train_counts.items())),
+        "val_by_dataset": dict(sorted(ds_val_counts.items())),
+        "train_by_bucket": dict(sorted(bucket_counts.items())),
+        "skip_counts": dict(stats),
+        "wall_sec": round(time.monotonic() - t0, 2),
+    }
+    train_p.write_text(json.dumps(train_rows, ensure_ascii=False), encoding="utf-8")
+    val_p.write_text(json.dumps(val_rows, ensure_ascii=False), encoding="utf-8")
+    eval_p.write_text(json.dumps(val_eval, ensure_ascii=False), encoding="utf-8")
+    (out_dir / f"manifest_summary_{stage}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+# --------------------------------------------------------------------------- Fast Parquet WebP Reader
+
+class _ParquetImageReader:
+    """Caches currently-open Parquet table column bytes per file to avoid redundant reads during caching."""
+
+    def __init__(self) -> None:
+        self._cache_key: Optional[Tuple[str, str]] = None
+        self._col_data: Optional[List[bytes]] = None
+
+    def read_rgb(self, pq_path: str, row_idx: int, col: str, target_w: int, target_h: int) -> Image.Image:
+        key = (pq_path, col)
+        if self._cache_key != key:
+            tbl = pq.read_table(pq_path, columns=[col])
+            self._col_data = tbl.column(col).to_pylist()
+            self._cache_key = key
+        raw_b = self._col_data[row_idx]
+        with Image.open(io.BytesIO(raw_b)) as im:
+            rgb = im.convert("RGB")
+            if rgb.size != (target_w, target_h):
+                rgb = ImageOps.fit(rgb, (target_w, target_h), method=Image.LANCZOS)
+            return rgb
+
+    def close(self) -> None:
+        self._cache_key = None
+        self._col_data = None
+
+
+# --------------------------------------------------------------------------- 4-GPU Parallel Sharded Pre-Cache
+
+def _expand_32_to_128(v32: torch.Tensor) -> torch.Tensor:
+    return v32.float().view(32, 1, 1).expand(32, 2, 2).reshape(128).contiguous()
+
+
+def _normalize_flux2_latents(z: torch.Tensor, mean_32: torch.Tensor, std_32: torch.Tensor) -> torch.Tensor:
+    m = mean_32.to(device=z.device, dtype=z.dtype).view(1, 32, 1, 1)
+    s = std_32.to(device=z.device, dtype=z.dtype).view(1, 32, 1, 1).clamp_min(1e-4)
+    return (z - m) / s
+
+
+def _bbox_for_fit_crop(orig_w: int, orig_h: int, dst_w: int, dst_h: int, bbox: Sequence[float]) -> List[float]:
+    """Adjust normalized `[x0, y0, x1, y1]` for center-crop `ImageOps.fit`."""
+    x0, y0, x1, y1 = [float(v) for v in bbox]
+    if x1 <= x0 or y1 <= y0:
+        return [0.0, 0.0, 0.0, 0.0]
+    ar_src = float(orig_w) / max(float(orig_h), 1.0)
+    ar_dst = float(dst_w) / max(float(dst_h), 1.0)
+    if ar_src > ar_dst:
+        # Left/right cropped
+        keep = ar_dst / ar_src
+        pad = 0.5 * (1.0 - keep)
+        nx0 = max(0.0, min(1.0, (x0 - pad) / max(keep, 1e-6)))
+        nx1 = max(0.0, min(1.0, (x1 - pad) / max(keep, 1e-6)))
+        ny0, ny1 = y0, y1
+    else:
+        keep = ar_src / ar_dst
+        pad = 0.5 * (1.0 - keep)
+        ny0 = max(0.0, min(1.0, (y0 - pad) / max(keep, 1e-6)))
+        ny1 = max(0.0, min(1.0, (y1 - pad) / max(keep, 1e-6)))
+        nx0, nx1 = x0, x1
+    if nx1 - nx0 < 0.02 or ny1 - ny0 < 0.02:
+        return [0.0, 0.0, 0.0, 0.0]
+    return [nx0, ny0, nx1, ny1]
+
+
+@torch.no_grad()
+def cache_apache_corpus_ddp(
+    manifest_rows: Sequence[Dict[str, Any]],
+    *,
+    cache_root: Path,
+    stage: str,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    latent_stats_path: Optional[Path] = None,
+    seed: int = 42,
+) -> Tuple[Path, torch.Tensor, torch.Tensor]:
+    """Multi-GPU parallel pre-cache of FLUX.2 latents + Depth-Anything-V2-Small + Lucia 2B (Text + SceneDoc)."""
+    from diffusers import AutoencoderKLFlux2
+    from peft import PeftModel
+    from transformers import (
+        AutoImageProcessor,
+        AutoModelForCausalLM,
+        AutoModelForDepthEstimation,
+        AutoModelForImageTextToText,
+        AutoTokenizer,
+    )
+
+    t0 = time.monotonic()
+    cache_root = Path(cache_root)
+    shards_dir = cache_root / f"shards_{stage}"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    stats_file = Path(latent_stats_path) if latent_stats_path else (cache_root / "latent_stats_apache.json")
+    done_marker = shards_dir / f".rank{rank}_done.json"
+
+    # Sort by (bucket, pq, row) so Parquet reader hits sequential files with zero thrashing!
+    by_bucket_all: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for r in manifest_rows:
+        by_bucket_all[r["bucket"]].append(r)
+    my_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    total_mine = 0
+    for bname in sorted(by_bucket_all.keys()):
+        rows_b = sorted(by_bucket_all[bname], key=lambda x: (x["pq"], x["row"]))
+        sub = rows_b[rank::world_size]
+        if sub:
+            my_buckets[bname] = sub
+            total_mine += len(sub)
+
+    pending_buckets = [b for b in my_buckets if not (shards_dir / b / f"part_r{rank}.pt").is_file()]
+    if not pending_buckets and stats_file.is_file():
+        st_j = json.loads(stats_file.read_text(encoding="utf-8"))
+        m32 = torch.tensor(st_j["mean_32"], dtype=torch.float32)
+        s32 = torch.tensor(st_j["std_32"], dtype=torch.float32)
+        if dist.is_initialized():
+            dist.barrier()
+        return shards_dir, m32, s32
+
+    # Pre-fetch the 3 Apache-2.0 teachers ONCE on rank 0
+    if rank == 0:
+        print(f"[CACHE r0] Pre-fetching Apache-2.0 teachers (FLUX.2 VAE, Depth-Anything-V2-Small, Lucia 2B)...", flush=True)
+        _v = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32)
+        del _v
+        _dp = AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        _dm = AutoModelForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        del _dp, _dm
+        _t = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B")
+        try:
+            _b = AutoModelForImageTextToText.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+        except Exception:
+            _b = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+        _b = PeftModel.from_pretrained(_b, "AbstractPhil/qwen3.5-2b-think-symbolic-image")
+        del _b, _t
+        gc.collect()
+    if dist.is_initialized():
+        dist.barrier()
+
+    reader = _ParquetImageReader()
+    tmp_dir = cache_root / f"tmp_{stage}_r{rank}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    # -----------------------------------------------------------------
+    # PASS 1: FLUX.2 VAE (fp32) + Empirical Pure-Apache Latent Stats
+    # -----------------------------------------------------------------
+    vae = AutoencoderKLFlux2.from_pretrained(
+        "black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32
+    ).to(device).eval()
+    vae.requires_grad_(False)
+
+    # Compute pure-Apache empirical mean/std ONCE on rank 0 if not yet saved
+    if not stats_file.is_file():
+        if rank == 0:
+            rng_st = random.Random(seed)
+            sample_pool = list(manifest_rows)
+            rng_st.shuffle(sample_pool)
+            sample_pool = sorted(sample_pool[: min(2048, len(sample_pool))], key=lambda x: (x["pq"], x["row"]))
+            sum_c = torch.zeros(32, dtype=torch.float64)
+            sq_c = torch.zeros(32, dtype=torch.float64)
+            cnt_px = 0
+            for i in range(0, len(sample_pool), 32):
+                ch = sample_pool[i : i + 32]
+                pils = [reader.read_rgb(it["pq"], it["row"], it["col"], 256, 256) for it in ch]
+                arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
+                x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
+                z = vae.encode(x).latent_dist.mean.double().cpu()  # [B, 32, 32, 32]
+                sum_c += z.sum(dim=(0, 2, 3))
+                sq_c += (z * z).sum(dim=(0, 2, 3))
+                cnt_px += int(z.shape[0] * z.shape[2] * z.shape[3])
+            mean_32 = (sum_c / max(cnt_px, 1)).float()
+            var_32 = (sq_c / max(cnt_px, 1) - mean_32.double().pow(2)).clamp_min(1e-6)
+            std_32 = var_32.sqrt().float()
+            stats_file.parent.mkdir(parents=True, exist_ok=True)
+            stats_file.write_text(
+                json.dumps({
+                    "source": "pure_apache_base_empirical",
+                    "n_images": len(sample_pool),
+                    "mean_32": [round(float(x), 6) for x in mean_32.tolist()],
+                    "std_32": [round(float(x), 6) for x in std_32.tolist()],
+                }, indent=2),
+                encoding="utf-8",
+            )
+            print(f"[CACHE r0] Saved empirical Apache FLUX.2 latent stats ({len(sample_pool)} imgs) -> {stats_file}", flush=True)
+        if dist.is_initialized():
+            dist.barrier()
+
+    st_j = json.loads(stats_file.read_text(encoding="utf-8"))
+    mean_32 = torch.tensor(st_j["mean_32"], dtype=torch.float32)
+    std_32 = torch.tensor(st_j["std_32"], dtype=torch.float32)
+
+    vae_bs_map = {"256": 64, "512": 32, "768": 16, "1024": 8}
+    vae_bs = vae_bs_map[stage]
+    for bname in pending_buckets:
+        lat_tmp = tmp_dir / f"{bname}_lat.pt"
+        if lat_tmp.is_file():
+            continue
+        spec = ALL_CHICKEN_BUCKETS[bname]
+        items = my_buckets[bname]
+        lats = torch.empty((len(items), 32, spec.lat_h, spec.lat_w), dtype=torch.float16)
+        tb = time.monotonic()
+        for i in range(0, len(items), vae_bs):
+            ch = items[i : i + vae_bs]
+            pils = [reader.read_rgb(it["pq"], it["row"], it["col"], spec.width, spec.height) for it in ch]
+            arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
+            x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
+            z = _normalize_flux2_latents(vae.encode(x).latent_dist.mean, mean_32, std_32)
+            lats[i : i + len(ch)].copy_(z.to(dtype=torch.float16, device="cpu"))
+        torch.save(lats, lat_tmp)
+        del lats
+        if rank == 0:
+            print(f"[CACHE r0 PASS1 VAE] {bname}: {len(items):,} latents in {time.monotonic()-tb:.1f}s", flush=True)
+    del vae
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # -----------------------------------------------------------------
+    # PASS 2: Depth-Anything-V2-Small (Apache-2.0) -> u_l0 + u_l2 + cm_l2 + edit_bbox
+    # -----------------------------------------------------------------
+    da_id = "depth-anything/Depth-Anything-V2-Small-hf"
+    da_proc = AutoImageProcessor.from_pretrained(da_id)
+    da_mod = AutoModelForDepthEstimation.from_pretrained(da_id).to(device).eval()
+    da_mod.requires_grad_(False)
+    depth_bs = 64 if stage in ("256", "512") else 32
+
+    for bname in pending_buckets:
+        geo_tmp = tmp_dir / f"{bname}_geo.pt"
+        if geo_tmp.is_file():
+            continue
+        spec = ALL_CHICKEN_BUCKETS[bname]
+        items = my_buckets[bname]
+        N = len(items)
+        u_l0 = torch.empty((N, 16, spec.lat_h, spec.lat_w), dtype=torch.float16)
+        u_l2 = torch.empty((N, 16, spec.lat_h, spec.lat_w), dtype=torch.float16)
+        cm_l2 = torch.empty((N, spec.gh, spec.gw), dtype=torch.uint8)
+        edit_bb = torch.zeros((N, 4), dtype=torch.float32)
+        tb = time.monotonic()
+
+        for i in range(0, N, depth_bs):
+            ch = items[i : i + depth_bs]
+            pils = [reader.read_rgb(it["pq"], it["row"], it["col"], spec.width, spec.height) for it in ch]
+            inp = da_proc(images=pils, return_tensors="pt").to(device)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                pred = da_mod(**inp).predicted_depth
+            d_r = torch.nn.functional.interpolate(
+                pred.float().unsqueeze(1), size=(spec.lat_h, spec.lat_w), mode="bilinear", align_corners=False
+            )[:, 0]
+            flat = d_r.reshape(d_r.shape[0], -1)
+            lo = torch.quantile(flat, 0.02, dim=1, keepdim=True).unsqueeze(-1)
+            hi = torch.quantile(flat, 0.98, dim=1, keepdim=True).unsqueeze(-1)
+            d_norm = ((d_r - lo) / (hi - lo).clamp_min(1e-4)).clamp(0.0, 1.0)
+
+            for bi, it in enumerate(ch):
+                gi = i + bi
+                d_i = d_norm[bi]
+                bu0 = extract_undertone_from_real_image(d_i, out_h=spec.lat_h, out_w=spec.lat_w, patch_size=2)
+                u_l0[gi].copy_(bu0.undertone.to(dtype=torch.float16, device="cpu"))
+                bu2, _ = fit_primitive_blobs_from_masks_and_depth(
+                    d_i.cpu(), None,
+                    out_h=spec.lat_h, out_w=spec.lat_w, patch_size=2,
+                    max_instances=MAX_CLUSTERS, shape_policy="random", seed=seed + rank * 100000 + gi,
+                )
+                u_l2[gi].copy_(bu2.undertone.to(dtype=torch.float16, device="cpu"))
+                cm_l2[gi].copy_(bu2.token_cluster_map.clamp(0, MAX_CLUSTERS).to(dtype=torch.uint8, device="cpu"))
+                if it.get("is_localized_edit"):
+                    adj = _bbox_for_fit_crop(it["orig_w"], it["orig_h"], spec.width, spec.height, it["edit_bbox"])
+                    edit_bb[gi] = torch.tensor(adj, dtype=torch.float32)
+
+        torch.save({"u_l0": u_l0, "u_l2": u_l2, "cm_l2": cm_l2, "edit_bbox": edit_bb}, geo_tmp)
+        del u_l0, u_l2, cm_l2, edit_bb
+        if rank == 0:
+            print(f"[CACHE r0 PASS2 3D-GEO] {bname}: {N:,} undertones+primitives in {time.monotonic()-tb:.1f}s", flush=True)
+    reader.close()
+    del da_mod, da_proc
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # -----------------------------------------------------------------
+    # PASS 3: Lucia 2B (Apache-2.0) -> Primary Text + Structured 5-Facet SceneDoc Sections
+    # -----------------------------------------------------------------
+    base_id = "Qwen/Qwen3.5-2B"
+    lora_id = "AbstractPhil/qwen3.5-2b-think-symbolic-image"
+    tok = AutoTokenizer.from_pretrained(base_id)
+    tok.padding_side = "right"
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    try:
+        base_m = AutoModelForImageTextToText.from_pretrained(base_id, torch_dtype=torch.bfloat16)
+    except Exception:
+        base_m = AutoModelForCausalLM.from_pretrained(base_id, torch_dtype=torch.bfloat16)
+    base_m = PeftModel.from_pretrained(base_m, lora_id).merge_and_unload()
+    inner = getattr(base_m, "model", base_m)
+    lm = getattr(inner, "language_model", inner).to(device).eval().requires_grad_(False)
+
+    if rank == 0 and not (shards_dir / "uncond.pt").is_file():
+        enc_u = tok([" "], padding="max_length", truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
+        ids_u = enc_u["input_ids"].to(device)
+        am_u = enc_u["attention_mask"].to(device)
+        with torch.autocast("cuda", enabled=False):
+            hu = lm(input_ids=ids_u, attention_mask=am_u, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16)
+        mu = am_u.bool()
+        hu = (hu * mu.unsqueeze(-1).to(hu.dtype)).cpu()
+        torch.save({"uncond_emb": hu, "uncond_mask": mu.cpu()}, shards_dir / "uncond.pt")
+
+    def _encode_primary_ragged(texts: Sequence[str], batch_size: int = 64) -> Tuple[torch.Tensor, torch.Tensor]:
+        c_chunks: List[torch.Tensor] = []
+        offsets = [0]
+        tot = 0
+        for st in range(0, len(texts), batch_size):
+            sub = [t if (t and t.strip()) else " " for t in texts[st : st + batch_size]]
+            enc = tok(sub, padding=True, truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
+            ids = enc["input_ids"].to(device)
+            am = enc["attention_mask"].to(device)
+            empty = am.sum(dim=1) == 0
+            if bool(empty.any()):
+                am[empty, 0] = 1
+            with torch.autocast("cuda", enabled=False):
+                h = lm(input_ids=ids, attention_mask=am, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16)
+            h_cpu = h.cpu()
+            am_cpu = am.bool().cpu()
+            for bi in range(len(sub)):
+                vlen = max(1, int(am_cpu[bi].sum().item()))
+                c_chunks.append(h_cpu[bi, :vlen].contiguous())
+                tot += vlen
+                offsets.append(tot)
+        if not c_chunks:
+            return torch.empty((0, 2048), dtype=torch.bfloat16), torch.zeros((1,), dtype=torch.int64)
+        return torch.cat(c_chunks, dim=0), torch.tensor(offsets, dtype=torch.int64)
+
+    def _encode_scenedoc_ragged(doc_texts: Sequence[str], batch_size: int = 24) -> Dict[str, torch.Tensor]:
+        """Extract compact ragged section embeddings + role/facet/provenance IDs for live LuciaSceneDocumentEncoder."""
+        rendered: List[str] = []
+        span_lists: List[List[Tuple[Any, int, int]]] = []
+        for raw_doc in doc_texts:
+            if raw_doc and raw_doc.strip():
+                doc = parse_lucia_document(raw_doc, depth="deep")
+                rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=True)
+                rendered.append(rtxt if rtxt.strip() else "see: scene")
+                span_lists.append(spans[:MAX_SCENE_SECTIONS])
+            else:
+                rendered.append("see: scene")
+                span_lists.append([])
+
+        sec_embs: List[torch.Tensor] = []
+        sec_roles: List[int] = []
+        sec_facets: List[int] = []
+        sec_provs: List[int] = []
+        offsets = [0]
+        tot = 0
+
+        for s0 in range(0, len(rendered), batch_size):
+            s1 = min(len(rendered), s0 + batch_size)
+            enc = tok(
+                rendered[s0:s1],
+                padding=True,
+                truncation=True,
+                max_length=MAX_DOC_TOKENS,
+                return_offsets_mapping=True,
+                return_tensors="pt",
+            )
+            offs_batch = enc.pop("offset_mapping")
+            ids = enc["input_ids"].to(device)
+            am = enc["attention_mask"].to(device)
+            with torch.autocast("cuda", enabled=False):
+                h = lm(input_ids=ids, attention_mask=am, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].float().cpu()
+            am_cpu = am.bool().cpu()
+
+            for bi in range(s1 - s0):
+                gi = s0 + bi
+                offs = offs_batch[bi].tolist()
+                vlen = int(am_cpu[bi].sum().item())
+                for sec, c0, c1 in span_lists[gi]:
+                    if sec.provenance == "unknown":
+                        continue
+                    t_idxs = [ti for ti in range(vlen) if (offs[ti][1] > offs[ti][0]) and (offs[ti][1] > c0) and (offs[ti][0] < c1)]
+                    if not t_idxs:
+                        continue
+                    sp_h = h[bi, t_idxs]
+                    vec = (0.5 * sp_h.mean(dim=0) + 0.5 * sp_h[-1]).to(torch.bfloat16)
+                    sec_embs.append(vec)
+                    sec_roles.append(int(sec.role_id))
+                    sec_facets.append(int(sec.facet_id))
+                    sec_provs.append(int(sec.provenance_id))
+                    tot += 1
+                offsets.append(tot)
+
+        if sec_embs:
+            e_t = torch.stack(sec_embs, dim=0)
+        else:
+            e_t = torch.empty((0, 2048), dtype=torch.bfloat16)
+        return {
+            "sec_embs": e_t,
+            "sec_roles": torch.tensor(sec_roles, dtype=torch.uint8),
+            "sec_facets": torch.tensor(sec_facets, dtype=torch.uint8),
+            "sec_provs": torch.tensor(sec_provs, dtype=torch.uint8),
+            "sec_offsets": torch.tensor(offsets, dtype=torch.int64),
+        }
+
+    rng_txt = random.Random(seed + rank * 131)
+    for bname in pending_buckets:
+        tb = time.monotonic()
+        items = my_buckets[bname]
+        # 75% rich Lucia `prompt:`, 25% fluent `caption:` for plain-English generalization
+        primary_texts = [
+            it["prompt"] if (rng_txt.random() < 0.75 or not it.get("caption")) else it["caption"]
+            for it in items
+        ]
+        nat_c, nat_off = _encode_primary_ragged(primary_texts)
+        sd_dict = _encode_scenedoc_ragged([it.get("doc_text") or "" for it in items])
+
+        lats = torch.load(tmp_dir / f"{bname}_lat.pt", map_location="cpu", weights_only=True)
+        geo = torch.load(tmp_dir / f"{bname}_geo.pt", map_location="cpu", weights_only=True)
+        src_ids = torch.tensor([SOURCE_TO_INT[it["dataset"]] for it in items], dtype=torch.int32)
+
+        bdir = shards_dir / bname
+        bdir.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "latents": lats,
+            "u_l0": geo["u_l0"],
+            "u_l2": geo["u_l2"],
+            "cm_l2": geo["cm_l2"],
+            "edit_bbox": geo["edit_bbox"],
+            "nat_cond": nat_c,
+            "nat_offsets": nat_off,
+            "sec_embs": sd_dict["sec_embs"],
+            "sec_roles": sd_dict["sec_roles"],
+            "sec_facets": sd_dict["sec_facets"],
+            "sec_provs": sd_dict["sec_provs"],
+            "sec_offsets": sd_dict["sec_offsets"],
+            "source_id": src_ids,
+        }, bdir / f"part_r{rank}.pt")
+
+        for fp in (tmp_dir / f"{bname}_lat.pt", tmp_dir / f"{bname}_geo.pt"):
+            try:
+                fp.unlink()
+            except OSError:
+                pass
+        del lats, geo, nat_c, sd_dict
+        if rank == 0:
+            print(f"[CACHE r0 PASS3 TEXT+SCENEDOC] {bname}: {len(items):,} rows finalized in {time.monotonic()-tb:.1f}s", flush=True)
+
+    del lm, base_m, inner, tok
+    gc.collect()
+    torch.cuda.empty_cache()
+    try:
+        tmp_dir.rmdir()
+    except OSError:
+        pass
+    done_marker.write_text(json.dumps({"rank": rank, "total": total_mine, "wall_sec": round(time.monotonic() - t0, 1)}), encoding="utf-8")
+    if dist.is_initialized():
+        dist.barrier()
+    if rank == 0:
+        print(f"[CACHE STAGE {stage} ALL {world_size} RANKS DONE in {time.monotonic() - t0:.1f}s] -> {shards_dir}", flush=True)
+    return shards_dir, mean_32, std_32
+
+
+# --------------------------------------------------------------------------- Zero-Copy Apache Mmap Bucket Store
+
+class ApacheMmapBucketStore:
+    """Zero-copy `mmap=True` multi-shard bucket loader with Primary Text + Lucia 5-Facet SceneDoc + 3D + Edit-BBox."""
+
+    def __init__(self, shards_dir: Path) -> None:
+        self.shards_dir = Path(shards_dir)
+        u = torch.load(self.shards_dir / "uncond.pt", map_location="cpu", weights_only=True)
+        self.uncond_emb: torch.Tensor = u["uncond_emb"]     # [1, L, 2048] bf16
+        self.uncond_mask: torch.Tensor = u["uncond_mask"]   # [1, L] bool
+
+        self.buckets: Dict[str, List[Dict[str, torch.Tensor]]] = {}
+        self.index_by_bucket_source: Dict[Tuple[str, str], List[Tuple[int, int]]] = collections.defaultdict(list)
+        self.bucket_totals: Dict[str, int] = {}
+
+        for bname in sorted(ALL_CHICKEN_BUCKETS.keys()):
+            bdir = self.shards_dir / bname
+            if not bdir.is_dir():
+                continue
+            parts = sorted(bdir.glob("part_r*.pt"))
+            if not parts:
+                continue
+            shards = []
+            tot = 0
+            for s_idx, fp in enumerate(parts):
+                d = torch.load(fp, map_location="cpu", mmap=True, weights_only=True)
+                shards.append(d)
+                src_ids = d["source_id"].tolist()
+                for loc_i, sid_int in enumerate(src_ids):
+                    sname = INT_TO_SOURCE[int(sid_int)]
+                    self.index_by_bucket_source[(bname, sname)].append((s_idx, loc_i))
+                tot += len(src_ids)
+            if tot > 0:
+                self.buckets[bname] = shards
+                self.bucket_totals[bname] = tot
+
+    def available_source_buckets(self, source_name: str) -> List[Tuple[str, int]]:
+        out = []
+        for (bname, sname), idx_list in sorted(self.index_by_bucket_source.items()):
+            if sname == source_name and len(idx_list) > 0:
+                out.append((bname, len(idx_list)))
+        return out
+
+    def sample_batch(
+        self,
+        bucket_name: str,
+        source_name: str,
+        batch_size: int,
+        rng: random.Random,
+    ) -> Dict[str, Any]:
+        pool = self.index_by_bucket_source[(bucket_name, source_name)]
+        shards = self.buckets[bucket_name]
+        spec = ALL_CHICKEN_BUCKETS[bucket_name]
+
+        chosen = [pool[rng.randrange(len(pool))] for _ in range(batch_size)]
+        lats = torch.stack([shards[si]["latents"][li] for si, li in chosen], dim=0).float()
+        u_l0 = torch.stack([shards[si]["u_l0"][li] for si, li in chosen], dim=0).float()
+        u_l2 = torch.stack([shards[si]["u_l2"][li] for si, li in chosen], dim=0).float()
+        cm_l2 = torch.stack([shards[si]["cm_l2"][li] for si, li in chosen], dim=0).long()
+        edit_bb = torch.stack([shards[si]["edit_bbox"][li] for si, li in chosen], dim=0).float()
+
+        # Reconstruct padded primary text tokens [B, pad_l, 2048]
+        c_rows = []
+        max_l = 1
+        for si, li in chosen:
+            sh = shards[si]
+            a0 = int(sh["nat_offsets"][li].item())
+            a1 = int(sh["nat_offsets"][li + 1].item())
+            cr = sh["nat_cond"][a0:a1]
+            c_rows.append(cr)
+            if cr.shape[0] > max_l:
+                max_l = int(cr.shape[0])
+        pad_l = min(MAX_SEQ_LEN, ((max_l + 7) // 8) * 8)
+        cond = torch.zeros((batch_size, pad_l, 2048), dtype=torch.bfloat16)
+        cmask = torch.zeros((batch_size, pad_l), dtype=torch.bool)
+        for bi, cr in enumerate(c_rows):
+            L_i = min(pad_l, int(cr.shape[0]))
+            if L_i > 0:
+                cond[bi, :L_i].copy_(cr[:L_i])
+                cmask[bi, :L_i] = True
+
+        # Reconstruct padded Lucia SceneDoc sections [B, pad_s, 2048]
+        s_rows = []
+        max_s = 1
+        for si, li in chosen:
+            sh = shards[si]
+            s0 = int(sh["sec_offsets"][li].item())
+            s1 = int(sh["sec_offsets"][li + 1].item())
+            s_rows.append((
+                sh["sec_embs"][s0:s1],
+                sh["sec_roles"][s0:s1],
+                sh["sec_facets"][s0:s1],
+                sh["sec_provs"][s0:s1],
+            ))
+            if (s1 - s0) > max_s:
+                max_s = s1 - s0
+        pad_s = min(MAX_SCENE_SECTIONS, max(1, max_s))
+        sec_embs = torch.zeros((batch_size, pad_s, 2048), dtype=torch.bfloat16)
+        sec_roles = torch.zeros((batch_size, pad_s), dtype=torch.long)
+        sec_facets = torch.zeros((batch_size, pad_s), dtype=torch.long)
+        sec_provs = torch.full((batch_size, pad_s), PROVENANCE_TO_ID["unknown"], dtype=torch.long)
+        sec_valid = torch.zeros((batch_size, pad_s), dtype=torch.bool)
+        for bi, (se, sr, sf, sp) in enumerate(s_rows):
+            S_i = min(pad_s, int(se.shape[0]))
+            if S_i > 0:
+                sec_embs[bi, :S_i].copy_(se[:S_i])
+                sec_roles[bi, :S_i].copy_(sr[:S_i].long())
+                sec_facets[bi, :S_i].copy_(sf[:S_i].long())
+                sec_provs[bi, :S_i].copy_(sp[:S_i].long())
+                sec_valid[bi, :S_i] = True
+
+        return {
+            "spec": spec,
+            "latents": lats,
+            "u_l0": u_l0,
+            "u_l2": u_l2,
+            "cm_l2": cm_l2,
+            "edit_bbox": edit_bb,
+            "cond": cond,
+            "cmask": cmask,
+            "sec_embs": sec_embs,
+            "sec_roles": sec_roles,
+            "sec_facets": sec_facets,
+            "sec_provs": sec_provs,
+            "sec_valid": sec_valid,
+        }
