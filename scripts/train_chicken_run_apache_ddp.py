@@ -116,13 +116,15 @@ STAGE_DEFAULTS: Dict[str, Dict[str, Any]] = {
 # Balanced pure Apache/MIT/CC0 domain mix (auto-renormalized to whichever datasets are available!
 # Note: `nhr_edit` / `nhr_edit_w2` are omitted by default via --exclude-datasets until edit training!)
 TARGET_APACHE_WEIGHTS: Dict[str, float] = {
-    "omniedit_humans_w3": 0.36,
-    "omniedit_3d": 0.14,
-    "omniedit_w2": 0.14,
-    "pd12m_modern_w2": 0.16,
-    "pd12m_highres": 0.08,
-    "flickr2k_apache": 0.09,
-    "apply_texture_qwen": 0.03,
+    "qwen_deepfashion_fused": 0.24,
+    "qwen_synth_characters_fused": 0.14,
+    "omniedit_humans_w3": 0.16,
+    "omniedit_3d": 0.11,
+    "omniedit_w2": 0.11,
+    "pd12m_modern_w2": 0.12,
+    "pd12m_highres": 0.05,
+    "flickr2k_apache": 0.05,
+    "apply_texture_qwen": 0.02,
     # Parked for dedicated edit-mode training (excluded by default via --exclude-datasets)
     "nhr_edit": 0.10,
     "nhr_edit_w2": 0.10,
