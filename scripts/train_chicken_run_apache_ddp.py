@@ -113,16 +113,19 @@ STAGE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "1024": {"micro_batch": 4,  "grad_accum": 4, "steps": 12000, "lr": 5.0e-5, "x0_w": 0.25, "grad_w": 0.15, "shift": 3.5, "save_every": 3000},
 }
 
-# Balanced pure Apache/MIT/CC0 domain mix (auto-renormalized to whichever datasets are available!)
+# Balanced pure Apache/MIT/CC0 domain mix (auto-renormalized to whichever datasets are available!
+# Note: `nhr_edit` / `nhr_edit_w2` are omitted by default via --exclude-datasets until edit training!)
 TARGET_APACHE_WEIGHTS: Dict[str, float] = {
-    "nhr_edit": 0.16,
-    "nhr_edit_w2": 0.20,
-    "omniedit_3d": 0.12,
-    "omniedit_w2": 0.12,
-    "pd12m_highres": 0.12,
-    "pd12m_modern_w2": 0.18,
-    "flickr2k_apache": 0.07,
+    "omniedit_humans_w3": 0.36,
+    "omniedit_3d": 0.14,
+    "omniedit_w2": 0.14,
+    "pd12m_modern_w2": 0.16,
+    "pd12m_highres": 0.08,
+    "flickr2k_apache": 0.09,
     "apply_texture_qwen": 0.03,
+    # Parked for dedicated edit-mode training (excluded by default via --exclude-datasets)
+    "nhr_edit": 0.10,
+    "nhr_edit_w2": 0.10,
     # Optional Tier-2 CC-BY weights (only active if --allow-cc-by)
     "commoncatalog_sq": 0.15,
     "commoncatalog_ar": 0.15,
@@ -829,6 +832,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     tok_hf = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
 
     # 1. Rank 0 joins pure-Apache volume Parquets <-> HF Lucia 9B captions
+    excl_ds = [s.strip() for s in str(getattr(args, "exclude_datasets", "") or "").split(",") if s.strip()]
     man_dir = cache_root / "manifests"
     if rank == 0:
         msum = stage_apache_base_manifest(
@@ -836,6 +840,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             out_dir=man_dir,
             stage=stage,
             allow_cc_by=bool(args.allow_cc_by),
+            exclude_datasets=excl_ds,
             dataset_repo=args.extraction_repo,
             include_partial_chunks=bool(args.include_partial_chunks),
             hf_token=tok_hf or None,
@@ -1290,6 +1295,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--resume-ckpt", default="", help="Local path or hf_repo::subpath safetensors to continue from")
     ap.add_argument("--hf-upload-repo", default=DEFAULT_HF_REPO)
     ap.add_argument("--allow-cc-by", action="store_true", help="Include CC-BY slices (ONLY for Tier-2 finetune, OFF for pure Apache base!)")
+    ap.add_argument(
+        "--exclude-datasets",
+        default="nhr_edit,nhr_edit_w2",
+        help="Comma-separated dataset names to omit from T2I base (default omits NHR-Edit until edit training; pass '' to include all)",
+    )
     ap.add_argument("--include-partial-chunks", action="store_true", default=True)
     ap.add_argument("--steps", type=int, default=0)
     ap.add_argument("--micro-batch", type=int, default=0)

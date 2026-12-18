@@ -60,6 +60,7 @@ APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "nhr_edit_w2",
     "omniedit_3d",
     "omniedit_w2",
+    "omniedit_humans_w3",
     "pd12m_highres",
     "pd12m_modern_w2",
     "flickr2k_apache",
@@ -79,6 +80,7 @@ EDIT_PAIR_DATASET_SET: frozenset[str] = frozenset({
     "nhr_edit_w2",
     "omniedit_3d",
     "omniedit_w2",
+    "omniedit_humans_w3",
     "apply_texture_qwen",
 })
 
@@ -96,6 +98,7 @@ SOURCE_TO_INT: Dict[str, int] = {
     "openimages_bbox": 10,
     "abo_objects": 11,
     "fashionpedia_highres": 12,
+    "omniedit_humans_w3": 13,
 }
 INT_TO_SOURCE: Dict[int, str] = {v: k for k, v in SOURCE_TO_INT.items()}
 
@@ -341,6 +344,7 @@ def stage_apache_base_manifest(
     out_dir: Path,
     stage: str = "256",
     allow_cc_by: bool = False,
+    exclude_datasets: Optional[Sequence[str]] = None,
     dataset_repo: str = "AbstractPhil/qwen-thinking-images",
     prefix: str = "extractions/commercial_highres_v1/",
     include_partial_chunks: bool = True,
@@ -354,7 +358,9 @@ def stage_apache_base_manifest(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     allowed_tiers = CC_BY_TIERS if allow_cc_by else APACHE_BASE_TIERS
-    allowed_datasets = (APACHE_BASE_DATASETS + CC_BY_EXTRA_DATASETS) if allow_cc_by else APACHE_BASE_DATASETS
+    raw_allowed = (APACHE_BASE_DATASETS + CC_BY_EXTRA_DATASETS) if allow_cc_by else APACHE_BASE_DATASETS
+    excl_set = {str(x).strip() for x in (exclude_datasets or ()) if str(x).strip()}
+    allowed_datasets = tuple(ds for ds in raw_allowed if ds not in excl_set)
     allowed_ds_set = set(allowed_datasets)
 
     t0 = time.monotonic()
