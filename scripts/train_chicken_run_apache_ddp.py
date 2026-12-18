@@ -388,7 +388,8 @@ def prepare_chicken_microbatch(
 
     # Whole-Piece Step-1 Curriculum:
     #   - 3D Imprint: 40% bare T2I, 30% loose L2 blobs [0.60..0.85], 20% soft L1 [0.25..0.55], 10% exact L0
-    #   - SceneDoc:   45% live SceneDoc (30% of those facet-only!), 45% plain English ONLY, 10% pure CFG uncond
+    #   - SceneDoc:   10% pure CFG uncond, 35% plain English ONLY, 20% SceneDoc ONLY (forces standalone
+    #                 5-facet Pentachoron causal authority!), 35% Dual English + SceneDoc (30% facet-only)
     u_ins, looses, actives, facet_only = [], [], [], []
     for i in range(batch_size):
         r3d = rng.random()
@@ -412,12 +413,17 @@ def prepare_chicken_microbatch(
             sec_valid[i].zero_()
             act = 0.0
             f_only = False
-        elif rtxt < 0.55:
+        elif rtxt < 0.45:
             # Plain English ONLY (exact 0.0 SceneDoc skip so raw English works effortlessly!)
             sec_valid[i].zero_()
             f_only = False
+        elif rtxt < 0.65:
+            # SceneDoc ONLY (primary English dropped -> forces ZeroBorn scene blocks & solidifier wide open!)
+            cond[i].copy_(u_emb_trim)
+            cmask[i].copy_(u_msk_trim)
+            f_only = rng.random() < 0.30
         else:
-            # Full Lucia 5-Facet Pentachoron SceneDoc active (30% facet-only to sharpen 5 vertices!)
+            # Dual Plain English + Lucia 5-Facet Pentachoron SceneDoc active (30% facet-only to sharpen 5 vertices!)
             f_only = rng.random() < 0.30
 
         u_ins.append(u_in)
@@ -700,6 +706,13 @@ def run_stage_visual_eval(
 
     sh = float(spec_sq.flow_shift)
     lat_bare = sample_chicken_ode(dit, cond_p, cmask_p, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=7100)
+    lat_sdoc_only = sample_chicken_ode(
+        dit,
+        uncond_e.expand(N_ev, -1, -1), uncond_m.expand(N_ev, -1),
+        uncond_e, uncond_m,
+        scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=7100,
+    )
     lat_sdoc = sample_chicken_ode(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
@@ -751,6 +764,7 @@ def run_stage_visual_eval(
             spine_metrics.append(compute_depth_gauges(pd[bi], gd[bi]))
 
     im_bare = _decode(lat_bare)
+    im_sdoc_only = _decode(lat_sdoc_only)
     im_sdoc = _decode(lat_sdoc)
     im_l2 = _decode(lat_l2)
     im_l0 = _decode(lat_l0)
@@ -764,7 +778,8 @@ def run_stage_visual_eval(
         grid_rows.append([
             (gt_pils[bi], f"GT ({ds})"),
             (im_bare[bi], "Plain English Bare"),
-            (im_sdoc[bi], "Lucia 5-Facet SceneDoc"),
+            (im_sdoc_only[bi], "SceneDoc ONLY (No Eng)"),
+            (im_sdoc[bi], "Eng + Lucia SceneDoc"),
             (im_l2[bi], "SceneDoc + L2 Blob (l=0.72)"),
             (im_l0[bi], "SceneDoc + L0 Exact (l=0.0)"),
         ])
@@ -869,7 +884,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 track_name=f"chicken-run-apache-{args.arch}-stage{stage}px",
                 image_files=img_fs,
                 license_id="apache-2.0",
-                license_name="Apache License 2.0",
+                license_name=None,
                 license_note=(
                     "Clean-room Apache-2.0 foundation weights trained from random initialization exclusively on "
                     "zero-attribution Apache-2.0 / MIT / CC0-CDLA datasets (NHR-Edit, OmniEdit, PD12M, Flickr2K, "
@@ -1226,7 +1241,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             track_name=f"chicken-run-apache-{args.arch}-stage{stage}px",
             image_files=img_fs,
             license_id="apache-2.0",
-            license_name="Apache License 2.0",
+            license_name=None,
             license_note=(
                 "Clean-room Apache-2.0 foundation weights trained from random initialization exclusively on "
                 "zero-attribution Apache-2.0 / MIT / CC0-CDLA datasets (NHR-Edit, OmniEdit, PD12M, Flickr2K, "

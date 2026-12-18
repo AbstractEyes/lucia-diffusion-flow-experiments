@@ -237,13 +237,15 @@ def test_whole_piece_forward_backward_edit_weighted_step_cpu(tmp_path):
         latent_std=[1.0] * 128,
         track_name="chicken-run-apache-toy",
         license_id="apache-2.0",
-        license_name="Apache License 2.0",
+        license_name=None,
         datasets=["nhr_edit"],
         receipt={"steps": 3, "stage": "256"},
     )
     assert (exp_dir / "config.json").is_file()
     assert (exp_dir / "model.safetensors").is_file()
-    assert "license: apache-2.0" in (exp_dir / "README.md").read_text(encoding="utf-8")
+    readme_txt = (exp_dir / "README.md").read_text(encoding="utf-8")
+    assert "license: apache-2.0" in readme_txt
+    assert "license_name:" not in readme_txt.split("---")[1]
 
 
 def test_scenedoc_spans_and_ode_eval_path():
