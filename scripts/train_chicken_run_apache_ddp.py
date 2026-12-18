@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import gc
 import json
 import math
@@ -113,6 +114,21 @@ STAGE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "1024": {"micro_batch": 4,  "grad_accum": 4, "steps": 12000, "lr": 5.0e-5, "x0_w": 0.25, "grad_w": 0.15, "shift": 3.5, "save_every": 3000},
 }
 
+# Supercharged 8x RTX 5090 (world >= 8) defaults: sqrt(2) LR scaling, higher views-per-hour, cleaner 128-256 batches
+STAGE_DEFAULTS_8GPU: Dict[str, Dict[str, Any]] = {
+    "256":  {"micro_batch": 32, "grad_accum": 1, "steps": 10000, "lr": 2.8e-4, "x0_w": 0.15, "grad_w": 0.05, "shift": 1.5, "save_every": 2500},
+    "512":  {"micro_batch": 16, "grad_accum": 1, "steps": 11000, "lr": 1.7e-4, "x0_w": 0.20, "grad_w": 0.10, "shift": 2.5, "save_every": 2750},
+    "768":  {"micro_batch": 8,  "grad_accum": 2, "steps": 9000,  "lr": 1.1e-4, "x0_w": 0.25, "grad_w": 0.15, "shift": 3.1, "save_every": 2250},
+    "1024": {"micro_batch": 4,  "grad_accum": 4, "steps": 8000,  "lr": 7.0e-5, "x0_w": 0.25, "grad_w": 0.15, "shift": 3.5, "save_every": 2000},
+}
+
+
+def resolve_stage_defaults(stage: str, world: int) -> Dict[str, Any]:
+    """Select 8-GPU supercharged defaults automatically when running on >=8 GPUs."""
+    base = STAGE_DEFAULTS_8GPU if int(world) >= 8 else STAGE_DEFAULTS
+    return dict(base[stage])
+
+
 # Balanced pure Apache/MIT/CC0 domain mix (auto-renormalized to whichever datasets are available!
 # Note: `nhr_edit` / `nhr_edit_w2` are omitted by default via --exclude-datasets until edit training!)
 TARGET_APACHE_WEIGHTS: Dict[str, float] = {
@@ -160,12 +176,26 @@ def init_dist_if_launched() -> Tuple[int, int, int, torch.device]:
 
 
 class FlatFp32GradSync:
-    """Packs all trainable gradients into one contiguous fp32 buffer for 1-call `dist.all_reduce`."""
+    """Packs all trainable gradients into one contiguous buffer for 1-call `dist.all_reduce`.
 
-    def __init__(self, params: Sequence[nn.Parameter], device: torch.device) -> None:
+    `sync_dtype="fp32"` (default) transfers exact fp32; `sync_dtype="bf16"` cuts wire traffic in
+    half on 8-GPU PCIe hosts while preserving local fp32 gradient accumulation & fp32 master weights.
+    """
+
+    def __init__(
+        self,
+        params: Sequence[nn.Parameter],
+        device: torch.device,
+        *,
+        sync_dtype: str = "fp32",
+    ) -> None:
         self.params = list(params)
         self.total = sum(int(p.numel()) for p in self.params)
-        self.buf = torch.empty((self.total,), device=device, dtype=torch.float32)
+        self.sync_dtype = str(sync_dtype).lower().strip()
+        if self.sync_dtype not in ("fp32", "bf16"):
+            raise ValueError(f"Unsupported sync_dtype={sync_dtype!r}; choose 'fp32' or 'bf16'")
+        buf_dt = torch.bfloat16 if (self.sync_dtype == "bf16" and device.type == "cuda") else torch.float32
+        self.buf = torch.empty((self.total,), device=device, dtype=buf_dt)
 
     @torch.no_grad()
     def sync(self) -> None:
@@ -178,7 +208,7 @@ class FlatFp32GradSync:
             if p.grad is None:
                 self.buf[off : off + n].zero_()
             else:
-                self.buf[off : off + n].copy_(p.grad.detach().float().reshape(-1))
+                self.buf[off : off + n].copy_(p.grad.detach().reshape(-1).to(dtype=self.buf.dtype))
             off += n
         dist.all_reduce(self.buf, op=dist.ReduceOp.SUM)
         self.buf.div_(world)
@@ -361,15 +391,16 @@ def build_step_schedule_weights(store: ApacheMmapBucketStore) -> Tuple[List[Tupl
     return pairs, [w / z for w in weights]
 
 
-def prepare_chicken_microbatch(
+def prepare_chicken_microbatch_cpu(
     store: ApacheMmapBucketStore,
     source_name: str,
     bucket_name: str,
     batch_size: int,
     rng: random.Random,
-    device: torch.device,
+    *,
+    pin_memory: bool = False,
 ) -> Dict[str, Any]:
-    """Assemble homogeneous micro-batch with full modality dropout (Plain English / SceneDoc / 3D / CFG)."""
+    """Assemble homogeneous micro-batch on CPU with full modality dropout (Plain English / SceneDoc / 3D / CFG)."""
     raw = store.sample_batch(bucket_name, source_name, batch_size, rng)
     spec = raw["spec"]
     u_l0 = raw["u_l0"]
@@ -437,25 +468,129 @@ def prepare_chicken_microbatch(
         actives.append(act)
         facet_only.append(f_only)
 
+    out: Dict[str, Any] = {
+        "spec": spec,
+        "x0": raw["latents"],
+        "cond": cond,
+        "cmask": cmask,
+        "sec_embs": sec_embs,
+        "sec_roles": sec_roles,
+        "sec_facets": sec_facets,
+        "sec_provs": sec_provs,
+        "sec_valid": sec_valid,
+        "facet_only": torch.tensor(facet_only, dtype=torch.bool),
+        "u_in": torch.stack(u_ins, dim=0),
+        "u_gt": u_l0,
+        "cm_l2": cm_l2,
+        "edit_bbox": edit_bb,
+        "loose": torch.tensor(looses, dtype=torch.float32),
+        "active": torch.tensor(actives, dtype=torch.float32),
+    }
+    if pin_memory:
+        for k, v in out.items():
+            if isinstance(v, torch.Tensor):
+                out[k] = v.pin_memory()
+    return out
+
+
+def _move_microbatch_to_device(cpu_batch: Dict[str, Any], device: torch.device) -> Dict[str, Any]:
     cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
     return {
-        "spec": spec,
-        "x0": raw["latents"].to(device=device, dtype=torch.float32, non_blocking=True),
-        "cond": cond.to(device=device, dtype=cond_dt, non_blocking=True),
-        "cmask": cmask.to(device=device, non_blocking=True),
-        "sec_embs": sec_embs.to(device=device, dtype=cond_dt, non_blocking=True),
-        "sec_roles": sec_roles.to(device=device, non_blocking=True),
-        "sec_facets": sec_facets.to(device=device, non_blocking=True),
-        "sec_provs": sec_provs.to(device=device, non_blocking=True),
-        "sec_valid": sec_valid.to(device=device, non_blocking=True),
-        "facet_only": torch.tensor(facet_only, device=device, dtype=torch.bool),
-        "u_in": torch.stack(u_ins, dim=0).to(device=device, dtype=torch.float32, non_blocking=True),
-        "u_gt": u_l0.to(device=device, dtype=torch.float32, non_blocking=True),
-        "cm_l2": cm_l2.to(device=device, dtype=torch.long, non_blocking=True),
-        "edit_bbox": edit_bb.to(device=device, dtype=torch.float32, non_blocking=True),
-        "loose": torch.tensor(looses, device=device, dtype=torch.float32),
-        "active": torch.tensor(actives, device=device, dtype=torch.float32),
+        "spec": cpu_batch["spec"],
+        "x0": cpu_batch["x0"].to(device=device, dtype=torch.float32, non_blocking=True),
+        "cond": cpu_batch["cond"].to(device=device, dtype=cond_dt, non_blocking=True),
+        "cmask": cpu_batch["cmask"].to(device=device, non_blocking=True),
+        "sec_embs": cpu_batch["sec_embs"].to(device=device, dtype=cond_dt, non_blocking=True),
+        "sec_roles": cpu_batch["sec_roles"].to(device=device, non_blocking=True),
+        "sec_facets": cpu_batch["sec_facets"].to(device=device, non_blocking=True),
+        "sec_provs": cpu_batch["sec_provs"].to(device=device, non_blocking=True),
+        "sec_valid": cpu_batch["sec_valid"].to(device=device, non_blocking=True),
+        "facet_only": cpu_batch["facet_only"].to(device=device, non_blocking=True),
+        "u_in": cpu_batch["u_in"].to(device=device, dtype=torch.float32, non_blocking=True),
+        "u_gt": cpu_batch["u_gt"].to(device=device, dtype=torch.float32, non_blocking=True),
+        "cm_l2": cpu_batch["cm_l2"].to(device=device, dtype=torch.long, non_blocking=True),
+        "edit_bbox": cpu_batch["edit_bbox"].to(device=device, dtype=torch.float32, non_blocking=True),
+        "loose": cpu_batch["loose"].to(device=device, dtype=torch.float32, non_blocking=True),
+        "active": cpu_batch["active"].to(device=device, dtype=torch.float32, non_blocking=True),
     }
+
+
+def prepare_chicken_microbatch(
+    store: ApacheMmapBucketStore,
+    source_name: str,
+    bucket_name: str,
+    batch_size: int,
+    rng: random.Random,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """Assemble homogeneous micro-batch with full modality dropout (Plain English / SceneDoc / 3D / CFG)."""
+    cpu_b = prepare_chicken_microbatch_cpu(
+        store, source_name, bucket_name, batch_size, rng, pin_memory=(device.type == "cuda")
+    )
+    return _move_microbatch_to_device(cpu_b, device)
+
+
+class _MicrobatchPrefetcher:
+    """Deterministic 1-thread CPU prefetch queue keeping GPUs 100% fed across multi-aspect buckets."""
+
+    def __init__(
+        self,
+        store: ApacheMmapBucketStore,
+        plan: Sequence[Tuple[str, str]],
+        batch_size: int,
+        rng: random.Random,
+        device: torch.device,
+        *,
+        enabled: bool = True,
+        lookahead: int = 2,
+    ) -> None:
+        self.store = store
+        self.plan = list(plan)
+        self.batch_size = int(batch_size)
+        self.rng = rng
+        self.device = device
+        self.enabled = bool(enabled)
+        self.pin = device.type == "cuda"
+        self._idx = 0
+        self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) if self.enabled else None
+        )
+        self._q: collections.deque = collections.deque()
+        if self._pool is not None:
+            for _ in range(min(int(lookahead), len(self.plan))):
+                self._submit_next()
+
+    def _submit_next(self) -> None:
+        if self._pool is None or self._idx >= len(self.plan):
+            return
+        src_name, bkt_name = self.plan[self._idx]
+        self._idx += 1
+        fut = self._pool.submit(
+            prepare_chicken_microbatch_cpu,
+            self.store,
+            src_name,
+            bkt_name,
+            self.batch_size,
+            self.rng,
+            pin_memory=self.pin,
+        )
+        self._q.append((src_name, bkt_name, fut))
+
+    def next_batch(self) -> Tuple[str, str, Dict[str, Any]]:
+        if self._pool is None:
+            src_name, bkt_name = self.plan[self._idx]
+            self._idx += 1
+            return src_name, bkt_name, prepare_chicken_microbatch(
+                self.store, src_name, bkt_name, self.batch_size, self.rng, self.device
+            )
+        src_name, bkt_name, fut = self._q.popleft()
+        self._submit_next()
+        return src_name, bkt_name, _move_microbatch_to_device(fut.result(), self.device)
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
 
 
 # --------------------------------------------------------------------------- Multi-Aspect Raw Uncensored ODE Eval
@@ -579,6 +714,165 @@ def _make_contact_sheet(
     return canvas
 
 
+FLAGSHIP_SHOWCASE_PROMPTS: Tuple[Dict[str, str], ...] = (
+    {
+        "tag": "pet_bus",
+        "label": "The Pet Bus (Storybook)",
+        "prompt": (
+            "A whimsical storybook illustration of a cheerful bright yellow and coral-red vintage city bus "
+            "packed happily with adorable fluffy dogs, smiling cats, little teddy bears, and floppy-eared bunnies "
+            "peeking and waving out every window, parked along a sunlit flower-lined lane under crisp blue skies."
+        ),
+        "doc_text": (
+            "see: cheerful yellow and coral-red vintage city bus filled with dogs, cats, teddy bears, and bunnies peeking from windows\n"
+            "form: glossy rounded bus bodywork with bright open windows, expressive fluffy animal faces and paws waving\n"
+            "place: three-quarter front view centered on a flower-lined cobblestone lane with soft green trees behind\n"
+            "light: bright cheerful morning sunlight casting crisp clean shadows across the pavement\n"
+            "colour: vibrant golden yellow, warm coral red, lush emerald foliage, clear cerulean sky\n"
+            "mood: joyful, charming, heartwarming storybook adventure\n"
+            "check: distinct adorable dogs, cats, bears, and bunnies visible across multiple bus windows"
+        ),
+    },
+    {
+        "tag": "editorial_portrait",
+        "label": "Editorial Adult Portrait",
+        "prompt": (
+            "An editorial studio portrait photograph of a confident adult woman in her thirties wearing a tailored "
+            "emerald wool coat over a cream turtleneck, relaxed natural hands resting on a wooden chair back, "
+            "warm sunlit loft studio with crisp skin texture and catchlights in her eyes."
+        ),
+        "doc_text": (
+            "see: adult woman in her thirties wearing a tailored emerald wool coat over a cream knit turtleneck\n"
+            "form: natural anatomical proportions, crisp facial features, relaxed five-fingered hands resting on a walnut chair back\n"
+            "place: medium portrait slightly off-center in a sunlit loft studio with textured plaster wall behind\n"
+            "light: soft golden key light from tall side window, gentle fill, shallow 85mm f/2.0 depth of field\n"
+            "colour: deep emerald wool, warm ivory knit, natural skin tones, soft honey sunlight\n"
+            "mood: poised, authentic, quiet editorial confidence\n"
+            "check: two natural arms and clean five-fingered hands with sharp eye catchlights"
+        ),
+    },
+    {
+        "tag": "brutalist_courtyard",
+        "label": "Brutalist Courtyard",
+        "prompt": (
+            "Architectural photography of a sunlit brutalist concrete museum courtyard with crisp geometric arches, "
+            "a still dark reflecting pool mirroring the sky, and a single olive tree casting sharp diagonal shadows."
+        ),
+        "doc_text": (
+            "see: raw board-formed concrete museum courtyard with bold geometric arches, dark reflecting pool, and single olive tree\n"
+            "form: razor-straight architectural verticals, repeating semi-circular arches, glassy rectangular water basin\n"
+            "place: symmetrical wide-angle architectural view framing the central pool leading toward the colonnade\n"
+            "light: late afternoon raking sunlight creating sharp diagonal shadows and luminous warm highlights\n"
+            "colour: warm pale limestone grey, slate water reflection, silver-green olive foliage, cobalt sky\n"
+            "mood: serene, monumental, quiet architectural contemplation\n"
+            "check: crisp straight perspectives, clean mirror reflection in the pool, single olive tree"
+        ),
+    },
+    {
+        "tag": "ceramic_still_life",
+        "label": "Ceramic Teapot Still Life",
+        "prompt": (
+            "A fine-art tabletop still life photograph of a handmade speckled indigo ceramic teapot, two matching cups, "
+            "and sliced blood oranges arranged on a weathered walnut table beside a sunlit linen curtain."
+        ),
+        "doc_text": (
+            "see: handmade speckled indigo ceramic teapot, two matching cups, and sliced blood oranges on a dark walnut table\n"
+            "form: rounded hand-thrown stoneware curves, glistening segmented citrus slices, soft woven linen curtain folds\n"
+            "place: tabletop rule-of-thirds arrangement centered on weathered wood planks with airy window curtain on the left\n"
+            "light: warm diffused window light grazing across the glaze with crisp specular highlights\n"
+            "colour: deep speckled indigo blue, ruby blood-orange flesh, rich dark walnut brown, ivory linen\n"
+            "mood: cozy, tactile, peaceful afternoon calm\n"
+            "check: intact teapot spout and handle, two matching teacups, vibrant cut blood oranges"
+        ),
+    },
+    {
+        "tag": "anime_library",
+        "label": "Anime Lantern Library",
+        "prompt": (
+            "A high-detail anime illustration of a young adult mage scholar with silver braided hair and amber glasses "
+            "reading an open glowing brass-bound grimoire inside a towering wooden library lit by floating warm lanterns."
+        ),
+        "doc_text": (
+            "see: silver-haired adult anime scholar wearing amber round glasses and navy cloak reading an open glowing grimoire\n"
+            "form: crisp anime linework, long silver braid, ornate brass-bound pages, towering arched bookshelves\n"
+            "place: medium three-quarter shot seated at a carved mahogany desk with spiraling library balconies behind\n"
+            "light: warm golden lantern glow illuminating her face against cool twilight indigo shadows\n"
+            "colour: luminous amber gold, silver hair, deep navy velvet, rich mahogany wood\n"
+            "mood: wondrous, studious, enchanting fantasy warmth\n"
+            "check: clean expressive anime eyes behind round glasses, floating warm lanterns, crisp open book"
+        ),
+    },
+    {
+        "tag": "coastal_lighthouse",
+        "label": "Golden-Hour Lighthouse",
+        "prompt": (
+            "A dramatic landscape photograph of a whitewashed stone coastal lighthouse perched on rugged basalt cliffs "
+            "above turquoise crashing ocean waves during golden sunset with glowing cumulus clouds."
+        ),
+        "doc_text": (
+            "see: whitewashed stone lighthouse with crimson lantern dome standing on dark basalt sea cliffs above crashing waves\n"
+            "form: cylindrical masonry tower, jagged dark volcanic cliffs, swirling white ocean foam below\n"
+            "place: dramatic wide coastal panorama with the lighthouse anchored on the right headland overlooking the sea\n"
+            "light: glowing amber sunset grazing the cliff edges and clouds with deep cool shadows in the wave troughs\n"
+            "colour: warm sunset gold, whitewashed stone, crimson dome, turquoise and deep teal ocean surf\n"
+            "mood: majestic, windswept, cinematic coastal awe\n"
+            "check: upright crisp lighthouse tower on rugged cliff edge above natural breaking surf"
+        ),
+    },
+)
+
+
+def select_stratified_eval_rows(eval_rows: Sequence[Dict[str, Any]], k: int = 6) -> List[Dict[str, Any]]:
+    """Select up to `k` held-out val rows stratified across distinct datasets for broad domain visibility."""
+    by_ds: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for r in eval_rows:
+        by_ds[str(r.get("dataset") or "unknown")].append(r)
+    # Deterministic priority order showing humans, general scenes, portraits, 3D/edits, and real photos
+    pref_order = [
+        "qwen_deepfashion_fused",
+        "qwen_synth_characters_fused",
+        "sdxl_qwen_phase0",
+        "omniedit_humans_w3",
+        "pd12m_modern_w2",
+        "flickr2k_apache",
+        "omniedit_3d",
+        "omniedit_w2",
+        "pd12m_highres",
+        "apply_texture_qwen",
+    ]
+    ds_keys = [d for d in pref_order if d in by_ds] + sorted(d for d in by_ds if d not in pref_order)
+    picked: List[Dict[str, Any]] = []
+    idx_map = {d: 0 for d in ds_keys}
+    while len(picked) < int(k) and ds_keys:
+        progressed = False
+        for d in ds_keys:
+            if idx_map[d] < len(by_ds[d]):
+                picked.append(by_ds[d][idx_map[d]])
+                idx_map[d] += 1
+                progressed = True
+                if len(picked) >= int(k):
+                    break
+        if not progressed:
+            break
+    return picked
+
+
+def _build_active_dataset_metadata(allow_cc_by: bool, excl_ds: Sequence[str]) -> Tuple[List[str], str]:
+    excl_set = {str(s).strip() for s in excl_ds if str(s).strip()}
+    active = [d for d in APACHE_BASE_DATASETS if d not in excl_set]
+    if allow_cc_by:
+        from lucia_flow_exp.chicken_run.corpus import CC_BY_EXTRA_DATASETS
+        active += [d for d in CC_BY_EXTRA_DATASETS if d not in excl_set]
+    excl_note = f" (excluded: {', '.join(sorted(excl_set))})" if excl_set else ""
+    tier_desc = "Apache-2.0 / MIT / CC0-CDLA + CC-BY" if allow_cc_by else "zero-attribution Apache-2.0 / MIT / CC0-CDLA"
+    note = (
+        f"Clean-room Apache-2.0 foundation weights trained from random initialization exclusively on "
+        f"{tier_desc} datasets ({', '.join(active)}){excl_note} with Apache-2.0 FLUX.2-klein-4B VAE, "
+        f"Qwen3.5-2B + Lucia 2B, and Depth-Anything-V2-Small."
+    )
+    return active, note
+
+
 @torch.no_grad()
 def run_stage_visual_eval(
     dit: UnifiedFlowDiT,
@@ -590,7 +884,7 @@ def run_stage_visual_eval(
     out_dir: Path,
     device: torch.device,
 ) -> Dict[str, Any]:
-    """Generate raw uncensored evaluation sheets on held-out pure-Apache val rows (Rank 0 only)."""
+    """Generate raw uncensored held-out val + zero-shot Pet Bus flagship showcase sheets (Rank 0 only)."""
     from diffusers import AutoencoderKLFlux2
     from peft import PeftModel
     from transformers import (
@@ -602,7 +896,7 @@ def run_stage_visual_eval(
     )
 
     dit.eval()
-    eval_pick = list(eval_rows[:6])
+    eval_pick = select_stratified_eval_rows(eval_rows, k=6)
     if not eval_pick:
         return {"eval_count": 0}
     spec_sq = STAGE_BUCKETS[stage][0]  # square bucket for clean visual grid
@@ -642,7 +936,7 @@ def run_stage_visual_eval(
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Encode Primary English & Lucia SceneDoc via Lucia 2B
+    # Encode Primary English & Lucia SceneDoc via Lucia 2B (shared for Val Eval + Flagship Pet Bus Showcase!)
     base_id = "Qwen/Qwen3.5-2B"
     lora_id = "AbstractPhil/qwen3.5-2b-think-symbolic-image"
     tok = AutoTokenizer.from_pretrained(base_id)
@@ -657,11 +951,45 @@ def run_stage_visual_eval(
     inner = getattr(bm, "model", bm)
     lm = getattr(inner, "language_model", inner).to(device).eval()
 
-    enc_p = tok([r["prompt"] for r in eval_pick], padding=True, truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
-    ids_p, am_p = enc_p["input_ids"].to(device), enc_p["attention_mask"].to(device)
-    with torch.autocast("cuda", enabled=False):
-        cond_p = lm(input_ids=ids_p, attention_mask=am_p, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16)
-    cmask_p = am_p.bool()
+    def _encode_prompts_and_docs(
+        prompts: Sequence[str],
+        doc_texts: Sequence[str],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        enc_x = tok(list(prompts), padding=True, truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
+        ids_x, am_x = enc_x["input_ids"].to(device), enc_x["attention_mask"].to(device)
+        with torch.autocast("cuda", enabled=False):
+            cond_x = lm(input_ids=ids_x, attention_mask=am_x, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16)
+        cmask_x = am_x.bool()
+        N_x = len(prompts)
+        se = torch.zeros((N_x, MAX_SCENE_SECTIONS, 2048), dtype=torch.bfloat16, device=device)
+        sr = torch.zeros((N_x, MAX_SCENE_SECTIONS), dtype=torch.long, device=device)
+        sf = torch.zeros((N_x, MAX_SCENE_SECTIONS), dtype=torch.long, device=device)
+        sp = torch.full((N_x, MAX_SCENE_SECTIONS), PROVENANCE_TO_ID["unknown"], dtype=torch.long, device=device)
+        sv = torch.zeros((N_x, MAX_SCENE_SECTIONS), dtype=torch.bool, device=device)
+        for bi, raw_d in enumerate(doc_texts):
+            if not (raw_d and raw_d.strip()):
+                continue
+            doc = parse_lucia_document(raw_d, depth="deep")
+            rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
+            enc_d = tok([rtxt if rtxt.strip() else "see: scene"], truncation=True, max_length=MAX_DOC_TOKENS, return_offsets_mapping=True, return_tensors="pt")
+            offs = enc_d.pop("offset_mapping")[0].tolist()
+            id_d, am_d = enc_d["input_ids"].to(device), enc_d["attention_mask"].to(device)
+            with torch.autocast("cuda", enabled=False):
+                hd = lm(input_ids=id_d, attention_mask=am_d, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2][0].float()
+            vlen = int(am_d[0].sum().item())
+            for si, (sec, c0, c1) in enumerate(spans[:MAX_SCENE_SECTIONS]):
+                if sec.provenance == "unknown":
+                    continue
+                t_idxs = [ti for ti in range(vlen) if (offs[ti][1] > offs[ti][0]) and (offs[ti][1] > c0) and (offs[ti][0] < c1)]
+                if not t_idxs:
+                    continue
+                sp_h = hd[t_idxs]
+                se[bi, si] = (0.5 * sp_h.mean(dim=0) + 0.5 * sp_h[-1]).to(torch.bfloat16)
+                sr[bi, si] = int(sec.role_id)
+                sf[bi, si] = int(sec.facet_id)
+                sp[bi, si] = int(sec.provenance_id)
+                sv[bi, si] = True
+        return cond_x, cmask_x, se, sr, sf, sp, sv
 
     enc_u = tok([" "], padding="max_length", truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
     ids_u, am_u = enc_u["input_ids"].to(device), enc_u["attention_mask"].to(device)
@@ -670,37 +998,15 @@ def run_stage_visual_eval(
     uncond_m = am_u.bool()
     uncond_e = uncond_e * uncond_m.unsqueeze(-1).to(uncond_e.dtype)
 
-    # Encode Lucia SceneDocs for held-out eval rows
     N_ev = len(eval_pick)
-    s_embs = torch.zeros((N_ev, MAX_SCENE_SECTIONS, 2048), dtype=torch.bfloat16, device=device)
-    s_roles = torch.zeros((N_ev, MAX_SCENE_SECTIONS), dtype=torch.long, device=device)
-    s_facets = torch.zeros((N_ev, MAX_SCENE_SECTIONS), dtype=torch.long, device=device)
-    s_provs = torch.full((N_ev, MAX_SCENE_SECTIONS), PROVENANCE_TO_ID["unknown"], dtype=torch.long, device=device)
-    s_valid = torch.zeros((N_ev, MAX_SCENE_SECTIONS), dtype=torch.bool, device=device)
-    for bi, r in enumerate(eval_pick):
-        raw_d = r.get("doc_text") or ""
-        if not raw_d.strip():
-            continue
-        doc = parse_lucia_document(raw_d, depth="deep")
-        rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
-        enc_d = tok([rtxt if rtxt.strip() else "see: scene"], truncation=True, max_length=MAX_DOC_TOKENS, return_offsets_mapping=True, return_tensors="pt")
-        offs = enc_d.pop("offset_mapping")[0].tolist()
-        id_d, am_d = enc_d["input_ids"].to(device), enc_d["attention_mask"].to(device)
-        with torch.autocast("cuda", enabled=False):
-            hd = lm(input_ids=id_d, attention_mask=am_d, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2][0].float()
-        vlen = int(am_d[0].sum().item())
-        for si, (sec, c0, c1) in enumerate(spans[:MAX_SCENE_SECTIONS]):
-            if sec.provenance == "unknown":
-                continue
-            t_idxs = [ti for ti in range(vlen) if (offs[ti][1] > offs[ti][0]) and (offs[ti][1] > c0) and (offs[ti][0] < c1)]
-            if not t_idxs:
-                continue
-            sp_h = hd[t_idxs]
-            s_embs[bi, si] = (0.5 * sp_h.mean(dim=0) + 0.5 * sp_h[-1]).to(torch.bfloat16)
-            s_roles[bi, si] = int(sec.role_id)
-            s_facets[bi, si] = int(sec.facet_id)
-            s_provs[bi, si] = int(sec.provenance_id)
-            s_valid[bi, si] = True
+    cond_p, cmask_p, s_embs, s_roles, s_facets, s_provs, s_valid = _encode_prompts_and_docs(
+        [r["prompt"] for r in eval_pick],
+        [r.get("doc_text") or "" for r in eval_pick],
+    )
+    sh_cond, sh_cmask, sh_se, sh_sr, sh_sf, sh_sp, sh_sv = _encode_prompts_and_docs(
+        [p["prompt"] for p in FLAGSHIP_SHOWCASE_PROMPTS],
+        [p["doc_text"] for p in FLAGSHIP_SHOWCASE_PROMPTS],
+    )
 
     del lm, bm, inner, tok
     gc.collect()
@@ -709,6 +1015,7 @@ def run_stage_visual_eval(
     # Encode SceneDoc tokens via trained LuciaSceneDocumentEncoder
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
         sc_enc = dit.scene_encoder(s_embs, s_roles, s_facets, s_provs, s_valid)
+        sh_sc_enc = dit.scene_encoder(sh_se, sh_sr, sh_sf, sh_sp, sh_sv)
 
     sh = float(spec_sq.flow_shift)
     lat_bare = sample_chicken_ode(dit, cond_p, cmask_p, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=7100)
@@ -733,6 +1040,20 @@ def run_stage_visual_eval(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
         lat_h=lat_h, lat_w=lat_w, undertone=u_l0, cluster_map=cm_l2, looseness=0.0, imprint3d_scale=1.0, shift=sh, seed=7100,
+    )
+
+    # Zero-Shot Flagship Showcase (led by Phil's signature Pet Bus!) — Plain English vs Eng+SceneDoc x 2 seeds
+    sh_bare_a = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9100)
+    sh_bare_b = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9200)
+    sh_sdoc_a = sample_chicken_ode(
+        dit, sh_cond, sh_cmask, uncond_e, uncond_m,
+        scene_cond=sh_sc_enc.scene_tokens, scene_mask=sh_sc_enc.scene_mask, scene_global=sh_sc_enc.scene_global,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9100,
+    )
+    sh_sdoc_b = sample_chicken_ode(
+        dit, sh_cond, sh_cmask, uncond_e, uncond_m,
+        scene_cond=sh_sc_enc.scene_tokens, scene_mask=sh_sc_enc.scene_mask, scene_global=sh_sc_enc.scene_global,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9200,
     )
 
     # Decode via FLUX.2 VAE fp32 + measure Blind RGB 3D Spine on real GT latents!
@@ -774,6 +1095,12 @@ def run_stage_visual_eval(
     im_sdoc = _decode(lat_sdoc)
     im_l2 = _decode(lat_l2)
     im_l0 = _decode(lat_l0)
+
+    im_sh_ba = _decode(sh_bare_a)
+    im_sh_bb = _decode(sh_bare_b)
+    im_sh_sa = _decode(sh_sdoc_a)
+    im_sh_sb = _decode(sh_sdoc_b)
+
     del vae
     gc.collect()
     torch.cuda.empty_cache()
@@ -791,11 +1118,28 @@ def run_stage_visual_eval(
         ])
     sheet = _make_contact_sheet(
         grid_rows,
-        title=f"chicken-run-apache ({stage}px | Pure Apache-2.0/MIT/CC0 | Held-Out Val Raw Uncensored)",
+        title=f"chicken-run-apache ({stage}px | Pure Apache-2.0/MIT/CC0 | Stratified Held-Out Val Raw)",
         tile_size=min(320, max(224, W)),
     )
     sheet_path = out_dir / f"sheet_eval_{stage}px_raw.png"
     sheet.save(sheet_path)
+
+    sh_rows = []
+    for si, sp_item in enumerate(FLAGSHIP_SHOWCASE_PROMPTS):
+        lbl = sp_item["label"]
+        sh_rows.append([
+            (im_sh_ba[si], f"{lbl} | Eng A"),
+            (im_sh_bb[si], f"{lbl} | Eng B"),
+            (im_sh_sa[si], f"{lbl} | Eng+SceneDoc A"),
+            (im_sh_sb[si], f"{lbl} | Eng+SceneDoc B"),
+        ])
+    showcase_sheet = _make_contact_sheet(
+        sh_rows,
+        title=f"chicken-run-apache ({stage}px | Zero-Shot Flagship Showcase — Pet Bus & Clean Anatomy)",
+        tile_size=min(384, max(256, W)),
+    )
+    showcase_path = out_dir / f"sheet_showcase_{stage}px_zeroshot.png"
+    showcase_sheet.save(showcase_path)
 
     sharp_sdoc = float(np.mean([compute_laplacian_sharpness(im) for im in im_sdoc]))
     sharp_gt = float(np.mean([compute_laplacian_sharpness(im) for im in gt_pils]))
@@ -806,11 +1150,13 @@ def run_stage_visual_eval(
         "stage": stage,
         "eval_count": N_ev,
         "sheet_path": str(sheet_path),
+        "showcase_sheet_path": str(showcase_path),
         "blind_3d_spine_r_raw": round(r_raw, 4),
         "blind_3d_spine_r_detrend": round(r_detrend, 4),
         "sharpness_sdoc": round(sharp_sdoc, 5),
         "sharpness_gt": round(sharp_gt, 5),
         "eval_sample_ids": [r["sample_id"] for r in eval_pick],
+        "eval_datasets": [r["dataset"] for r in eval_pick],
     }
     (out_dir / f"eval_metrics_{stage}px.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
     return rec
@@ -819,8 +1165,13 @@ def run_stage_visual_eval(
 # --------------------------------------------------------------------------- Main Training Entrypoint
 
 def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.device) -> int:
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
     stage = str(args.stage)
-    sdef = STAGE_DEFAULTS[stage]
+    sdef = resolve_stage_defaults(stage, world)
     micro_batch = int(args.micro_batch or sdef["micro_batch"])
     grad_accum = int(args.grad_accum or sdef["grad_accum"])
     steps = int(args.steps or sdef["steps"])
@@ -836,6 +1187,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
 
     # 1. Rank 0 joins pure-Apache volume Parquets <-> HF Lucia 9B captions
     excl_ds = [s.strip() for s in str(getattr(args, "exclude_datasets", "") or "").split(",") if s.strip()]
+    active_datasets, license_note = _build_active_dataset_metadata(bool(args.allow_cc_by), excl_ds)
     man_dir = cache_root / "manifests"
     if rank == 0:
         msum = stage_apache_base_manifest(
@@ -875,7 +1227,10 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             print(f"[EVAL STAGE {stage} DONE] {json.dumps(eval_rec)}", flush=True)
             export_dir = out_dir / f"hf_export_stage{stage}"
             sq_spec = STAGE_BUCKETS[stage][0]
-            img_fs = [eval_rec["sheet_path"]] if (eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file()) else None
+            img_fs = [
+                p for p in (eval_rec.get("showcase_sheet_path"), eval_rec.get("sheet_path"))
+                if p and Path(p).is_file()
+            ] or None
             export_hf_automodel(
                 dit,
                 out_dir=export_dir,
@@ -893,25 +1248,25 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 image_files=img_fs,
                 license_id="apache-2.0",
                 license_name=None,
-                license_note=(
-                    "Clean-room Apache-2.0 foundation weights trained from random initialization exclusively on "
-                    "zero-attribution Apache-2.0 / MIT / CC0-CDLA datasets (NHR-Edit, OmniEdit, PD12M, Flickr2K, "
-                    "Apply-Texture) with Apache-2.0 FLUX.2-klein-4B VAE, Qwen3.5-2B + Lucia 2B, and Depth-Anything-V2-Small."
-                ),
-                datasets=list(APACHE_BASE_DATASETS),
-                receipt={"codename": "chicken-run-apache", "arch": args.arch, "stage": stage, "resume_ckpt": args.resume_ckpt, **eval_rec},
+                license_note=license_note,
+                datasets=active_datasets,
+                receipt={"codename": "chicken-run-apache", "arch": args.arch, "stage": stage, "resume_ckpt": args.resume_ckpt, "excluded_datasets": excl_ds, **eval_rec},
             )
             if tok_hf and args.upload_hf:
                 from huggingface_hub import HfApi
                 api = HfApi(token=tok_hf)
                 api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
-                if eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file():
-                    api.upload_file(
-                        path_or_fileobj=eval_rec["sheet_path"],
-                        path_in_repo=f"stages/stage_{stage}px/sheet_eval_{stage}px_raw.png",
-                        repo_id=args.hf_upload_repo,
-                        repo_type="model",
-                    )
+                for key, fname in [
+                    ("sheet_path", f"sheet_eval_{stage}px_raw.png"),
+                    ("showcase_sheet_path", f"sheet_showcase_{stage}px_zeroshot.png"),
+                ]:
+                    if eval_rec.get(key) and Path(eval_rec[key]).is_file():
+                        api.upload_file(
+                            path_or_fileobj=eval_rec[key],
+                            path_in_repo=f"stages/stage_{stage}px/{fname}",
+                            repo_id=args.hf_upload_repo,
+                            repo_type="model",
+                        )
                 api.upload_file(
                     path_or_fileobj=str(out_dir / f"eval_metrics_{stage}px.json"),
                     path_in_repo=f"stages/stage_{stage}px/eval_metrics_{stage}px.json",
@@ -978,7 +1333,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     missing_params = [n for n, p in dit.named_parameters() if id(p) not in routed_ids]
     assert not missing_params, f"Unrouted parameters in optimizer: {missing_params[:10]}"
 
-    grad_sync = FlatFp32GradSync(all_params, device=device)
+    grad_sync = FlatFp32GradSync(all_params, device=device, sync_dtype=args.grad_sync_dtype)
     opt = ab.DifferentialMuonAdamOptimizer(groups)
     store = ApacheMmapBucketStore(shards_dir)
     sched_pairs, sched_weights = build_step_schedule_weights(store)
@@ -988,9 +1343,11 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         print(
             f"\n=== CHICKEN-RUN-APACHE ({args.arch.upper()} | STAGE {stage}px | {world} GPUs) ===\n"
             f"  repo={args.hf_upload_repo} | license={'apache-2.0 (pure)' if not args.allow_cc_by else 'apache-2.0 + cc-by'}\n"
+            f"  excluded_datasets={excl_ds} | active_datasets={len(active_datasets)}\n"
             f"  params={sum(p.numel() for p in all_params):,} ({sum(p.numel() for p in all_params)*2/(1024**3):.2f} GB bf16)\n"
             f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
             f"  steps={steps} ({steps * eff_batch:,} views) | lr={lr:.1e} (muon {lr*args.muon_lr_ratio:.1e})\n"
+            f"  grad_ckpt={bool(args.grad_checkpointing)} | grad_sync={args.grad_sync_dtype} | prefetch={not args.no_prefetch}\n"
             f"  x0_w={x0_w} | grad_w={grad_w} | edit_boost={args.edit_boost}\n"
             f"  param_groups={p_stats}\n"
             f"  buckets={store.bucket_totals}",
@@ -1027,128 +1384,146 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     g_t = torch.Generator(device=device).manual_seed(args.seed + rank * 31337 + 19)
     use_ac = device.type == "cuda"
 
+    # Pre-build deterministic (src, bucket) schedule across all ranks so all GPUs run identical shapes
+    micro_plan: List[Tuple[str, str]] = []
+    for st_i in range(steps):
+        for ga_i in range(grad_accum):
+            rng_step = random.Random(args.seed * 131 + st_i * 17 + ga_i)
+            micro_plan.append(rng_step.choices(sched_pairs, weights=sched_weights, k=1)[0])
+
+    prefetcher = _MicrobatchPrefetcher(
+        store,
+        micro_plan,
+        micro_batch,
+        rng_local,
+        device,
+        enabled=(not args.no_prefetch),
+        lookahead=2,
+    )
+
     hist_vel, hist_grad, hist_l3d = [], [], []
     t0 = time.monotonic()
 
-    for step in range(steps):
-        lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=int(args.warmup_steps), min_ratio=0.10)
-        opt.set_lr_scale(lr_mult)
-        opt.zero_grad(set_to_none=True)
+    try:
+        for step in range(steps):
+            lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=int(args.warmup_steps), min_ratio=0.10)
+            opt.set_lr_scale(lr_mult)
+            opt.zero_grad(set_to_none=True)
 
-        step_vel = 0.0
-        step_grad = 0.0
-        step_l3d = 0.0
-        last_bkt, last_src = "", ""
+            step_vel = 0.0
+            step_grad = 0.0
+            step_l3d = 0.0
+            last_bkt, last_src = "", ""
 
-        for ga in range(grad_accum):
-            rng_step = random.Random(args.seed * 131 + step * 17 + ga)
-            src_name, bkt_name = rng_step.choices(sched_pairs, weights=sched_weights, k=1)[0]
-            last_bkt, last_src = bkt_name, src_name
-            batch = prepare_chicken_microbatch(store, src_name, bkt_name, micro_batch, rng_local, device)
-            spec = batch["spec"]
+            for ga in range(grad_accum):
+                src_name, bkt_name, batch = prefetcher.next_batch()
+                last_bkt, last_src = bkt_name, src_name
+                spec = batch["spec"]
 
-            x0 = batch["x0"]
-            u_t = torch.rand((micro_batch,), generator=g_t, device=device, dtype=torch.float32).clamp(0.015, 0.985)
-            sh = float(spec.flow_shift)
-            t = (sh * u_t) / (1.0 + (sh - 1.0) * u_t)
-            eps = torch.randn(x0.shape, generator=g_t, device=device, dtype=torch.float32)
-            xt = (1.0 - t[:, None, None, None]) * x0 + t[:, None, None, None] * eps
-            v_tgt = eps - x0
-            x_tok, gh, gw = _patchify_4d(xt, 2)
-            v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
-            sp_w = build_edit_spatial_weight_map(batch["edit_bbox"], gh, gw, boost=float(args.edit_boost))
+                x0 = batch["x0"]
+                u_t = torch.rand((micro_batch,), generator=g_t, device=device, dtype=torch.float32).clamp(0.015, 0.985)
+                sh = float(spec.flow_shift)
+                t = (sh * u_t) / (1.0 + (sh - 1.0) * u_t)
+                eps = torch.randn(x0.shape, generator=g_t, device=device, dtype=torch.float32)
+                xt = (1.0 - t[:, None, None, None]) * x0 + t[:, None, None, None] * eps
+                v_tgt = eps - x0
+                x_tok, gh, gw = _patchify_4d(xt, 2)
+                v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
+                sp_w = build_edit_spatial_weight_map(batch["edit_bbox"], gh, gw, boost=float(args.edit_boost))
 
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
-                sc_enc = dit.scene_encoder(
-                    batch["sec_embs"],
-                    batch["sec_roles"],
-                    batch["sec_facets"],
-                    batch["sec_provs"],
-                    batch["sec_valid"],
-                    facet_only_mask=batch["facet_only"],
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+                    sc_enc = dit.scene_encoder(
+                        batch["sec_embs"],
+                        batch["sec_roles"],
+                        batch["sec_facets"],
+                        batch["sec_provs"],
+                        batch["sec_valid"],
+                        facet_only_mask=batch["facet_only"],
+                    )
+                    v_pred_tok, pred_3d, _ = dit.forward_with_imprint3d(
+                        x_tok, t, gh, gw,
+                        cond=batch["cond"],
+                        cond_valid_mask=batch["cmask"],
+                        scene_cond=sc_enc.scene_tokens,
+                        scene_valid_mask=sc_enc.scene_mask,
+                        scene_global=sc_enc.scene_global,
+                        scene_scale=1.0,
+                        imprint3d_undertone=batch["u_in"],
+                        imprint3d_looseness=batch["loose"],
+                        imprint3d_active_mask=batch["active"],
+                        imprint3d_token_cluster_map=batch["cm_l2"],
+                        scene_blob_coop_scale=1.0,
+                        return_imprint3d_pred=True,
+                        return_imprint3d_writes=False,
+                    )
+
+                l_flow, l_vel, l_grad = compute_weighted_highres_flow_loss(
+                    v_pred_tok, v_tgt_tok, t, gh, gw,
+                    spatial_weight=sp_w, channels=32, patch_size=2,
+                    x0_weight=x0_w, grad_weight=grad_w,
                 )
-                v_pred_tok, pred_3d, _ = dit.forward_with_imprint3d(
-                    x_tok, t, gh, gw,
-                    cond=batch["cond"],
-                    cond_valid_mask=batch["cmask"],
-                    scene_cond=sc_enc.scene_tokens,
-                    scene_valid_mask=sc_enc.scene_mask,
-                    scene_global=sc_enc.scene_global,
-                    scene_scale=1.0,
-                    imprint3d_undertone=batch["u_in"],
-                    imprint3d_looseness=batch["loose"],
-                    imprint3d_active_mask=batch["active"],
-                    imprint3d_token_cluster_map=batch["cm_l2"],
-                    scene_blob_coop_scale=1.0,
-                    return_imprint3d_pred=True,
-                    return_imprint3d_writes=False,
+                l3_dict = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])
+                loss_micro = (l_flow + w_3d * l3_dict["loss_3d"]) / float(grad_accum)
+                if not torch.isfinite(loss_micro):
+                    raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({bkt_name}/{src_name}): {loss_micro.item()}")
+                loss_micro.backward()
+
+                step_vel += float(l_vel.item()) / float(grad_accum)
+                step_grad += float(l_grad.item()) / float(grad_accum)
+                step_l3d += float(l3_dict["loss_3d"].item()) / float(grad_accum)
+
+            grad_sync.sync()
+            gnorm = float(torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0).item())
+            opt.step()
+            if phema is not None:
+                phema.update(dit)
+
+            hist_vel.append(step_vel)
+            hist_grad.append(step_grad)
+            hist_l3d.append(step_l3d)
+
+            if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
+                elapsed = time.monotonic() - t0
+                sps = (step + 1) / max(elapsed, 1e-3)
+                vm = float(np.mean(hist_vel[-40:]))
+                gm = float(np.mean(hist_grad[-40:]))
+                l3m = float(np.mean(hist_l3d[-40:]))
+                vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
+                eta_min = ((steps - (step + 1)) / max(sps, 1e-6)) / 60.0
+                print(
+                    f"  [stage={stage} | step {step+1:5d}/{steps} | {last_bkt:7s}/{last_src:15s}] "
+                    f"vel={vm:.4f} grad={gm:.4f} l3d={l3m:.4f} | gn={gnorm:.2f} lr={lr_mult:.3f} | "
+                    f"{1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_min:.1f}m",
+                    flush=True,
                 )
 
-            l_flow, l_vel, l_grad = compute_weighted_highres_flow_loss(
-                v_pred_tok, v_tgt_tok, t, gh, gw,
-                spatial_weight=sp_w, channels=32, patch_size=2,
-                x0_weight=x0_w, grad_weight=grad_w,
-            )
-            l3_dict = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])
-            loss_micro = (l_flow + w_3d * l3_dict["loss_3d"]) / float(grad_accum)
-            if not torch.isfinite(loss_micro):
-                raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({bkt_name}/{src_name}): {loss_micro.item()}")
-            loss_micro.backward()
-
-            step_vel += float(l_vel.item()) / float(grad_accum)
-            step_grad += float(l_grad.item()) / float(grad_accum)
-            step_l3d += float(l3_dict["loss_3d"].item()) / float(grad_accum)
-
-        grad_sync.sync()
-        gnorm = float(torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0).item())
-        opt.step()
-        if phema is not None:
-            phema.update(dit)
-
-        hist_vel.append(step_vel)
-        hist_grad.append(step_grad)
-        hist_l3d.append(step_l3d)
-
-        if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
-            elapsed = time.monotonic() - t0
-            sps = (step + 1) / max(elapsed, 1e-3)
-            vm = float(np.mean(hist_vel[-40:]))
-            gm = float(np.mean(hist_grad[-40:]))
-            l3m = float(np.mean(hist_l3d[-40:]))
-            vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
-            eta_min = ((steps - (step + 1)) / max(sps, 1e-6)) / 60.0
-            print(
-                f"  [stage={stage} | step {step+1:5d}/{steps} | {last_bkt:7s}/{last_src:15s}] "
-                f"vel={vm:.4f} grad={gm:.4f} l3d={l3m:.4f} | gn={gnorm:.2f} lr={lr_mult:.3f} | "
-                f"{1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_min:.1f}m",
-                flush=True,
-            )
-
-        # Periodic pHEMA g=8 checkpoints -> HF safety net
-        if save_every > 0 and (step + 1) % save_every == 0 and (step + 1) < steps:
-            if rank == 0:
-                ckpt_p = out_dir / f"stage{stage}_step{step+1:06d}_phema_g8.safetensors"
-                sd_save = {
-                    ("model." + k): (phema.shadows[8.0][k].detach().cpu().contiguous() if (phema is not None and k in phema.shadows[8.0]) else v.detach().cpu().contiguous())
-                    for k, v in dit.state_dict().items()
-                }
-                st.save_file(sd_save, str(ckpt_p), metadata={"format": "pt", "stage": stage, "step": str(step + 1), "arch": args.arch})
-                print(f"  [CKPT] Saved {ckpt_p.name} ({ckpt_p.stat().st_size / 1e9:.2f} GB)", flush=True)
-                if tok_hf and args.upload_hf:
-                    try:
-                        from huggingface_hub import HfApi
-                        api = HfApi(token=tok_hf)
-                        api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
-                        api.upload_file(
-                            path_or_fileobj=str(ckpt_p),
-                            path_in_repo=f"stages/stage_{stage}px/{ckpt_p.name}",
-                            repo_id=args.hf_upload_repo,
-                            repo_type="model",
-                        )
-                    except Exception as e:
-                        print(f"  [CKPT WARN] HF upload failed (non-fatal): {e}", flush=True)
-            if dist.is_initialized():
-                dist.barrier()
+            # Periodic pHEMA g=8 checkpoints -> HF safety net
+            if save_every > 0 and (step + 1) % save_every == 0 and (step + 1) < steps:
+                if rank == 0:
+                    ckpt_p = out_dir / f"stage{stage}_step{step+1:06d}_phema_g8.safetensors"
+                    sd_save = {
+                        ("model." + k): (phema.shadows[8.0][k].detach().cpu().contiguous() if (phema is not None and k in phema.shadows[8.0]) else v.detach().cpu().contiguous())
+                        for k, v in dit.state_dict().items()
+                    }
+                    st.save_file(sd_save, str(ckpt_p), metadata={"format": "pt", "stage": stage, "step": str(step + 1), "arch": args.arch})
+                    print(f"  [CKPT] Saved {ckpt_p.name} ({ckpt_p.stat().st_size / 1e9:.2f} GB)", flush=True)
+                    if tok_hf and args.upload_hf:
+                        try:
+                            from huggingface_hub import HfApi
+                            api = HfApi(token=tok_hf)
+                            api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
+                            api.upload_file(
+                                path_or_fileobj=str(ckpt_p),
+                                path_in_repo=f"stages/stage_{stage}px/{ckpt_p.name}",
+                                repo_id=args.hf_upload_repo,
+                                repo_type="model",
+                            )
+                        except Exception as e:
+                            print(f"  [CKPT WARN] HF upload failed (non-fatal): {e}", flush=True)
+                if dist.is_initialized():
+                    dist.barrier()
+    finally:
+        prefetcher.close()
 
     dit.gradient_checkpointing = False
     wall_s = time.monotonic() - t0
@@ -1157,6 +1532,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         "arch": args.arch,
         "stage": stage,
         "allow_cc_by": bool(args.allow_cc_by),
+        "excluded_datasets": excl_ds,
+        "active_datasets": active_datasets,
         "license": "apache-2.0" if not args.allow_cc_by else "apache-2.0 (with CC-BY data notice)",
         "steps": steps,
         "world_size": world,
@@ -1164,6 +1541,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         "grad_accum": grad_accum,
         "effective_batch": eff_batch,
         "total_views": steps * eff_batch,
+        "grad_checkpointing": bool(args.grad_checkpointing),
+        "grad_sync_dtype": args.grad_sync_dtype,
         "wall_sec": round(wall_s, 1),
         "sec_per_step": round(wall_s / max(1, steps), 3),
         "w_3d": round(w_3d, 4),
@@ -1232,7 +1611,10 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         # Export clean Apache-2.0 HF AutoModel + upload to AbstractPhil/lucia-diffusion-chicken-run!
         export_dir = out_dir / f"hf_export_stage{stage}"
         sq_spec = STAGE_BUCKETS[stage][0]
-        img_fs = [eval_rec["sheet_path"]] if (eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file()) else None
+        img_fs = [
+            p for p in (eval_rec.get("showcase_sheet_path"), eval_rec.get("sheet_path"))
+            if p and Path(p).is_file()
+        ] or None
         export_hf_automodel(
             dit,
             out_dir=export_dir,
@@ -1250,25 +1632,25 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             image_files=img_fs,
             license_id="apache-2.0",
             license_name=None,
-            license_note=(
-                "Clean-room Apache-2.0 foundation weights trained from random initialization exclusively on "
-                "zero-attribution Apache-2.0 / MIT / CC0-CDLA datasets (NHR-Edit, OmniEdit, PD12M, Flickr2K, "
-                "Apply-Texture) with Apache-2.0 FLUX.2-klein-4B VAE, Qwen3.5-2B + Lucia 2B, and Depth-Anything-V2-Small."
-            ),
-            datasets=list(APACHE_BASE_DATASETS),
+            license_note=license_note,
+            datasets=active_datasets,
             receipt={**train_rec, **eval_rec},
         )
         if tok_hf and args.upload_hf:
             from huggingface_hub import HfApi
             api = HfApi(token=tok_hf)
             api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
-            if eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file():
-                api.upload_file(
-                    path_or_fileobj=eval_rec["sheet_path"],
-                    path_in_repo=f"stages/stage_{stage}px/sheet_eval_{stage}px_raw.png",
-                    repo_id=args.hf_upload_repo,
-                    repo_type="model",
-                )
+            for key, fname in [
+                ("sheet_path", f"sheet_eval_{stage}px_raw.png"),
+                ("showcase_sheet_path", f"sheet_showcase_{stage}px_zeroshot.png"),
+            ]:
+                if eval_rec.get(key) and Path(eval_rec[key]).is_file():
+                    api.upload_file(
+                        path_or_fileobj=eval_rec[key],
+                        path_in_repo=f"stages/stage_{stage}px/{fname}",
+                        repo_id=args.hf_upload_repo,
+                        repo_type="model",
+                    )
             if (out_dir / f"eval_metrics_{stage}px.json").is_file():
                 api.upload_file(
                     path_or_fileobj=str(out_dir / f"eval_metrics_{stage}px.json"),
@@ -1319,6 +1701,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--grad-checkpointing", action="store_true", default=True)
     ap.add_argument("--no-grad-checkpointing", dest="grad_checkpointing", action="store_false")
+    ap.add_argument("--grad-sync-dtype", default="fp32", choices=["fp32", "bf16"], help="Wire dtype for flat gradient all-reduce (local accum stays fp32)")
+    ap.add_argument("--no-prefetch", action="store_true", help="Disable background CPU microbatch prefetcher")
     ap.add_argument("--no-phema", action="store_true")
     ap.add_argument("--eval-only", action="store_true", help="Skip caching & training; run raw visual eval + HF export on --resume-ckpt")
     ap.add_argument("--skip-eval", action="store_true")

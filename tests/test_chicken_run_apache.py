@@ -311,3 +311,40 @@ def test_scenedoc_spans_and_ode_eval_path():
     assert sheet.size[0] >= 128 and sheet.size[1] >= 64
 
 
+def test_8gpu_defaults_pet_bus_showcase_and_stratified_eval():
+    """Verify 8-GPU scaling defaults, Pet Bus showcase SceneDoc parsing, stratified val selection, and NHR exclusion metadata."""
+    from geofractal.model.unified_flow_dit.lucia_scene import parse_lucia_document, render_with_section_spans
+
+    d4 = trainer.resolve_stage_defaults("256", world=4)
+    d8 = trainer.resolve_stage_defaults("256", world=8)
+    assert d8["lr"] > d4["lr"]
+    assert d8["steps"] * d8["micro_batch"] * 8 >= d4["steps"] * d4["micro_batch"] * 4
+
+    assert trainer.FLAGSHIP_SHOWCASE_PROMPTS[0]["tag"] == "pet_bus"
+    assert len(trainer.FLAGSHIP_SHOWCASE_PROMPTS) == 6
+    for sp in trainer.FLAGSHIP_SHOWCASE_PROMPTS:
+        doc = parse_lucia_document(sp["doc_text"], depth="deep")
+        rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
+        assert len(spans) >= 7, f"Too few SceneDoc spans on {sp['tag']}: {rtxt}"
+        assert len({int(s.facet_id) for s, _, _ in spans}) == 5, f"Missing Pentachoron facet on {sp['tag']}"
+
+    fake_eval = [
+        {"sample_id": f"pd-{i}", "dataset": "pd12m_modern_w2"} for i in range(5)
+    ] + [
+        {"sample_id": "df-0", "dataset": "qwen_deepfashion_fused"},
+        {"sample_id": "sc-0", "dataset": "qwen_synth_characters_fused"},
+        {"sample_id": "sd-0", "dataset": "sdxl_qwen_phase0"},
+        {"sample_id": "oh-0", "dataset": "omniedit_humans_w3"},
+        {"sample_id": "fl-0", "dataset": "flickr2k_apache"},
+    ]
+    picked = trainer.select_stratified_eval_rows(fake_eval, k=6)
+    assert len(picked) == 6
+    assert len({r["dataset"] for r in picked}) == 6
+
+    active, note = trainer._build_active_dataset_metadata(False, ["nhr_edit", "nhr_edit_w2"])
+    assert "nhr_edit" not in active and "nhr_edit_w2" not in active
+    assert "qwen_deepfashion_fused" in active and "omniedit_humans_w3" in active
+    assert "excluded: nhr_edit, nhr_edit_w2" in note
+
+
+
