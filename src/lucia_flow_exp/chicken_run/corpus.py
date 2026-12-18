@@ -63,6 +63,7 @@ APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "omniedit_humans_w3",
     "qwen_deepfashion_fused",
     "qwen_synth_characters_fused",
+    "sdxl_qwen_phase0",
     "pd12m_highres",
     "pd12m_modern_w2",
     "flickr2k_apache",
@@ -103,6 +104,7 @@ SOURCE_TO_INT: Dict[str, int] = {
     "omniedit_humans_w3": 13,
     "qwen_deepfashion_fused": 14,
     "qwen_synth_characters_fused": 15,
+    "sdxl_qwen_phase0": 16,
 }
 INT_TO_SOURCE: Dict[int, str] = {v: k for k, v in SOURCE_TO_INT.items()}
 
