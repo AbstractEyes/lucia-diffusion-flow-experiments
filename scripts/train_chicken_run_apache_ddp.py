@@ -43,7 +43,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "src") not in sys.path:
@@ -835,6 +835,74 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     train_manifest = json.loads((man_dir / f"train_manifest_{stage}.json").read_text(encoding="utf-8"))
     eval_manifest = json.loads((man_dir / f"eval_manifest_{stage}.json").read_text(encoding="utf-8"))
 
+    if args.eval_only:
+        if rank == 0:
+            stats_file = Path(args.latent_stats_json) if args.latent_stats_json else (cache_root / "latent_stats_apache.json")
+            st_j = json.loads(stats_file.read_text(encoding="utf-8"))
+            mean_32 = torch.tensor(st_j["mean_32"], dtype=torch.float32)
+            std_32 = torch.tensor(st_j["std_32"], dtype=torch.float32)
+            dit = build_chicken_run_dit(args.arch, flow_shift=float(sdef["shift"]), fast_sdpa=True, device=device)
+            if not args.resume_ckpt:
+                raise RuntimeError("--eval-only requires --resume-ckpt!")
+            print(f"[EVAL-ONLY] Loading weights strictly from {args.resume_ckpt}", flush=True)
+            load_resume_weights(dit, args.resume_ckpt, hf_token=tok_hf or None)
+            eval_rec = run_stage_visual_eval(
+                dit, eval_manifest, mean_32, std_32, stage=stage, out_dir=out_dir, device=device
+            )
+            print(f"[EVAL STAGE {stage} DONE] {json.dumps(eval_rec)}", flush=True)
+            export_dir = out_dir / f"hf_export_stage{stage}"
+            sq_spec = STAGE_BUCKETS[stage][0]
+            img_fs = [eval_rec["sheet_path"]] if (eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file()) else None
+            export_hf_automodel(
+                dit,
+                out_dir=export_dir,
+                grid_size=sq_spec.gh,
+                patch_side=2,
+                repo_id=args.hf_upload_repo,
+                vae_id="black-forest-labs/FLUX.2-klein-4B",
+                text_encoder_id="Qwen/Qwen3.5-2B",
+                lora_adapter_id="AbstractPhil/qwen3.5-2b-think-symbolic-image",
+                latent_channels=32,
+                latent_patch_size=2,
+                latent_mean=_expand_32_to_128(mean_32).tolist(),
+                latent_std=_expand_32_to_128(std_32).tolist(),
+                track_name=f"chicken-run-apache-{args.arch}-stage{stage}px",
+                image_files=img_fs,
+                license_id="apache-2.0",
+                license_name="Apache License 2.0",
+                license_note=(
+                    "Clean-room Apache-2.0 foundation weights trained from random initialization exclusively on "
+                    "zero-attribution Apache-2.0 / MIT / CC0-CDLA datasets (NHR-Edit, OmniEdit, PD12M, Flickr2K, "
+                    "Apply-Texture) with Apache-2.0 FLUX.2-klein-4B VAE, Qwen3.5-2B + Lucia 2B, and Depth-Anything-V2-Small."
+                ),
+                datasets=list(APACHE_BASE_DATASETS),
+                receipt={"codename": "chicken-run-apache", "arch": args.arch, "stage": stage, "resume_ckpt": args.resume_ckpt, **eval_rec},
+            )
+            if tok_hf and args.upload_hf:
+                from huggingface_hub import HfApi
+                api = HfApi(token=tok_hf)
+                api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
+                if eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file():
+                    api.upload_file(
+                        path_or_fileobj=eval_rec["sheet_path"],
+                        path_in_repo=f"stages/stage_{stage}px/sheet_eval_{stage}px_raw.png",
+                        repo_id=args.hf_upload_repo,
+                        repo_type="model",
+                    )
+                api.upload_file(
+                    path_or_fileobj=str(out_dir / f"eval_metrics_{stage}px.json"),
+                    path_in_repo=f"stages/stage_{stage}px/eval_metrics_{stage}px.json",
+                    repo_id=args.hf_upload_repo,
+                    repo_type="model",
+                )
+                if args.publish_root_automodel:
+                    upload_hf_automodel(export_dir, repo_id=args.hf_upload_repo, token=tok_hf)
+                    print(f"[HF] Published live Apache-2.0 AutoModel -> https://huggingface.co/{args.hf_upload_repo}", flush=True)
+        if dist.is_initialized():
+            dist.barrier()
+            dist.destroy_process_group()
+        return 0
+
     # 2. Multi-GPU parallel pre-cache (FLUX.2 VAE + Depth-Anything-V2-Small + Lucia 2B Text + SceneDoc)
     shards_dir, mean_32, std_32 = cache_apache_corpus_ddp(
         train_manifest,
@@ -1099,6 +1167,32 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         (out_dir / f"train_receipt_stage{stage}.json").write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
         print(f"[TRAIN STAGE {stage} DONE] {json.dumps(train_rec)}", flush=True)
 
+        # SAFETY FIRST: Upload final pHEMA checkpoint + receipt + latent stats to HF Hub BEFORE running eval!
+        if tok_hf and args.upload_hf:
+            from huggingface_hub import HfApi
+            api = HfApi(token=tok_hf)
+            api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
+            api.upload_file(
+                path_or_fileobj=str(final_st),
+                path_in_repo=f"stages/stage_{stage}px/{final_st.name}",
+                repo_id=args.hf_upload_repo,
+                repo_type="model",
+            )
+            if (cache_root / "latent_stats_apache.json").is_file():
+                api.upload_file(
+                    path_or_fileobj=str(cache_root / "latent_stats_apache.json"),
+                    path_in_repo="latent_stats_apache.json",
+                    repo_id=args.hf_upload_repo,
+                    repo_type="model",
+                )
+            api.upload_file(
+                path_or_fileobj=str(out_dir / f"train_receipt_stage{stage}.json"),
+                path_in_repo=f"stages/stage_{stage}px/train_receipt_stage{stage}.json",
+                repo_id=args.hf_upload_repo,
+                repo_type="model",
+            )
+            print(f"[HF] Banked final {final_st.name} + receipt -> {args.hf_upload_repo}", flush=True)
+
         # Free optimizer memory before raw visual eval + HF AutoModel export
         del opt, grad_sync, phema
         gc.collect()
@@ -1145,29 +1239,17 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             from huggingface_hub import HfApi
             api = HfApi(token=tok_hf)
             api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
-            # Upload stage archive + visual eval sheet + latent stats
-            api.upload_file(
-                path_or_fileobj=str(final_st),
-                path_in_repo=f"stages/stage_{stage}px/{final_st.name}",
-                repo_id=args.hf_upload_repo,
-                repo_type="model",
-            )
-            api.upload_file(
-                path_or_fileobj=str(cache_root / "latent_stats_apache.json"),
-                path_in_repo="latent_stats_apache.json",
-                repo_id=args.hf_upload_repo,
-                repo_type="model",
-            )
-            api.upload_file(
-                path_or_fileobj=str(out_dir / f"train_receipt_stage{stage}.json"),
-                path_in_repo=f"stages/stage_{stage}px/train_receipt_stage{stage}.json",
-                repo_id=args.hf_upload_repo,
-                repo_type="model",
-            )
             if eval_rec.get("sheet_path") and Path(eval_rec["sheet_path"]).is_file():
                 api.upload_file(
                     path_or_fileobj=eval_rec["sheet_path"],
                     path_in_repo=f"stages/stage_{stage}px/sheet_eval_{stage}px_raw.png",
+                    repo_id=args.hf_upload_repo,
+                    repo_type="model",
+                )
+            if (out_dir / f"eval_metrics_{stage}px.json").is_file():
+                api.upload_file(
+                    path_or_fileobj=str(out_dir / f"eval_metrics_{stage}px.json"),
+                    path_in_repo=f"stages/stage_{stage}px/eval_metrics_{stage}px.json",
                     repo_id=args.hf_upload_repo,
                     repo_type="model",
                 )
@@ -1210,6 +1292,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--grad-checkpointing", action="store_true", default=True)
     ap.add_argument("--no-grad-checkpointing", dest="grad_checkpointing", action="store_false")
     ap.add_argument("--no-phema", action="store_true")
+    ap.add_argument("--eval-only", action="store_true", help="Skip caching & training; run raw visual eval + HF export on --resume-ckpt")
     ap.add_argument("--skip-eval", action="store_true")
     ap.add_argument("--upload-hf", action="store_true", default=True)
     ap.add_argument("--no-upload-hf", dest="upload_hf", action="store_false")

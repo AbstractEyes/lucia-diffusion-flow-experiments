@@ -303,3 +303,9 @@ def test_scenedoc_spans_and_ode_eval_path():
     gauges = compute_depth_gauges(pred_spine["depth_inv"][0, 0], u_l2[0, 0])
     assert "r_raw" in gauges and "r_detrend" in gauges
 
+    tile_a = Image.new("RGB", (64, 64), (120, 40, 200))
+    tile_b = Image.new("RGB", (96, 64), (40, 180, 90))
+    sheet = trainer._make_contact_sheet([[(tile_a, "A"), (tile_b, "B")]], title="unit_test_sheet", tile_size=64)
+    assert sheet.size[0] >= 128 and sheet.size[1] >= 64
+
+
