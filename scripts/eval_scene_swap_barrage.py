@@ -635,6 +635,282 @@ def run_sheet_b6_looseness_counterfactual_clash(
     return {"sheet": str(out_p), "wall_s": round(time.monotonic() - t0, 1), "rows": rec_rows}
 
 
+def _build_cam5d(az_deg: float, el_deg: float, dist_factor: float = 1.0) -> List[float]:
+    az_r = math.radians(float(az_deg))
+    el_r = math.radians(float(el_deg))
+    return [math.sin(az_r), math.cos(az_r), math.sin(el_r), math.cos(el_r), float(dist_factor)]
+
+
+def _load_dual_frame_edit_model(mgr: ModelManager) -> Optional[Any]:
+    """Wrap `mgr.dit` in `DualFrameSceneEditDiT` and load strict `edit_organ` weights if present."""
+    if not mgr.meta.get("has_edit_organ", False):
+        return None
+    import safetensors.torch as st_io
+    from lucia_flow_exp.chicken_run.scene_edit import DualFrameSceneEditDiT
+
+    w_path = str(mgr.meta["weights_path"])
+    raw = st_io.load_file(w_path, device="cpu")
+    org_sd = {k[len("edit_organ."):]: v for k, v in raw.items() if k.startswith("edit_organ.")}
+    if not org_sd:
+        return None
+    edit_model = DualFrameSceneEditDiT(mgr.dit, camera_dim=5).to(device=mgr.device, dtype=torch.float32).eval().requires_grad_(False)
+    om, ou = edit_model.edit_organ.load_state_dict(org_sd, strict=True)
+    if om or ou:
+        raise RuntimeError(f"edit_organ load mismatch: missing={om[:5]}, unexpected={ou[:5]}")
+    return edit_model
+
+
+@torch.no_grad()
+def _run_dual_frame_edit(
+    mgr: ModelManager,
+    edit_model: Any,
+    z_src: torch.Tensor,
+    prompt_text: str,
+    *,
+    res: int,
+    steps: int,
+    cfg_text: float = 4.2,
+    cfg_img: float = 1.6,
+    flow_shift: float = 2.5,
+    seed: int = 8100,
+    camera_5d: Optional[Sequence[float]] = None,
+    scenedoc: Optional[str] = None,
+    scene_scale: float = 0.85,
+) -> Image.Image:
+    from lucia_flow_exp.chicken_run.scene_edit import sample_edit_midpoint_ode
+
+    dev = mgr.device
+    cond_dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    cond, cmask, _ = mgr.encode_prompt(prompt_text, ())
+    uncond, umask = mgr.encode_uncond(" ")
+    cond = cond.to(device=dev, dtype=cond_dt)
+    cmask = cmask.to(device=dev, dtype=torch.bool)
+    uncond = uncond.to(device=dev, dtype=cond_dt)
+    umask = umask.to(device=dev, dtype=torch.bool)
+
+    sc_tok = sc_msk = sc_glb = None
+    eff_sc = 0.0
+    if scenedoc and scenedoc.strip() and mgr.dit.scene_encoder is not None:
+        sb, n_s, _ = mgr.encode_scenedoc_bundle(scenedoc)
+        if n_s > 0:
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                sc_enc = mgr.dit.scene_encoder(
+                    sb["section_embs"].to(device=dev, dtype=cond_dt),
+                    sb["role_ids"].to(device=dev),
+                    sb["facet_ids"].to(device=dev),
+                    sb["prov_ids"].to(device=dev),
+                    sb["valid_mask"].to(device=dev),
+                )
+            sc_tok, sc_msk, sc_glb = sc_enc.scene_tokens, sc_enc.scene_mask, sc_enc.scene_global
+            eff_sc = float(scene_scale)
+
+    cam_t = cam_act = None
+    if camera_5d is not None:
+        cam_t = torch.tensor([list(camera_5d)], device=dev, dtype=torch.float32)
+        cam_act = torch.ones((1,), device=dev, dtype=torch.float32)
+
+    z_out = sample_edit_midpoint_ode(
+        edit_model,
+        lat_h=res // 8,
+        lat_w=res // 8,
+        cond=cond,
+        cmask=cmask,
+        uncond=uncond,
+        umask=umask,
+        z_src=z_src.to(device=dev, dtype=torch.float32),
+        scene_cond=sc_tok,
+        scene_mask=sc_msk,
+        scene_global=sc_glb,
+        scene_scale=eff_sc,
+        camera_vec=cam_t,
+        camera_active=cam_act,
+        steps=int(steps),
+        cfg_text=float(cfg_text),
+        cfg_img=float(cfg_img),
+        flow_shift=float(flow_shift),
+        seed=int(seed),
+    )
+    return mgr.vae_decode_latents(z_out)[0]
+
+
+def run_sheet_b7_dual_frame_edit_cures(
+    mgr: ModelManager,
+    edit_model: Any,
+    *,
+    steps: int,
+    out_dir: Path,
+    edit_res: int = 512,
+) -> Dict[str, Any]:
+    """Sheet B7: Native 512px Dual-Frame z_src-Anchored Edits + 5D Camera Controller on Pre-Edit Nightmare Cases!"""
+    t0 = time.monotonic()
+    sh = 2.5 if edit_res <= 512 else 3.1
+
+    # 1. Generate 5 canonical source images at `edit_res` matching B2/B3/B4 nightmare subjects!
+    src_specs = [
+        (
+            "1. B4 Cure — Pier Walk 5D Camera Orbit (Identity Lock)",
+            "Full-body candid photograph of an adult woman wearing a camel trench coat and brown leather boots walking forward along a sunlit coastal wooden pier over turquoise ocean, crisp daylight, front view, facing viewer",
+            7701,
+            [
+                ("Above Right (45,+30)", "Camera edit: <sks> front-right quarter view high-angle shot medium shot | Tags: from above, high angle, three-quarter view", _build_cam5d(45, 30, 1.0), 1.35),
+                ("Right Profile (90,0)", "Camera edit: <sks> right side view eye-level shot medium shot | Tags: from side, profile, right side", _build_cam5d(90, 0, 1.0), 1.35),
+                ("From Behind (180,0)", "Camera edit: <sks> back view eye-level shot medium shot | Tags: from behind, back view", _build_cam5d(180, 0, 1.0), 1.35),
+                ("Front Below (0,-30)", "Camera edit: <sks> front view low-angle shot medium shot | Tags: from below, low angle, front view", _build_cam5d(0, -30, 1.0), 1.35),
+                ("Bird's-Eye (0,+60)", "Camera edit: <sks> front view high-angle shot wide shot | Tags: from above, bird's-eye view, wide shot", _build_cam5d(0, 60, 1.45), 1.35),
+            ],
+        ),
+        (
+            "2. B4 Cure — Anime Silver-Haired Scholar 5D Camera Orbit (Unfreeze!)",
+            "Crisp 2D cel-shaded anime key-visual of a young adult mage scholar with wavy silver hair, amber glasses, and dark navy coat reading an open glowing book in a warm lantern-lit wooden library, front view, facing viewer",
+            7702,
+            [
+                ("Above Right (45,+30)", "Camera edit: <sks> front-right quarter view high-angle shot medium shot | Tags: from above, high angle, anime", _build_cam5d(45, 30, 1.0), 1.35),
+                ("Right Profile (90,0)", "Camera edit: <sks> right side view eye-level shot medium shot | Tags: from side, profile, anime", _build_cam5d(90, 0, 1.0), 1.35),
+                ("From Behind (180,0)", "Camera edit: <sks> back view eye-level shot medium shot | Tags: from behind, back view, anime", _build_cam5d(180, 0, 1.0), 1.35),
+                ("Front Below (0,-30)", "Camera edit: <sks> front view low-angle shot close-up | Tags: from below, low angle, close-up, anime", _build_cam5d(0, -30, 0.65), 1.35),
+                ("Bird's-Eye (0,+60)", "Camera edit: <sks> front view high-angle shot wide shot | Tags: from above, bird's-eye view, wide shot, anime", _build_cam5d(0, 60, 1.45), 1.35),
+            ],
+        ),
+        (
+            "3. B4 Cure — The Pet Bus 5D Camera Orbit (Unfreeze Storybook Vehicle!)",
+            "Whimsical storybook gouache illustration of a bright yellow and coral vintage city bus packed happily with fluffy dogs, cats, teddy bears, and bunnies peeking out every window on a sunlit cobblestone lane, front view",
+            7703,
+            [
+                ("Above Right (45,+30)", "Camera edit: <sks> front-right quarter view high-angle shot medium shot | Tags: from above, high angle", _build_cam5d(45, 30, 1.0), 1.35),
+                ("Right Profile (90,0)", "Camera edit: <sks> right side view eye-level shot medium shot | Tags: from side, profile", _build_cam5d(90, 0, 1.0), 1.35),
+                ("From Behind (180,0)", "Camera edit: <sks> back view eye-level shot medium shot | Tags: from behind, back view", _build_cam5d(180, 0, 1.0), 1.35),
+                ("Front Below (0,-30)", "Camera edit: <sks> front view low-angle shot medium shot | Tags: from below, low angle", _build_cam5d(0, -30, 1.0), 1.35),
+                ("Bird's-Eye (0,+60)", "Camera edit: <sks> front view high-angle shot wide shot | Tags: from above, bird's-eye view, wide shot", _build_cam5d(0, 60, 1.45), 1.35),
+            ],
+        ),
+        (
+            "4. B3 Cure — Editorial Portrait Surgical Attributes, Outfit & Mobility",
+            "Editorial studio portrait photograph of a confident adult woman in her thirties wearing a tailored emerald green wool coat over a cream knit turtleneck, standing calmly in a warm sunlit loft studio",
+            7704,
+            [
+                ("Copper-Red Hair", "Edit: Keep the exact same adult person, face, pose, emerald coat, background, and lighting completely locked. Change ONLY their hair color to vibrant copper-red auburn waves. | Tags: red hair, auburn hair", None, 1.65),
+                ("Round Gold Glasses", "Edit: Keep the exact same adult person, face, hair, emerald coat, pose, background, and lighting completely locked. Add ONLY thin round vintage gold wire-frame eyeglasses cleanly on her nose. | Tags: glasses, round eyewear", None, 1.65),
+                ("Groomed Beard", "Edit: Keep the exact same pose, emerald coat, background, and lighting completely locked. Add ONLY a neatly trimmed short dark beard and mustache on the lower face. | Tags: beard, facial hair", None, 1.65),
+                ("Burgundy Velvet Coat", "Edit: Keep the exact same adult person, face, hair, pose, background, and lighting completely locked. Change ONLY her emerald wool coat into a rich deep burgundy velvet cloak coat. | Tags: red clothes, velvet, burgundy", None, 1.65),
+                ("Hold Coffee Mug (3D)", "Edit: Keep the exact same adult person, face, emerald coat, background, and lighting completely locked. Pose her holding a white ceramic coffee mug naturally in both five-fingered hands at chest height with a warm smile. | Tags: holding cup, coffee mug, smile", None, 1.55),
+            ],
+        ),
+        (
+            "5. B2+B5 Cure — Brass Teapot & Red Apple: Optics, Style & Clean Removal",
+            "Fine-art tabletop still life photograph of an ornate antique vintage brass teapot beside a single glossy red apple on a warm sunlit oak table with soft parlor window bokeh behind",
+            7705,
+            [
+                ("Midnight Rainy Neon", "Edit: Keep the exact same brass teapot, red apple, oak table, and camera framing completely locked. Relight the entire scene into dark rainy midnight blue-hour neon reflections with moody cyan and magenta highlights. | Tags: night, neon lights, rain", None, 1.55),
+                ("2D Cel Anime", "Edit: Keep the exact same brass teapot, red apple, layout, and camera angle completely locked. Render the entire image as a crisp modern theatrical 2D cel-shaded anime illustration with dark ink outlines. | Tags: anime style, cel shading, 2d illustration", None, 1.45),
+                ("Polymer Claymation", "Edit: Keep the exact same brass teapot, red apple, layout, and camera angle completely locked. Render the entire scene as a handcrafted stop-motion 3D polymer claymation miniature diorama with studio macro lighting. | Tags: claymation, miniature, diorama", None, 1.45),
+                ("Pure 35mm Tri-X B&W", "Edit: Keep the exact same brass teapot, apple, oak table, and camera framing completely locked. Render the entire image in pure 100% black-and-white 35mm Tri-X silver-gelatin monochrome film with zero color anywhere. | Tags: monochrome, greyscale, black and white, film grain", None, 1.55),
+                ("Remove Red Apple", "Edit: Keep the exact same brass teapot, oak tabletop, window background, and lighting completely locked. Cleanly remove ONLY the red apple, reconstructing the continuous bare oak wood grain and shadows naturally. | Tags: object removal, clean tabletop", None, 1.70),
+            ],
+        ),
+    ]
+
+    rows_vis: List[Tuple[str, List[Image.Image]]] = []
+    rec_rows: List[Dict[str, Any]] = []
+    for row_lbl, src_p, seed, edits in src_specs:
+        src_im = _run_t2i(mgr, src_p, width=edit_res, height=edit_res, seed=seed, steps=steps, cfg=4.5, shift=sh)
+        z_src = mgr.vae_encode_pil(src_im)
+        preds = [src_im]
+        d_l1s = []
+        for ei, (e_lbl, e_prompt, cam5, c_img) in enumerate(edits):
+            ed_im = _run_dual_frame_edit(
+                mgr, edit_model, z_src, e_prompt,
+                res=edit_res, steps=steps, cfg_text=4.2, cfg_img=c_img, flow_shift=sh,
+                seed=seed + 100 + ei, camera_5d=cam5,
+            )
+            preds.append(ed_im)
+            d_l1s.append(round(_img_l1(src_im, ed_im), 4))
+        rows_vis.append((f"{row_lbl}  (dSrc L1={d_l1s})", preds))
+        rec_rows.append({"row": row_lbl, "edit_labels": [e[0] for e in edits], "l1_vs_src": d_l1s})
+        print(f"  [B7 @ {edit_res}px] {row_lbl}: dSrc={d_l1s}", flush=True)
+
+    sheet = _compose_grid(
+        f"BARRAGE B7 — Native {edit_res}px Dual-Frame z_src-Anchored Edits & 5D Camera Controller (Cure Verification)",
+        ["1. Source (z_src)", "2. Edit 1 / +45,+30", "3. Edit 2 / +90,0", "4. Edit 3 / 180,0", "5. Edit 4 / 0,-30", "6. Edit 5 / 0,+60"],
+        rows_vis, tile_sz=300,
+    )
+    out_p = out_dir / "barrage_B7_dual_frame_edit_cures_512px.png"
+    sheet.save(out_p)
+    return {"sheet": str(out_p), "wall_s": round(time.monotonic() - t0, 1), "res": edit_res, "rows": rec_rows}
+
+
+def run_sheet_b8_zeroshot_768_edit_probe(
+    mgr: ModelManager,
+    edit_model: Any,
+    *,
+    steps: int,
+    out_dir: Path,
+) -> Dict[str, Any]:
+    """Sheet B8: Zero-Shot 768px Dual-Frame Scene Edit Probe (tests 512px-trained edit_organ at 768x768!)."""
+    t0 = time.monotonic()
+    res768 = 768
+    sh = 3.1
+    cases = [
+        (
+            "1. Zero-Shot 768px Portrait Edit (Hair | Burgundy Velvet Coat | Hold Coffee Mug)",
+            "Editorial studio portrait photograph of a confident adult woman in her thirties wearing a tailored emerald green wool coat over a cream knit turtleneck, standing calmly in a warm sunlit loft studio",
+            7801,
+            [
+                ("Edit: Keep the exact same adult person, face, pose, emerald coat, background, and lighting completely locked. Change ONLY her hair color to vibrant copper-red auburn waves. | Tags: red hair", None, 1.65),
+                ("Edit: Keep the exact same adult person, face, hair, pose, background, and lighting completely locked. Change ONLY her emerald wool coat into a rich deep burgundy velvet coat. | Tags: red clothes, velvet", None, 1.65),
+                ("Edit: Keep the exact same adult person, face, emerald coat, background, and lighting completely locked. Pose her holding a white ceramic coffee mug naturally in both hands with a warm smile. | Tags: holding cup, smile", None, 1.55),
+            ],
+        ),
+        (
+            "2. Zero-Shot 768px 5D Camera Orbit (Pier Walk -> Right Profile | From Behind | Bird's-Eye)",
+            "Full-body candid photograph of an adult woman wearing a camel trench coat and brown leather boots walking forward along a sunlit coastal wooden pier over turquoise ocean, crisp daylight, front view",
+            7802,
+            [
+                ("Camera edit: <sks> right side view eye-level shot medium shot | Tags: from side, profile", _build_cam5d(90, 0, 1.0), 1.35),
+                ("Camera edit: <sks> back view eye-level shot medium shot | Tags: from behind, back view", _build_cam5d(180, 0, 1.0), 1.35),
+                ("Camera edit: <sks> front view high-angle shot wide shot | Tags: from above, bird's-eye view", _build_cam5d(0, 60, 1.45), 1.35),
+            ],
+        ),
+        (
+            "3. Zero-Shot 768px Teapot & Apple (Midnight Neon | Pure Tri-X B&W | Remove Apple)",
+            "Fine-art tabletop still life photograph of an ornate antique vintage brass teapot beside a single glossy red apple on a warm sunlit oak table with soft parlor window bokeh behind",
+            7803,
+            [
+                ("Edit: Keep the exact same brass teapot, red apple, table, and framing locked. Relight the entire scene into dark rainy midnight blue-hour neon reflections with cyan and magenta highlights. | Tags: night, neon lights", None, 1.55),
+                ("Edit: Keep the exact same brass teapot, apple, table, and framing locked. Render the entire image in pure 100% monochrome black-and-white 35mm Tri-X silver-gelatin film with zero color anywhere. | Tags: monochrome, black and white", None, 1.55),
+                ("Edit: Keep the exact same brass teapot, oak table, window background, and lighting locked. Cleanly remove ONLY the red apple, reconstructing the continuous bare oak tabletop naturally. | Tags: object removal", None, 1.70),
+            ],
+        ),
+    ]
+
+    rows_vis: List[Tuple[str, List[Image.Image]]] = []
+    rec_rows: List[Dict[str, Any]] = []
+    for row_lbl, src_p, seed, edits in cases:
+        src_im = _run_t2i(mgr, src_p, width=res768, height=res768, seed=seed, steps=steps, cfg=4.5, shift=sh)
+        z_src = mgr.vae_encode_pil(src_im)
+        preds = [src_im]
+        d_l1s = []
+        for ei, (e_prompt, cam5, c_img) in enumerate(edits):
+            ed_im = _run_dual_frame_edit(
+                mgr, edit_model, z_src, e_prompt,
+                res=res768, steps=steps, cfg_text=4.2, cfg_img=c_img, flow_shift=sh,
+                seed=seed + 100 + ei, camera_5d=cam5,
+            )
+            preds.append(ed_im)
+            d_l1s.append(round(_img_l1(src_im, ed_im), 4))
+        rows_vis.append((f"{row_lbl}  (dSrc L1={d_l1s})", preds))
+        rec_rows.append({"row": row_lbl, "l1_vs_src": d_l1s})
+        print(f"  [B8 @ 768px zero-shot] {row_lbl}: dSrc={d_l1s}", flush=True)
+
+    sheet = _compose_grid(
+        "BARRAGE B8 — Zero-Shot 768px Dual-Frame Edit Generalization Probe (512px-trained edit_organ @ 768x768)",
+        ["1. Source 768px (z_src)", "2. Zero-Shot Edit 1", "3. Zero-Shot Edit 2", "4. Zero-Shot Edit 3"],
+        rows_vis, tile_sz=360,
+    )
+    out_p = out_dir / "barrage_B8_zeroshot_768px_edit_probe.png"
+    sheet.save(out_p)
+    return {"sheet": str(out_p), "wall_s": round(time.monotonic() - t0, 1), "res": res768, "rows": rec_rows}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -661,11 +937,13 @@ def main() -> int:
     # 48 GB A40 holds DiT + Lucia 2B + FLUX.2 VAE cleanly with low_vram=False (zero offload lag!)
     mgr = ModelManager(default_spec=args.ckpt_spec, low_vram=False, autocast_dtype="bf16")
     mgr.ensure_dit_loaded()
-    print(f"[BARRAGE] {mgr.status_markdown()}", flush=True)
+    edit_model = _load_dual_frame_edit_model(mgr)
+    print(f"[BARRAGE] {mgr.status_markdown()} | has_edit_organ={edit_model is not None}", flush=True)
 
     metrics: Dict[str, Any] = {
         "ckpt_spec": args.ckpt_spec,
         "audit_tag": args.audit_tag,
+        "has_edit_organ": edit_model is not None,
         "res": res,
         "steps": args.steps,
         "cfg_single": args.cfg_single,
@@ -681,10 +959,15 @@ def main() -> int:
     metrics["sheets"]["B5"] = run_sheet_b5_spatial_drag_depth_occlusion(mgr, res=res, steps=args.steps, cfg=args.cfg_single, shift=shift, out_dir=out_dir)
     metrics["sheets"]["B6"] = run_sheet_b6_looseness_counterfactual_clash(mgr, res=res, steps=args.steps, cfg=args.cfg_single, shift=shift, out_dir=out_dir)
 
+    if edit_model is not None:
+        metrics["sheets"]["B7"] = run_sheet_b7_dual_frame_edit_cures(mgr, edit_model, steps=args.steps, out_dir=out_dir, edit_res=512)
+        metrics["sheets"]["B8"] = run_sheet_b8_zeroshot_768_edit_probe(mgr, edit_model, steps=args.steps, out_dir=out_dir)
+
     metrics["total_wall_sec"] = round(time.monotonic() - t_start, 1)
     m_path = out_dir / "barrage_metrics.json"
     m_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    print(f"\n[BARRAGE DONE] All 6 sheets generated in {metrics['total_wall_sec']:.1f}s -> {out_dir}", flush=True)
+    n_sh = len(metrics["sheets"])
+    print(f"\n[BARRAGE DONE] All {n_sh} sheets generated in {metrics['total_wall_sec']:.1f}s -> {out_dir}", flush=True)
 
     if args.upload_hf:
         tok = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
@@ -698,9 +981,9 @@ def main() -> int:
             repo_id=args.hf_repo,
             repo_type="model",
             operations=ops,
-            commit_message=f"Upload 6-sheet scene-swap & nightmare-fuel stress-test barrage ({args.audit_tag})",
+            commit_message=f"Upload {n_sh}-sheet scene-swap & dual-frame edit barrage ({args.audit_tag})",
         )
-        print(f"[HF] Uploaded all 6 barrage sheets + metrics -> {info.commit_url}", flush=True)
+        print(f"[HF] Uploaded all {n_sh} barrage sheets + metrics -> {info.commit_url}", flush=True)
     return 0
 
 

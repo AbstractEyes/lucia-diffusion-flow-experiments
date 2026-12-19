@@ -1514,7 +1514,13 @@ def load_dit_from_spec(
     dit = build_dit_from_config_dict(cfg)
 
     raw_sd = st.load_file(str(w_path), device="cpu")
-    cleaned = {(k[6:] if k.startswith("model.") else k): v for k, v in raw_sd.items()}
+    has_edit_organ = any(k.startswith("edit_organ.") for k in raw_sd.keys())
+    cleaned = {}
+    for k, v in raw_sd.items():
+        if k.startswith("edit_organ."):
+            continue
+        ck = k[6:] if k.startswith("model.") else (k[4:] if k.startswith("dit.") else k)
+        cleaned[ck] = v
     missing, unexpected = dit.load_state_dict(cleaned, strict=True)
     if missing or unexpected:
         raise RuntimeError(f"Strict state_dict load mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
@@ -1541,6 +1547,7 @@ def load_dit_from_spec(
         "num_heads": int(cfg["num_heads"]),
         "track_name": str(cfg.get("track_name") or ""),
         "has_live_scenedoc": has_live_scenedoc,
+        "has_edit_organ": has_edit_organ,
         "config_path": str(cfg_path),
         "weights_path": str(w_path),
         "spec": parsed.raw_spec,
