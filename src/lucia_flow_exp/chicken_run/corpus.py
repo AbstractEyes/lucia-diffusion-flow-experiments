@@ -68,6 +68,11 @@ APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "pd12m_modern_w2",
     "flickr2k_apache",
     "apply_texture_qwen",
+    "apache_v11_stilllife",
+    "apache_v11_anime_storybook",
+    "apache_v11_hands_anatomy",
+    "apache_v11_diverse_portraits",
+    "relational_edit_v1_apache",
 )
 
 CC_BY_EXTRA_DATASETS: Tuple[str, ...] = (
@@ -105,6 +110,11 @@ SOURCE_TO_INT: Dict[str, int] = {
     "qwen_deepfashion_fused": 14,
     "qwen_synth_characters_fused": 15,
     "sdxl_qwen_phase0": 16,
+    "apache_v11_stilllife": 17,
+    "apache_v11_anime_storybook": 18,
+    "apache_v11_hands_anatomy": 19,
+    "apache_v11_diverse_portraits": 20,
+    "relational_edit_v1_apache": 21,
 }
 INT_TO_SOURCE: Dict[int, str] = {v: k for k, v in SOURCE_TO_INT.items()}
 
@@ -378,6 +388,28 @@ def stage_apache_base_manifest(
         hf_token=hf_token,
         local_jsonl_paths=local_jsonl_paths,
     )
+    # Also merge any local <volume_dir>/<dataset>/rows.jsonl sidecars (e.g., freshly synthesized Track A v1.1 boosters)
+    if local_jsonl_paths is None:
+        extra_local = [
+            Path(volume_dir) / ds / "rows.jsonl"
+            for ds in allowed_datasets
+            if (Path(volume_dir) / ds / "rows.jsonl").is_file()
+        ]
+        if extra_local:
+            by_id: Dict[str, Dict[str, Any]] = {
+                str(r.get("sample_id") or ""): r for r in raw_rows if r.get("sample_id")
+            }
+            for lp in extra_local:
+                with lp.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        r = json.loads(s)
+                        sid = str(r.get("sample_id") or "")
+                        if sid:
+                            by_id[sid] = r
+            raw_rows = [by_id[k] for k in sorted(by_id.keys())]
 
     train_rows: List[Dict[str, Any]] = []
     val_rows: List[Dict[str, Any]] = []

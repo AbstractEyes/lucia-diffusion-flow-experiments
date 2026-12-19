@@ -151,6 +151,37 @@ TARGET_APACHE_WEIGHTS: Dict[str, float] = {
     "openimages_bbox": 0.15,
     "abo_objects": 0.10,
     "fashionpedia_highres": 0.08,
+    # Track A v1.1 surgical pure-Apache boosters (auto-active if present on volume!)
+    "apache_v11_stilllife": 0.06,
+    "apache_v11_anime_storybook": 0.06,
+    "apache_v11_hands_anatomy": 0.05,
+    "apache_v11_diverse_portraits": 0.03,
+    "relational_edit_v1_apache": 0.06,
+}
+
+# Track A v1.1 Surgical Pure-Apache Polish weights (56% targeted weakness boosters + 44% core Apache replay!)
+TARGET_APACHE_V11_POLISH_WEIGHTS: Dict[str, float] = {
+    "apache_v11_stilllife": 0.13,
+    "apache_v11_anime_storybook": 0.13,
+    "apache_v11_hands_anatomy": 0.11,
+    "apache_v11_diverse_portraits": 0.07,
+    "relational_edit_v1_apache": 0.12,
+    # Rebalanced core Apache replay (cuts deepfashion 22% -> 8%, prevents human over-weighting!)
+    "qwen_deepfashion_fused": 0.08,
+    "qwen_synth_characters_fused": 0.05,
+    "sdxl_qwen_phase0": 0.08,
+    "omniedit_humans_w3": 0.06,
+    "omniedit_3d": 0.05,
+    "omniedit_w2": 0.05,
+    "pd12m_modern_w2": 0.04,
+    "pd12m_highres": 0.01,
+    "flickr2k_apache": 0.015,
+    "apply_texture_qwen": 0.005,
+}
+
+WEIGHT_PRESETS: Dict[str, Dict[str, float]] = {
+    "base": TARGET_APACHE_WEIGHTS,
+    "v11_polish": TARGET_APACHE_V11_POLISH_WEIGHTS,
 }
 
 
@@ -374,10 +405,14 @@ def compute_weighted_highres_flow_loss(
 
 # --------------------------------------------------------------------------- Step Schedule & Modality Dropout
 
-def build_step_schedule_weights(store: ApacheMmapBucketStore) -> Tuple[List[Tuple[str, str]], List[float]]:
+def build_step_schedule_weights(
+    store: ApacheMmapBucketStore,
+    weights_preset: str = "base",
+) -> Tuple[List[Tuple[str, str]], List[float]]:
+    w_table = WEIGHT_PRESETS.get(str(weights_preset), TARGET_APACHE_WEIGHTS)
     pairs: List[Tuple[str, str]] = []
     weights: List[float] = []
-    for sname, sw in TARGET_APACHE_WEIGHTS.items():
+    for sname, sw in w_table.items():
         avail = store.available_source_buckets(sname)
         if not avail or sw <= 0.0:
             continue
@@ -399,6 +434,7 @@ def prepare_chicken_microbatch_cpu(
     rng: random.Random,
     *,
     pin_memory: bool = False,
+    modality_curriculum: str = "base",
 ) -> Dict[str, Any]:
     """Assemble homogeneous micro-batch on CPU with full modality dropout (Plain English / SceneDoc / 3D / CFG)."""
     raw = store.sample_batch(bucket_name, source_name, batch_size, rng)
@@ -423,10 +459,14 @@ def prepare_chicken_microbatch_cpu(
         u_emb_trim = F.pad(u_emb_trim, (0, 0, 0, pad))
         u_msk_trim = F.pad(u_msk_trim, (0, pad), value=False)
 
-    # Whole-Piece Step-1 Curriculum:
-    #   - 3D Imprint: 40% bare T2I, 30% loose L2 blobs [0.60..0.85], 20% soft L1 [0.25..0.55], 10% exact L0
-    #   - SceneDoc:   10% pure CFG uncond, 35% plain English ONLY, 20% SceneDoc ONLY (forces standalone
-    #                 5-facet Pentachoron causal authority!), 35% Dual English + SceneDoc (30% facet-only)
+    # Modality Dropout Curricula:
+    #   - base:       10% uncond, 35% Eng ONLY, 20% SceneDoc ONLY, 35% Dual
+    #   - v11_polish: 10% uncond, 30% Eng ONLY, 30% SceneDoc ONLY (1.5x fine-attribute authority!), 30% Dual
+    if str(modality_curriculum) == "v11_polish":
+        t_eng_end, t_sdoc_end = 0.40, 0.70
+    else:
+        t_eng_end, t_sdoc_end = 0.45, 0.65
+
     u_ins, looses, actives, facet_only = [], [], [], []
     for i in range(batch_size):
         r3d = rng.random()
@@ -450,11 +490,11 @@ def prepare_chicken_microbatch_cpu(
             sec_valid[i].zero_()
             act = 0.0
             f_only = False
-        elif rtxt < 0.45:
+        elif rtxt < t_eng_end:
             # Plain English ONLY (exact 0.0 SceneDoc skip so raw English works effortlessly!)
             sec_valid[i].zero_()
             f_only = False
-        elif rtxt < 0.65:
+        elif rtxt < t_sdoc_end:
             # SceneDoc ONLY (primary English dropped -> forces ZeroBorn scene blocks & solidifier wide open!)
             cond[i].copy_(u_emb_trim)
             cmask[i].copy_(u_msk_trim)
@@ -522,10 +562,18 @@ def prepare_chicken_microbatch(
     batch_size: int,
     rng: random.Random,
     device: torch.device,
+    *,
+    modality_curriculum: str = "base",
 ) -> Dict[str, Any]:
     """Assemble homogeneous micro-batch with full modality dropout (Plain English / SceneDoc / 3D / CFG)."""
     cpu_b = prepare_chicken_microbatch_cpu(
-        store, source_name, bucket_name, batch_size, rng, pin_memory=(device.type == "cuda")
+        store,
+        source_name,
+        bucket_name,
+        batch_size,
+        rng,
+        pin_memory=(device.type == "cuda"),
+        modality_curriculum=modality_curriculum,
     )
     return _move_microbatch_to_device(cpu_b, device)
 
@@ -543,6 +591,7 @@ class _MicrobatchPrefetcher:
         *,
         enabled: bool = True,
         lookahead: int = 2,
+        modality_curriculum: str = "base",
     ) -> None:
         self.store = store
         self.plan = list(plan)
@@ -550,6 +599,7 @@ class _MicrobatchPrefetcher:
         self.rng = rng
         self.device = device
         self.enabled = bool(enabled)
+        self.modality_curriculum = str(modality_curriculum)
         self.pin = device.type == "cuda"
         self._idx = 0
         self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
@@ -573,6 +623,7 @@ class _MicrobatchPrefetcher:
             self.batch_size,
             self.rng,
             pin_memory=self.pin,
+            modality_curriculum=self.modality_curriculum,
         )
         self._q.append((src_name, bkt_name, fut))
 
@@ -581,7 +632,13 @@ class _MicrobatchPrefetcher:
             src_name, bkt_name = self.plan[self._idx]
             self._idx += 1
             return src_name, bkt_name, prepare_chicken_microbatch(
-                self.store, src_name, bkt_name, self.batch_size, self.rng, self.device
+                self.store,
+                src_name,
+                bkt_name,
+                self.batch_size,
+                self.rng,
+                self.device,
+                modality_curriculum=self.modality_curriculum,
             )
         src_name, bkt_name, fut = self._q.popleft()
         self._submit_next()
@@ -883,6 +940,8 @@ def run_stage_visual_eval(
     stage: str,
     out_dir: Path,
     device: torch.device,
+    cfg_single: float = 5.0,
+    cfg_dual: float = 5.0,
 ) -> Dict[str, Any]:
     """Generate raw uncensored held-out val + zero-shot Pet Bus flagship showcase sheets (Rank 0 only)."""
     from diffusers import AutoencoderKLFlux2
@@ -1018,42 +1077,42 @@ def run_stage_visual_eval(
         sh_sc_enc = dit.scene_encoder(sh_se, sh_sr, sh_sf, sh_sp, sh_sv)
 
     sh = float(spec_sq.flow_shift)
-    lat_bare = sample_chicken_ode(dit, cond_p, cmask_p, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=7100)
+    lat_bare = sample_chicken_ode(dit, cond_p, cmask_p, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=7100)
     lat_sdoc_only = sample_chicken_ode(
         dit,
         uncond_e.expand(N_ev, -1, -1), uncond_m.expand(N_ev, -1),
         uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=7100,
     )
     lat_sdoc = sample_chicken_ode(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh, seed=7100,
     )
     lat_l2 = sample_chicken_ode(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, undertone=u_l2, cluster_map=cm_l2, looseness=0.72, imprint3d_scale=1.0, shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, undertone=u_l2, cluster_map=cm_l2, looseness=0.72, imprint3d_scale=1.0, cfg=float(cfg_dual), shift=sh, seed=7100,
     )
     lat_l0 = sample_chicken_ode(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, undertone=u_l0, cluster_map=cm_l2, looseness=0.0, imprint3d_scale=1.0, shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, undertone=u_l0, cluster_map=cm_l2, looseness=0.0, imprint3d_scale=1.0, cfg=float(cfg_dual), shift=sh, seed=7100,
     )
 
     # Zero-Shot Flagship Showcase (led by Phil's signature Pet Bus!) — Plain English vs Eng+SceneDoc x 2 seeds
-    sh_bare_a = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9100)
-    sh_bare_b = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9200)
+    sh_bare_a = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=9100)
+    sh_bare_b = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=9200)
     sh_sdoc_a = sample_chicken_ode(
         dit, sh_cond, sh_cmask, uncond_e, uncond_m,
         scene_cond=sh_sc_enc.scene_tokens, scene_mask=sh_sc_enc.scene_mask, scene_global=sh_sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9100,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh, seed=9100,
     )
     sh_sdoc_b = sample_chicken_ode(
         dit, sh_cond, sh_cmask, uncond_e, uncond_m,
         scene_cond=sh_sc_enc.scene_tokens, scene_mask=sh_sc_enc.scene_mask, scene_global=sh_sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, shift=sh, seed=9200,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh, seed=9200,
     )
 
     # Decode via FLUX.2 VAE fp32 + measure Blind RGB 3D Spine on real GT latents!
@@ -1209,6 +1268,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
 
     train_manifest = json.loads((man_dir / f"train_manifest_{stage}.json").read_text(encoding="utf-8"))
     eval_manifest = json.loads((man_dir / f"eval_manifest_{stage}.json").read_text(encoding="utf-8"))
+    upload_stage_dir = (str(getattr(args, "upload_stage_tag", "") or "").strip() or f"stage_{stage}px")
 
     if args.eval_only:
         if rank == 0:
@@ -1222,10 +1282,18 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             print(f"[EVAL-ONLY] Loading weights strictly from {args.resume_ckpt}", flush=True)
             load_resume_weights(dit, args.resume_ckpt, hf_token=tok_hf or None)
             eval_rec = run_stage_visual_eval(
-                dit, eval_manifest, mean_32, std_32, stage=stage, out_dir=out_dir, device=device
+                dit,
+                eval_manifest,
+                mean_32,
+                std_32,
+                stage=stage,
+                out_dir=out_dir,
+                device=device,
+                cfg_single=float(args.eval_cfg_single),
+                cfg_dual=float(args.eval_cfg_dual),
             )
             print(f"[EVAL STAGE {stage} DONE] {json.dumps(eval_rec)}", flush=True)
-            export_dir = out_dir / f"hf_export_stage{stage}"
+            export_dir = out_dir / f"hf_export_{upload_stage_dir}"
             sq_spec = STAGE_BUCKETS[stage][0]
             img_fs = [
                 p for p in (eval_rec.get("showcase_sheet_path"), eval_rec.get("sheet_path"))
@@ -1244,13 +1312,13 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 latent_patch_size=2,
                 latent_mean=_expand_32_to_128(mean_32).tolist(),
                 latent_std=_expand_32_to_128(std_32).tolist(),
-                track_name=f"chicken-run-apache-{args.arch}-stage{stage}px",
+                track_name=f"chicken-run-apache-{args.arch}-{upload_stage_dir}",
                 image_files=img_fs,
                 license_id="apache-2.0",
                 license_name=None,
                 license_note=license_note,
                 datasets=active_datasets,
-                receipt={"codename": "chicken-run-apache", "arch": args.arch, "stage": stage, "resume_ckpt": args.resume_ckpt, "excluded_datasets": excl_ds, **eval_rec},
+                receipt={"codename": "chicken-run-apache", "arch": args.arch, "stage": stage, "upload_stage_dir": upload_stage_dir, "resume_ckpt": args.resume_ckpt, "excluded_datasets": excl_ds, **eval_rec},
             )
             if tok_hf and args.upload_hf:
                 from huggingface_hub import HfApi
@@ -1263,13 +1331,13 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                     if eval_rec.get(key) and Path(eval_rec[key]).is_file():
                         api.upload_file(
                             path_or_fileobj=eval_rec[key],
-                            path_in_repo=f"stages/stage_{stage}px/{fname}",
+                            path_in_repo=f"stages/{upload_stage_dir}/{fname}",
                             repo_id=args.hf_upload_repo,
                             repo_type="model",
                         )
                 api.upload_file(
                     path_or_fileobj=str(out_dir / f"eval_metrics_{stage}px.json"),
-                    path_in_repo=f"stages/stage_{stage}px/eval_metrics_{stage}px.json",
+                    path_in_repo=f"stages/{upload_stage_dir}/eval_metrics_{stage}px.json",
                     repo_id=args.hf_upload_repo,
                     repo_type="model",
                 )
@@ -1336,13 +1404,14 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     grad_sync = FlatFp32GradSync(all_params, device=device, sync_dtype=args.grad_sync_dtype)
     opt = ab.DifferentialMuonAdamOptimizer(groups)
     store = ApacheMmapBucketStore(shards_dir)
-    sched_pairs, sched_weights = build_step_schedule_weights(store)
+    sched_pairs, sched_weights = build_step_schedule_weights(store, weights_preset=args.weights_preset)
 
     eff_batch = micro_batch * grad_accum * world
     if rank == 0:
         print(
-            f"\n=== CHICKEN-RUN-APACHE ({args.arch.upper()} | STAGE {stage}px | {world} GPUs) ===\n"
+            f"\n=== CHICKEN-RUN-APACHE ({args.arch.upper()} | STAGE {stage}px [{upload_stage_dir}] | {world} GPUs) ===\n"
             f"  repo={args.hf_upload_repo} | license={'apache-2.0 (pure)' if not args.allow_cc_by else 'apache-2.0 + cc-by'}\n"
+            f"  weights_preset={args.weights_preset} | modality_curriculum={args.modality_curriculum} | eval_cfg=({args.eval_cfg_single}/{args.eval_cfg_dual})\n"
             f"  excluded_datasets={excl_ds} | active_datasets={len(active_datasets)}\n"
             f"  params={sum(p.numel() for p in all_params):,} ({sum(p.numel() for p in all_params)*2/(1024**3):.2f} GB bf16)\n"
             f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
@@ -1358,7 +1427,10 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     w_3d_t = torch.tensor([0.08], device=device, dtype=torch.float32)
     if rank == 0:
         p_src, p_bkt = sched_pairs[0]
-        pb = prepare_chicken_microbatch(store, p_src, p_bkt, min(4, micro_batch), random.Random(77), device)
+        pb = prepare_chicken_microbatch(
+            store, p_src, p_bkt, min(4, micro_batch), random.Random(77), device,
+            modality_curriculum=args.modality_curriculum,
+        )
         probe_d = {
             "x0": pb["x0"],
             "cond": pb["cond"],
@@ -1399,6 +1471,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         device,
         enabled=(not args.no_prefetch),
         lookahead=2,
+        modality_curriculum=args.modality_curriculum,
     )
 
     hist_vel, hist_grad, hist_l3d = [], [], []
@@ -1431,6 +1504,13 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
                 sp_w = build_edit_spatial_weight_map(batch["edit_bbox"], gh, gw, boost=float(args.edit_boost))
 
+                # Gentle scene_scale calibration jitter in v11_polish prevents Dual Eng+SceneDoc contrast over-shooting
+                sc_scale = (
+                    float(rng_local.uniform(0.68, 1.0))
+                    if (args.modality_curriculum == "v11_polish" and rng_local.random() < 0.50)
+                    else 1.0
+                )
+
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
                     sc_enc = dit.scene_encoder(
                         batch["sec_embs"],
@@ -1447,7 +1527,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                         scene_cond=sc_enc.scene_tokens,
                         scene_valid_mask=sc_enc.scene_mask,
                         scene_global=sc_enc.scene_global,
-                        scene_scale=1.0,
+                        scene_scale=sc_scale,
                         imprint3d_undertone=batch["u_in"],
                         imprint3d_looseness=batch["loose"],
                         imprint3d_active_mask=batch["active"],
@@ -1500,12 +1580,12 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             # Periodic pHEMA g=8 checkpoints -> HF safety net
             if save_every > 0 and (step + 1) % save_every == 0 and (step + 1) < steps:
                 if rank == 0:
-                    ckpt_p = out_dir / f"stage{stage}_step{step+1:06d}_phema_g8.safetensors"
+                    ckpt_p = out_dir / f"{upload_stage_dir}_step{step+1:06d}_phema_g8.safetensors"
                     sd_save = {
                         ("model." + k): (phema.shadows[8.0][k].detach().cpu().contiguous() if (phema is not None and k in phema.shadows[8.0]) else v.detach().cpu().contiguous())
                         for k, v in dit.state_dict().items()
                     }
-                    st.save_file(sd_save, str(ckpt_p), metadata={"format": "pt", "stage": stage, "step": str(step + 1), "arch": args.arch})
+                    st.save_file(sd_save, str(ckpt_p), metadata={"format": "pt", "stage": stage, "upload_stage_dir": upload_stage_dir, "step": str(step + 1), "arch": args.arch})
                     print(f"  [CKPT] Saved {ckpt_p.name} ({ckpt_p.stat().st_size / 1e9:.2f} GB)", flush=True)
                     if tok_hf and args.upload_hf:
                         try:
@@ -1514,7 +1594,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                             api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
                             api.upload_file(
                                 path_or_fileobj=str(ckpt_p),
-                                path_in_repo=f"stages/stage_{stage}px/{ckpt_p.name}",
+                                path_in_repo=f"stages/{upload_stage_dir}/{ckpt_p.name}",
                                 repo_id=args.hf_upload_repo,
                                 repo_type="model",
                             )
@@ -1531,6 +1611,13 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         "codename": "chicken-run-apache",
         "arch": args.arch,
         "stage": stage,
+        "upload_stage_dir": upload_stage_dir,
+        "weights_preset": args.weights_preset,
+        "modality_curriculum": args.modality_curriculum,
+        "x0_weight": x0_w,
+        "grad_weight": grad_w,
+        "eval_cfg_single": float(args.eval_cfg_single),
+        "eval_cfg_dual": float(args.eval_cfg_dual),
         "allow_cc_by": bool(args.allow_cc_by),
         "excluded_datasets": excl_ds,
         "active_datasets": active_datasets,
@@ -1560,14 +1647,15 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 for k, sh_w in phema.shadows[8.0].items():
                     if k in cur_sd:
                         cur_sd[k].copy_(sh_w.to(device=cur_sd[k].device, dtype=cur_sd[k].dtype))
-        final_st = out_dir / f"chicken_run_apache_{args.arch}_stage{stage}_phema_g8.safetensors"
+        final_suffix = f"stage{stage}" if upload_stage_dir == f"stage_{stage}px" else upload_stage_dir
+        final_st = out_dir / f"chicken_run_apache_{args.arch}_{final_suffix}_phema_g8.safetensors"
         st.save_file(
             {("model." + k): v.detach().cpu().contiguous() for k, v in dit.state_dict().items()},
             str(final_st),
-            metadata={"format": "pt", "stage": stage, "step": str(steps), "arch": args.arch, "license": "apache-2.0"},
+            metadata={"format": "pt", "stage": stage, "upload_stage_dir": upload_stage_dir, "step": str(steps), "arch": args.arch, "license": "apache-2.0"},
         )
-        (out_dir / f"train_receipt_stage{stage}.json").write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
-        print(f"[TRAIN STAGE {stage} DONE] {json.dumps(train_rec)}", flush=True)
+        (out_dir / f"train_receipt_{final_suffix}.json").write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
+        print(f"[TRAIN STAGE {stage} ({upload_stage_dir}) DONE] {json.dumps(train_rec)}", flush=True)
 
         # SAFETY FIRST: Upload final pHEMA checkpoint + receipt + latent stats to HF Hub BEFORE running eval!
         if tok_hf and args.upload_hf:
@@ -1576,7 +1664,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             api.create_repo(args.hf_upload_repo, repo_type="model", exist_ok=True)
             api.upload_file(
                 path_or_fileobj=str(final_st),
-                path_in_repo=f"stages/stage_{stage}px/{final_st.name}",
+                path_in_repo=f"stages/{upload_stage_dir}/{final_st.name}",
                 repo_id=args.hf_upload_repo,
                 repo_type="model",
             )
@@ -1588,8 +1676,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                     repo_type="model",
                 )
             api.upload_file(
-                path_or_fileobj=str(out_dir / f"train_receipt_stage{stage}.json"),
-                path_in_repo=f"stages/stage_{stage}px/train_receipt_stage{stage}.json",
+                path_or_fileobj=str(out_dir / f"train_receipt_{final_suffix}.json"),
+                path_in_repo=f"stages/{upload_stage_dir}/train_receipt_{final_suffix}.json",
                 repo_id=args.hf_upload_repo,
                 repo_type="model",
             )
@@ -1604,12 +1692,20 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         eval_rec: Dict[str, Any] = {}
         if not args.skip_eval:
             eval_rec = run_stage_visual_eval(
-                dit, eval_manifest, mean_32, std_32, stage=stage, out_dir=out_dir, device=device
+                dit,
+                eval_manifest,
+                mean_32,
+                std_32,
+                stage=stage,
+                out_dir=out_dir,
+                device=device,
+                cfg_single=float(args.eval_cfg_single),
+                cfg_dual=float(args.eval_cfg_dual),
             )
-            print(f"[EVAL STAGE {stage} DONE] {json.dumps(eval_rec)}", flush=True)
+            print(f"[EVAL STAGE {stage} ({upload_stage_dir}) DONE] {json.dumps(eval_rec)}", flush=True)
 
         # Export clean Apache-2.0 HF AutoModel + upload to AbstractPhil/lucia-diffusion-chicken-run!
-        export_dir = out_dir / f"hf_export_stage{stage}"
+        export_dir = out_dir / f"hf_export_{upload_stage_dir}"
         sq_spec = STAGE_BUCKETS[stage][0]
         img_fs = [
             p for p in (eval_rec.get("showcase_sheet_path"), eval_rec.get("sheet_path"))
@@ -1628,7 +1724,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             latent_patch_size=2,
             latent_mean=_expand_32_to_128(mean_32).tolist(),
             latent_std=_expand_32_to_128(std_32).tolist(),
-            track_name=f"chicken-run-apache-{args.arch}-stage{stage}px",
+            track_name=f"chicken-run-apache-{args.arch}-{upload_stage_dir}",
             image_files=img_fs,
             license_id="apache-2.0",
             license_name=None,
@@ -1647,14 +1743,14 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 if eval_rec.get(key) and Path(eval_rec[key]).is_file():
                     api.upload_file(
                         path_or_fileobj=eval_rec[key],
-                        path_in_repo=f"stages/stage_{stage}px/{fname}",
+                        path_in_repo=f"stages/{upload_stage_dir}/{fname}",
                         repo_id=args.hf_upload_repo,
                         repo_type="model",
                     )
             if (out_dir / f"eval_metrics_{stage}px.json").is_file():
                 api.upload_file(
                     path_or_fileobj=str(out_dir / f"eval_metrics_{stage}px.json"),
-                    path_in_repo=f"stages/stage_{stage}px/eval_metrics_{stage}px.json",
+                    path_in_repo=f"stages/{upload_stage_dir}/eval_metrics_{stage}px.json",
                     repo_id=args.hf_upload_repo,
                     repo_type="model",
                 )
@@ -1679,6 +1775,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--latent-stats-json", default="")
     ap.add_argument("--resume-ckpt", default="", help="Local path or hf_repo::subpath safetensors to continue from")
     ap.add_argument("--hf-upload-repo", default=DEFAULT_HF_REPO)
+    ap.add_argument("--upload-stage-tag", default="", help="Optional HF stages/<tag>/ folder (e.g. stage_768px_v11) so v1.0 stays archived")
+    ap.add_argument("--weights-preset", default="base", choices=sorted(WEIGHT_PRESETS.keys()), help="Domain sampling weight preset ('base' or 'v11_polish')")
+    ap.add_argument("--modality-curriculum", default="base", choices=["base", "v11_polish"], help="Text/SceneDoc dropout schedule ('v11_polish' boosts SceneDoc ONLY 20->30% + scene_scale jitter)")
+    ap.add_argument("--eval-cfg-single", type=float, default=5.0, help="CFG for single-modality eval (Plain English Bare & SceneDoc ONLY)")
+    ap.add_argument("--eval-cfg-dual", type=float, default=5.0, help="CFG for Dual Eng+SceneDoc eval (use ~3.8 in v11_polish to avoid double-CFG contrast frying)")
     ap.add_argument("--allow-cc-by", action="store_true", help="Include CC-BY slices (ONLY for Tier-2 finetune, OFF for pure Apache base!)")
     ap.add_argument(
         "--exclude-datasets",
