@@ -281,7 +281,7 @@ def test_paired_scene_edit_store_roundtrip(tmp_path: Path):
         "latents": torch.randn(N_img, 32, spec.lat_h, spec.lat_w, dtype=torch.float16),
         "u_l0": torch.randn(N_img, 16, spec.lat_h, spec.lat_w, dtype=torch.float16),
         "u_l2": torch.randn(N_img, 16, spec.lat_h, spec.lat_w, dtype=torch.float16),
-        "cm_l2": torch.zeros(N_img, spec.gh * spec.gw, dtype=torch.uint8),
+        "cm_l2": torch.zeros(N_img, spec.gh, spec.gw, dtype=torch.uint8),
     }, cache_dir / "images" / f"{bname}.pt")
 
     torch.save({
@@ -332,6 +332,57 @@ def test_paired_scene_edit_store_roundtrip(tmp_path: Path):
     assert batch["camera_vec"].shape == (4, 5)
     assert batch["sec_embs"].shape == (4, MAX_SCENE_SECTIONS, 2048)
 
+    assert batch["cm_l2"].shape == (4, spec.gh, spec.gw)
+
     # Check prompt formatter on camera & standard edits
     s_cam = format_edit_prompt_text({"is_camera_orbit": True, "plain_english_primary": "front view", "booru_tags_str": "front view, from front"}, 0)
     assert "front view" in s_cam and "from front" in s_cam
+
+
+def test_cm_l2_primitive_blob_fitter_end_to_end_through_scene_blob_bridge():
+    """Regression test: non-square 2D token_cluster_map (gh, gw) must store & pass through SceneBlobBridge cleanly."""
+    from lucia_flow_exp.chicken_run.corpus import MAX_CLUSTERS
+    from lucia_flow_exp.imprint_3d.primitive_blob_fitter import fit_primitive_blobs_from_masks_and_depth
+
+    # Use non-square (lat_h=12, lat_w=16) -> gh=6, gw=8 (mirrors 448x640 aspect mismatch!)
+    lat_h, lat_w = 12, 16
+    gh, gw = lat_h // 2, lat_w // 2
+    d_norm = torch.linspace(0.0, 1.0, lat_h * lat_w).reshape(lat_h, lat_w)
+    bu2, _ = fit_primitive_blobs_from_masks_and_depth(
+        d_norm, None, out_h=lat_h, out_w=lat_w, patch_size=2,
+        max_instances=MAX_CLUSTERS, shape_policy="random", seed=99,
+    )
+    cm_l2_buf = torch.empty((1, gh, gw), dtype=torch.uint8)
+    cm_l2_buf[0].copy_(bu2.token_cluster_map.clamp(0, MAX_CLUSTERS).to(torch.uint8))
+    assert cm_l2_buf.shape == (1, gh, gw)
+
+    dit = _build_tiny_chicken_dit()
+    model = DualFrameSceneEditDiT(dit).eval()
+    B, N = 1, gh * gw
+    x_t = torch.randn(B, N, 128)
+    x_ref = torch.randn(B, N, 128)
+    t = torch.tensor([0.5])
+    cond = torch.randn(B, 4, 64)
+    cmask = torch.ones(B, 4, dtype=torch.bool)
+    sec_embs = torch.randn(B, 3, 64)
+    sec_roles = torch.zeros(B, 3, dtype=torch.long)
+    sec_facets = torch.tensor([[0, 1, 2]], dtype=torch.long)
+    sec_provs = torch.zeros(B, 3, dtype=torch.long)
+    sec_valid = torch.ones(B, 3, dtype=torch.bool)
+    u_in = bu2.undertone.unsqueeze(0).float()
+
+    with torch.no_grad():
+        sc_enc = model.dit.scene_encoder(sec_embs, sec_roles, sec_facets, sec_provs, sec_valid)
+        v_pred, pred_3d = model.forward_edit(
+            x_t, t, gh, gw,
+            x_ref=x_ref,
+            cond=cond, cond_valid_mask=cmask,
+            scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
+            imprint3d_undertone=u_in,
+            imprint3d_token_cluster_map=cm_l2_buf.long(),
+            scene_blob_coop_scale=1.0,
+            return_imprint3d_pred=True,
+        )
+    assert v_pred.shape == (B, N, 128) and torch.isfinite(v_pred).all()
+    assert pred_3d is not None and pred_3d["depth_inv"].shape == (B, 1, lat_h, lat_w)
+

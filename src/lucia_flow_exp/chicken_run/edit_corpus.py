@@ -144,7 +144,7 @@ def build_relational_edit_manifest(
         repo_type="dataset",
         local_dir=str(local_repo_dir),
         allow_patterns=["extractions/relational_edit_v1/*/images/*.webp"],
-        max_workers=16,
+        max_workers=32,
         token=hf_token or None,
     )
 
@@ -367,7 +367,7 @@ def cache_relational_edit_corpus_ddp(
                 lats = torch.empty((n_mine, 32, spec.lat_h, spec.lat_w), dtype=torch.float16)
                 u_l0 = torch.empty((n_mine, 16, spec.lat_h, spec.lat_w), dtype=torch.float16)
                 u_l2 = torch.empty((n_mine, 16, spec.lat_h, spec.lat_w), dtype=torch.float16)
-                cm_l2 = torch.empty((n_mine, spec.gh * spec.gw), dtype=torch.uint8)
+                cm_l2 = torch.empty((n_mine, spec.gh, spec.gw), dtype=torch.uint8)
                 for st_i in range(0, n_mine, bs_img):
                     sub = my_paths[st_i : st_i + bs_img]
                     pils = []
@@ -385,9 +385,10 @@ def cache_relational_edit_corpus_ddp(
                     d_lat = F.interpolate(
                         dpred.float().unsqueeze(1), size=(spec.lat_h, spec.lat_w), mode="bilinear", align_corners=False
                     ).squeeze(1)
-                    d_min = d_lat.amin(dim=(1, 2), keepdim=True)
-                    d_max = d_lat.amax(dim=(1, 2), keepdim=True)
-                    d_norm = ((d_lat - d_min) / (d_max - d_min).clamp_min(1e-5)).cpu()
+                    flat_d = d_lat.reshape(d_lat.shape[0], -1)
+                    lo = torch.quantile(flat_d, 0.02, dim=1, keepdim=True).unsqueeze(-1)
+                    hi = torch.quantile(flat_d, 0.98, dim=1, keepdim=True).unsqueeze(-1)
+                    d_norm = ((d_lat - lo) / (hi - lo).clamp_min(1e-4)).clamp(0.0, 1.0).cpu()
 
                     for bi in range(len(sub)):
                         gi = st_i + bi
@@ -396,9 +397,9 @@ def cache_relational_edit_corpus_ddp(
                             d_norm[bi], None, out_h=spec.lat_h, out_w=spec.lat_w, patch_size=2,
                             max_instances=MAX_CLUSTERS, shape_policy="random", seed=seed + c0 + gi,
                         )
-                        u_l0[gi] = bu0.undertone.to(torch.float16)
-                        u_l2[gi] = bu2.undertone.to(torch.float16)
-                        cm_l2[gi] = bu2.token_cluster_map.clamp(0, 255).to(torch.uint8)
+                        u_l0[gi].copy_(bu0.undertone.to(dtype=torch.float16, device="cpu"))
+                        u_l2[gi].copy_(bu2.undertone.to(dtype=torch.float16, device="cpu"))
+                        cm_l2[gi].copy_(bu2.token_cluster_map.clamp(0, MAX_CLUSTERS).to(dtype=torch.uint8, device="cpu"))
                 torch.save({"paths": my_paths, "latents": lats, "u_l0": u_l0, "u_l2": u_l2, "cm_l2": cm_l2}, part_p)
                 del lats, u_l0, u_l2, cm_l2
 
