@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Interactive Local Gradio Playground for UnifiedFlowDiT (289M) 512 -> 768 Full-Organ Studio.
+"""Interactive Local Gradio Playground for `chicken-run-apache` (706M Option C) & UnifiedFlowDiT Full-Organ Studio.
 
-Wires EVERY permanent organ of UnifiedFlowDiT cleanly for local GPU / CPU execution (kept in sync with
-the live ZeroGPU Space `AbstractPhil/lucia-diffusion-playground`):
-  - UnifiedFlowDiT trunk (16L x 768d, strict fp32 master weights + fp32 `patch_out` readout)
-  - CoreImprint3D + Native Blind RGB 3D SubPredictor Head -> direct layered 16-ch generation
+Upgraded for our clean-room Apache-2.0 `chicken-run-apache` `706M` (`24L x 1024d`, `16h`, `imp_dim=512`)
+native multi-aspect `768px` (+ `1024px` headroom) foundation model from `AbstractPhil/lucia-diffusion-chicken-run`,
+with dynamic HF checkpoint discovery (auto-picking final Stage 768 when published) and optional legacy `C007` (290M)
+side-by-side comparison. Kept 100% inference-aligned with `scripts/train_chicken_run_apache_ddp.py` and the live
+ZeroGPU Space `AbstractPhil/lucia-diffusion-playground`:
+  - UnifiedFlowDiT trunk (`24L x 1024d`, strict fp32 master weights, `bf16` autocast + fp32 `patch_out` & 3D spine)
+  - Live `LuciaSceneDocumentEncoder` + `ZeroBornSceneConditioningBlock` (all 12 even layers) + `AnimaCondBridge.scene_fusers`
+    supporting `Plain English Bare`, `SceneDoc ONLY`, and `Dual: English + SceneDoc`
+  - `CoreImprint3D` + Native Blind RGB 3D SubPredictor Head (`CoreSubPredictor3DHead`) + `SceneBlobBridge` (`1024d <-> 512d`)
   - Unified 6-layer 3D Undertone Composer (per-layer Use/Ignore checkboxes + seeded Noise Capacity)
-  - Full Scene Inference (`LuciaSceneDocumentEncoder` + `ZeroBornSceneConditioningBlock` + `CondBridge.scene_fusers`)
-  - ZeroBornSceneBlobBridge + Simplex Rotary FIND (causal A|B vs B|A swapping with bit-identical text)
+  - Simplex Rotary `FIND` (`12` odd layers, causal `A|B` vs `B|A` swapping with bit-identical text)
   - 3-Stage `introspect` Pipeline (Single-copy `Qwen/Qwen3.5-2B` VLM with O(1) bit-exact Lucia LoRA toggle ->
     `animetimm` / public `WD-EVA02-Large-v3` tagger fusion -> `Lucia 2B v1.2` Helped Look SceneDoc + Prompt)
 
 Strict Engineering Guarantees:
-  - Master `UnifiedFlowDiT` weights and `patch_out` velocity readout remain strictly `fp32` (never quantized).
+  - Master `UnifiedFlowDiT` weights, `patch_out` velocity readout, and `CoreSubPredictor3DHead` stay strictly `fp32`.
+  - Exact `latent_stats_apache.json` / `config.json` normalization, shifted RF sigma schedule, and Midpoint/Heun/Euler ODEs.
   - Zero showcase censoring or redaction (`GENERATION_SAFETY_DOCKET.md` Rule #4).
   - Clean cross-version compatibility across Gradio 4.x, 5.x, and 6.x.
 """
@@ -90,68 +95,9 @@ from lucia_flow_exp.imprint_3d.scene3d import ID_FIRST_BLOB  # noqa: E402
 
 try:
     from lucia_flow_exp.upscale_768.corpus import (  # noqa: E402
-        ALL_BUCKETS,
-        BUCKETS_512,
-        BUCKETS_768,
-        MAX_CLUSTERS,
-        MAX_SEQ_LEN,
-        BucketSpec,
-        _expand_32_to_128,
         build_structured_blob_prompt,
     )
 except ImportError:
-    @dataclass(frozen=True)
-    class BucketSpec:  # type: ignore[no-redef]
-        name: str
-        width: int
-        height: int
-        tier: str
-        flow_shift: float
-
-        @property
-        def lat_h(self) -> int:
-            return self.height // 8
-
-        @property
-        def lat_w(self) -> int:
-            return self.width // 8
-
-        @property
-        def gh(self) -> int:
-            return self.height // 16
-
-        @property
-        def gw(self) -> int:
-            return self.width // 16
-
-        @property
-        def aspect(self) -> float:
-            return float(self.width) / float(self.height)
-
-    BUCKETS_768: Tuple[BucketSpec, ...] = (  # type: ignore[no-redef]
-        BucketSpec("768x768", 768, 768, "768", 3.1),
-        BucketSpec("896x640", 896, 640, "768", 3.1),
-        BucketSpec("640x896", 640, 896, "768", 3.1),
-        BucketSpec("960x576", 960, 576, "768", 3.1),
-        BucketSpec("576x960", 576, 960, "768", 3.1),
-    )
-    BUCKETS_512: Tuple[BucketSpec, ...] = (  # type: ignore[no-redef]
-        BucketSpec("512x512", 512, 512, "512", 2.5),
-        BucketSpec("640x448", 640, 448, "512", 2.5),
-        BucketSpec("448x640", 448, 640, "512", 2.5),
-    )
-    ALL_BUCKETS: Dict[str, BucketSpec] = {b.name: b for b in (*BUCKETS_768, *BUCKETS_512)}  # type: ignore[no-redef]
-    MAX_CLUSTERS = 6  # type: ignore[no-redef]
-    MAX_SEQ_LEN = 128  # type: ignore[no-redef]
-
-    def _expand_32_to_128(v: torch.Tensor) -> torch.Tensor:  # type: ignore[no-redef]
-        v = v.detach().float().reshape(-1)
-        if v.numel() == 128:
-            return v
-        if v.numel() == 32:
-            return v.view(32, 1).expand(32, 4).reshape(128)
-        raise ValueError(f"Expected 32 or 128 latent stats, got {v.numel()}")
-
     def build_structured_blob_prompt(  # type: ignore[no-redef]
         blob_labels: Sequence[Tuple[int, str]],
         *,
@@ -202,11 +148,96 @@ except ImportError:
     gr = None  # type: ignore[assignment]
 
 
-# --------------------------------------------------------------------------- Constants & Presets
+# --------------------------------------------------------------------------- Multi-Stage Bucket Specs (Self-Contained)
 
-DEFAULT_BASE_V2_REPO = "AbstractPhil/unified-flow-dit-c007-scene-blob-coop-v2"
-DEFAULT_OUT_MODEL_REPO = "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1"
-DEFAULT_UPLOAD_REPO = DEFAULT_OUT_MODEL_REPO
+@dataclass(frozen=True)
+class BucketSpec:
+    name: str
+    width: int
+    height: int
+    stage: str
+    flow_shift: float
+
+    @property
+    def lat_h(self) -> int:
+        return self.height // 8
+
+    @property
+    def lat_w(self) -> int:
+        return self.width // 8
+
+    @property
+    def gh(self) -> int:
+        return self.height // 16
+
+    @property
+    def gw(self) -> int:
+        return self.width // 16
+
+    @property
+    def aspect(self) -> float:
+        return float(self.width) / float(self.height)
+
+
+BUCKETS_256: Tuple[BucketSpec, ...] = (
+    BucketSpec("256x256", 256, 256, "256", 1.5),
+    BucketSpec("320x224", 320, 224, "256", 1.5),
+    BucketSpec("224x320", 224, 320, "256", 1.5),
+    BucketSpec("320x192", 320, 192, "256", 1.5),
+    BucketSpec("192x320", 192, 320, "256", 1.5),
+)
+
+BUCKETS_512: Tuple[BucketSpec, ...] = (
+    BucketSpec("512x512", 512, 512, "512", 2.5),
+    BucketSpec("640x448", 640, 448, "512", 2.5),
+    BucketSpec("448x640", 448, 640, "512", 2.5),
+    BucketSpec("640x384", 640, 384, "512", 2.5),
+    BucketSpec("384x640", 384, 640, "512", 2.5),
+)
+
+BUCKETS_768: Tuple[BucketSpec, ...] = (
+    BucketSpec("768x768", 768, 768, "768", 3.1),
+    BucketSpec("896x640", 896, 640, "768", 3.1),
+    BucketSpec("640x896", 640, 896, "768", 3.1),
+    BucketSpec("960x576", 960, 576, "768", 3.1),
+    BucketSpec("576x960", 576, 960, "768", 3.1),
+)
+
+BUCKETS_1024: Tuple[BucketSpec, ...] = (
+    BucketSpec("1024x1024", 1024, 1024, "1024", 3.5),
+    BucketSpec("1152x896", 1152, 896, "1024", 3.5),
+    BucketSpec("896x1152", 896, 1152, "1024", 3.5),
+    BucketSpec("1280x768", 1280, 768, "1024", 3.5),
+    BucketSpec("768x1280", 768, 1280, "1024", 3.5),
+)
+
+ALL_BUCKETS: Dict[str, BucketSpec] = {
+    b.name: b for pool in (BUCKETS_768, BUCKETS_1024, BUCKETS_512, BUCKETS_256) for b in pool
+}
+
+MAX_CLUSTERS = 6
+MAX_SEQ_LEN = 128
+MAX_SCENE_SECTIONS = 24
+MAX_DOC_TOKENS = 640
+
+
+def _expand_32_to_128(v: torch.Tensor) -> torch.Tensor:
+    v = v.detach().float().reshape(-1)
+    if v.numel() == 128:
+        return v.contiguous()
+    if v.numel() == 32:
+        return v.view(32, 1).expand(32, 4).reshape(128).contiguous()
+    raise ValueError(f"Expected 32 or 128 latent stats, got {v.numel()}")
+
+
+# --------------------------------------------------------------------------- Constants, Dynamic Checkpoints & Presets
+
+DEFAULT_CHICKEN_RUN_REPO = "AbstractPhil/lucia-diffusion-chicken-run"
+DEFAULT_OUT_MODEL_REPO = DEFAULT_CHICKEN_RUN_REPO
+LEGACY_C007_768_REPO = "AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1"
+LEGACY_C007_512_REPO = "AbstractPhil/unified-flow-dit-c007-scene-blob-coop-v2"
+DEFAULT_BASE_V2_REPO = LEGACY_C007_512_REPO
+DEFAULT_UPLOAD_REPO = DEFAULT_CHICKEN_RUN_REPO
 DEFAULT_UPLOAD_PREFIX = ""
 
 DEFAULT_VAE_ID = "black-forest-labs/FLUX.2-klein-4B"
@@ -216,65 +247,256 @@ DEFAULT_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 
 CUSTOM_PRESET_LABEL = "Custom Local / HF Path"
 
-CHECKPOINT_PRESETS: Dict[str, str] = {
-    "768px Upscale — Step 9,000 (pHEMA g=8)": (
-        f"{DEFAULT_OUT_MODEL_REPO}::checkpoints/ckpt_step009000_phema_g8.safetensors"
+_STAGE_FINAL_RE = re.compile(
+    r"^stages/stage_(\d+)px/chicken_run_apache_([A-Za-z0-9]+)_stage(\d+)_phema_g(\d+)\.safetensors$"
+)
+_STAGE_STEP_RE = re.compile(
+    r"^stages/stage_(\d+)px/stage(\d+)_step(\d+)_phema_g(\d+)\.safetensors$"
+)
+
+FALLBACK_CHICKEN_RUN_FILES: Tuple[str, ...] = (
+    "model.safetensors",
+    "stages/stage_768px/stage768_step006750_phema_g8.safetensors",
+    "stages/stage_768px/stage768_step004500_phema_g8.safetensors",
+    "stages/stage_768px/stage768_step002250_phema_g8.safetensors",
+    "stages/stage_512px/chicken_run_apache_706m_stage512_phema_g8.safetensors",
+    "stages/stage_256px/chicken_run_apache_706m_stage256_phema_g8.safetensors",
+)
+
+LEGACY_CHECKPOINT_PRESETS: Dict[str, str] = {
+    "Legacy C007 (290M) — 768px Upscale Step 9,000 (pHEMA g=8)": (
+        f"{LEGACY_C007_768_REPO}::checkpoints/ckpt_step009000_phema_g8.safetensors"
     ),
-    "768px Upscale — Step 6,000 (pHEMA g=8)": (
-        f"{DEFAULT_OUT_MODEL_REPO}::checkpoints/ckpt_step006000_phema_g8.safetensors"
-    ),
-    "768px Upscale — Step 3,000 (pHEMA g=8)": (
-        f"{DEFAULT_OUT_MODEL_REPO}::checkpoints/ckpt_step003000_phema_g8.safetensors"
-    ),
-    "512px Baseline — Scene-Blob Coop V2": DEFAULT_BASE_V2_REPO,
-    CUSTOM_PRESET_LABEL: "",
+    "Legacy C007 (290M) — 512px Scene-Blob Coop V2": LEGACY_C007_512_REPO,
 }
 
-DEFAULT_PRESET_NAME = "768px Upscale — Step 9,000 (pHEMA g=8)"
+
+def discover_chicken_run_checkpoints(
+    repo_id: str = DEFAULT_CHICKEN_RUN_REPO,
+    *,
+    repo_files: Optional[Sequence[str]] = None,
+    hf_token: Optional[str] = None,
+    include_legacy: bool = True,
+    include_custom: bool = True,
+    include_intermediate_older_stages: bool = False,
+) -> Dict[str, str]:
+    """Discover & rank checkpoints in `AbstractPhil/lucia-diffusion-chicken-run`.
+
+    Priority order (highest first):
+      1. Stage 1024px (FINAL -> descending steps)
+      2. Stage 768px  (FINAL `chicken_run_apache_706m_stage768_phema_g8.safetensors` -> descending steps)
+      3. Stage 512px  (FINAL -> optional descending steps)
+      4. Stage 256px  (FINAL -> optional descending steps)
+      5. Root AutoModel `model.safetensors`
+      6. Optional Legacy C007 (290M) checkpoints for side-by-side comparison
+      7. Custom Local / HF Path
+    """
+    files: List[str]
+    if repo_files is not None:
+        files = [str(f) for f in repo_files]
+    else:
+        try:
+            from huggingface_hub import HfApi
+
+            tok = _resolve_hf_token(hf_token)
+            files = list(HfApi(token=tok).list_repo_files(repo_id, repo_type="model"))
+        except Exception:
+            files = list(FALLBACK_CHICKEN_RUN_FILES)
+
+    staged: List[Tuple[Tuple[int, int, int, int], str, str]] = []
+    has_root_model = False
+    for path in files:
+        if path == "model.safetensors":
+            has_root_model = True
+            continue
+        m_fin = _STAGE_FINAL_RE.match(path)
+        if m_fin:
+            res = int(m_fin.group(1))
+            arch = m_fin.group(2).upper()
+            gamma = int(m_fin.group(4))
+            label = f"chicken-run-apache {arch} — Stage {res}px FINAL (pHEMA g={gamma})"
+            staged.append(((res, 1, 10**9, gamma), label, f"{repo_id}::{path}"))
+            continue
+        m_step = _STAGE_STEP_RE.match(path)
+        if m_step:
+            res = int(m_step.group(1))
+            step = int(m_step.group(3))
+            gamma = int(m_step.group(4))
+            label = f"chicken-run-apache 706M — Stage {res}px Step {step:,} (pHEMA g={gamma})"
+            staged.append(((res, 0, step, gamma), label, f"{repo_id}::{path}"))
+
+    staged.sort(key=lambda item: item[0], reverse=True)
+    max_stage = max((item[0][0] for item in staged), default=0)
+
+    presets: Dict[str, str] = {}
+    for (res, is_final, _step, _g), label, spec in staged:
+        if not include_intermediate_older_stages and (not is_final) and res < max_stage:
+            continue
+        presets[label] = spec
+
+    if has_root_model:
+        presets["chicken-run-apache 706M — Published Root AutoModel (model.safetensors)"] = repo_id
+
+    if not presets:
+        presets["chicken-run-apache 706M — Stage 768px Step 6,750 (pHEMA g=8)"] = (
+            f"{repo_id}::stages/stage_768px/stage768_step006750_phema_g8.safetensors"
+        )
+
+    if include_legacy:
+        presets.update(LEGACY_CHECKPOINT_PRESETS)
+    if include_custom:
+        presets[CUSTOM_PRESET_LABEL] = ""
+    return presets
+
+
+# Default offline-safe static presets (auto-refreshed live at runtime via `discover_chicken_run_checkpoints`)
+CHECKPOINT_PRESETS: Dict[str, str] = discover_chicken_run_checkpoints(
+    DEFAULT_CHICKEN_RUN_REPO,
+    repo_files=FALLBACK_CHICKEN_RUN_FILES,
+    include_legacy=True,
+    include_custom=True,
+)
+DEFAULT_PRESET_NAME = next(iter(CHECKPOINT_PRESETS.keys()))
 DEFAULT_CHECKPOINT_SPEC = CHECKPOINT_PRESETS[DEFAULT_PRESET_NAME]
 
 RESOLUTION_PRESETS: Dict[str, Optional[Tuple[int, int]]] = {
-    "896x640 (7:5)": (896, 640),
-    "640x896 (5:7)": (640, 896),
-    "960x576 (5:3)": (960, 576),
-    "576x960 (3:5)": (576, 960),
-    "768x768 (1:1)": (768, 768),
-    "512x512 (1:1)": (512, 512),
-    "640x448 (10:7)": (640, 448),
-    "448x640 (7:10)": (448, 640),
+    "768x768 (1:1 — Stage 768)": (768, 768),
+    "896x640 (7:5 — Stage 768)": (896, 640),
+    "640x896 (5:7 — Stage 768)": (640, 896),
+    "960x576 (5:3 — Stage 768)": (960, 576),
+    "576x960 (3:5 — Stage 768)": (576, 960),
+    "1024x1024 (1:1 — Exp 1024px)": (1024, 1024),
+    "1152x896 (9:7 — Exp 1024px)": (1152, 896),
+    "896x1152 (7:9 — Exp 1024px)": (896, 1152),
+    "512x512 (1:1 — Stage 512)": (512, 512),
+    "640x448 (10:7 — Stage 512)": (640, 448),
+    "448x640 (7:10 — Stage 512)": (448, 640),
+    "256x256 (1:1 — Stage 256)": (256, 256),
     "Custom": None,
 }
 
-DEFAULT_RESOLUTION_PRESET = "896x640 (7:5)"
-DEFAULT_WIDTH = 896
-DEFAULT_HEIGHT = 640
+DEFAULT_RESOLUTION_PRESET = "768x768 (1:1 — Stage 768)"
+DEFAULT_WIDTH = 768
+DEFAULT_HEIGHT = 768
 
-PROMPT_PRESETS: Dict[str, str] = {
-    "Adult Portrait": (
-        "close-up natural portrait of a smiling woman in her thirties with wavy chestnut hair and freckles, "
-        "wearing a knitted olive sweater, soft window daylight, shallow depth of field, warm wooden studio background"
-    ),
-    "Still Life": (
-        "crisp studio photograph of a glossy red apple beside an ornate vintage brass teapot and a white "
-        "ceramic cup on a weathered oak table, warm golden afternoon side light, natural shadows"
-    ),
-    "Coastal Landscape": (
-        "wide landscape photograph of rugged basalt sea cliffs overlooking turquoise ocean waves crashing on "
-        "white sand at golden hour, warm glowing clouds across a pastel sky"
-    ),
-    "Architecture": (
-        "architectural photograph of a minimalist sunlit courtyard with warm travertine stone walls, arched "
-        "concrete colonnade, still reflecting pool, crisp geometric afternoon shadows"
-    ),
-    "Liminal Mall": (
-        "wide atmospheric photograph of an empty vintage shopping mall atrium at dusk, checkered terrazzo floor "
-        "reflecting soft teal fluorescent skylights, potted palms in geometric planters"
-    ),
-    "Neon Alleyway": (
-        "vertical street photograph of a rain-slicked Tokyo alleyway at night, glowing warm amber paper lanterns "
-        "and blue neon signs reflecting in puddles on dark cobblestone"
-    ),
-}
+COND_MODES: Tuple[str, ...] = (
+    "Dual: English + SceneDoc",
+    "Plain English Bare",
+    "SceneDoc ONLY",
+)
+DEFAULT_COND_MODE = COND_MODES[0]
+
+# Exact 1-click Flagship Showcase Presets matching `FLAGSHIP_SHOWCASE_PROMPTS` in `train_chicken_run_apache_ddp.py`!
+FLAGSHIP_SHOWCASE_PROMPTS: Tuple[Dict[str, str], ...] = (
+    {
+        "tag": "pet_bus",
+        "label": "The Pet Bus (Storybook)",
+        "prompt": (
+            "A whimsical storybook illustration of a cheerful bright yellow and coral-red vintage city bus "
+            "packed happily with adorable fluffy dogs, smiling cats, little teddy bears, and floppy-eared bunnies "
+            "peeking and waving out every window, parked along a sunlit flower-lined lane under crisp blue skies."
+        ),
+        "doc_text": (
+            "see: cheerful yellow and coral-red vintage city bus filled with dogs, cats, teddy bears, and bunnies peeking from windows\n"
+            "form: glossy rounded bus bodywork with bright open windows, expressive fluffy animal faces and paws waving\n"
+            "place: three-quarter front view centered on a flower-lined cobblestone lane with soft green trees behind\n"
+            "light: bright cheerful morning sunlight casting crisp clean shadows across the pavement\n"
+            "colour: vibrant golden yellow, warm coral red, lush emerald foliage, clear cerulean sky\n"
+            "mood: joyful, charming, heartwarming storybook adventure\n"
+            "check: distinct adorable dogs, cats, bears, and bunnies visible across multiple bus windows"
+        ),
+    },
+    {
+        "tag": "editorial_portrait",
+        "label": "Editorial Adult Portrait",
+        "prompt": (
+            "An editorial studio portrait photograph of a confident adult woman in her thirties wearing a tailored "
+            "emerald wool coat over a cream turtleneck, relaxed natural hands resting on a wooden chair back, "
+            "warm sunlit loft studio with crisp skin texture and catchlights in her eyes."
+        ),
+        "doc_text": (
+            "see: adult woman in her thirties wearing a tailored emerald wool coat over a cream knit turtleneck\n"
+            "form: natural anatomical proportions, crisp facial features, relaxed five-fingered hands resting on a walnut chair back\n"
+            "place: medium portrait slightly off-center in a sunlit loft studio with textured plaster wall behind\n"
+            "light: soft golden key light from tall side window, gentle fill, shallow 85mm f/2.0 depth of field\n"
+            "colour: deep emerald wool, warm ivory knit, natural skin tones, soft honey sunlight\n"
+            "mood: poised, authentic, quiet editorial confidence\n"
+            "check: two natural arms and clean five-fingered hands with sharp eye catchlights"
+        ),
+    },
+    {
+        "tag": "brutalist_courtyard",
+        "label": "Brutalist Courtyard",
+        "prompt": (
+            "Architectural photography of a sunlit brutalist concrete museum courtyard with crisp geometric arches, "
+            "a still dark reflecting pool mirroring the sky, and a single olive tree casting sharp diagonal shadows."
+        ),
+        "doc_text": (
+            "see: raw board-formed concrete museum courtyard with bold geometric arches, dark reflecting pool, and single olive tree\n"
+            "form: razor-straight architectural verticals, repeating semi-circular arches, glassy rectangular water basin\n"
+            "place: symmetrical wide-angle architectural view framing the central pool leading toward the colonnade\n"
+            "light: late afternoon raking sunlight creating sharp diagonal shadows and luminous warm highlights\n"
+            "colour: warm pale limestone grey, slate water reflection, silver-green olive foliage, cobalt sky\n"
+            "mood: serene, monumental, quiet architectural contemplation\n"
+            "check: crisp straight perspectives, clean mirror reflection in the pool, single olive tree"
+        ),
+    },
+    {
+        "tag": "ceramic_still_life",
+        "label": "Ceramic Teapot Still Life",
+        "prompt": (
+            "A fine-art tabletop still life photograph of a handmade speckled indigo ceramic teapot, two matching cups, "
+            "and sliced blood oranges arranged on a weathered walnut table beside a sunlit linen curtain."
+        ),
+        "doc_text": (
+            "see: handmade speckled indigo ceramic teapot, two matching cups, and sliced blood oranges on a dark walnut table\n"
+            "form: rounded hand-thrown stoneware curves, glistening segmented citrus slices, soft woven linen curtain folds\n"
+            "place: tabletop rule-of-thirds arrangement centered on weathered wood planks with airy window curtain on the left\n"
+            "light: warm diffused window light grazing across the glaze with crisp specular highlights\n"
+            "colour: deep speckled indigo blue, ruby blood-orange flesh, rich dark walnut brown, ivory linen\n"
+            "mood: cozy, tactile, peaceful afternoon calm\n"
+            "check: intact teapot spout and handle, two matching teacups, vibrant cut blood oranges"
+        ),
+    },
+    {
+        "tag": "anime_library",
+        "label": "Anime Lantern Library",
+        "prompt": (
+            "A high-detail anime illustration of a young adult mage scholar with silver braided hair and amber glasses "
+            "reading an open glowing brass-bound grimoire inside a towering wooden library lit by floating warm lanterns."
+        ),
+        "doc_text": (
+            "see: silver-haired adult anime scholar wearing amber round glasses and navy cloak reading an open glowing grimoire\n"
+            "form: crisp anime linework, long silver braid, ornate brass-bound pages, towering arched bookshelves\n"
+            "place: medium three-quarter shot seated at a carved mahogany desk with spiraling library balconies behind\n"
+            "light: warm golden lantern glow illuminating her face against cool twilight indigo shadows\n"
+            "colour: luminous amber gold, silver hair, deep navy velvet, rich mahogany wood\n"
+            "mood: wondrous, studious, enchanting fantasy warmth\n"
+            "check: clean expressive anime eyes behind round glasses, floating warm lanterns, crisp open book"
+        ),
+    },
+    {
+        "tag": "coastal_lighthouse",
+        "label": "Golden-Hour Lighthouse",
+        "prompt": (
+            "A dramatic landscape photograph of a whitewashed stone coastal lighthouse perched on rugged basalt cliffs "
+            "above turquoise crashing ocean waves during golden sunset with glowing cumulus clouds."
+        ),
+        "doc_text": (
+            "see: whitewashed stone lighthouse with crimson lantern dome standing on dark basalt sea cliffs above crashing waves\n"
+            "form: cylindrical masonry tower, jagged dark volcanic cliffs, swirling white ocean foam below\n"
+            "place: dramatic wide coastal panorama with the lighthouse anchored on the right headland overlooking the sea\n"
+            "light: glowing amber sunset grazing the cliff edges and clouds with deep cool shadows in the wave troughs\n"
+            "colour: warm sunset gold, whitewashed stone, crimson dome, turquoise and deep teal ocean surf\n"
+            "mood: majestic, windswept, cinematic coastal awe\n"
+            "check: upright crisp lighthouse tower on rugged cliff edge above natural breaking surf"
+        ),
+    },
+)
+
+PROMPT_PRESETS: Dict[str, str] = {item["label"]: item["prompt"] for item in FLAGSHIP_SHOWCASE_PROMPTS}
+SCENEDOC_PRESETS: Dict[str, str] = {item["label"]: item["doc_text"] for item in FLAGSHIP_SHOWCASE_PROMPTS}
+DEFAULT_SHOWCASE_LABEL = FLAGSHIP_SHOWCASE_PROMPTS[0]["label"]
 
 OPTICS_PRESETS: Dict[str, str] = {
     "Warm Golden Sun": "bright golden afternoon window sunlight, warm amber glow, vivid rich colors",
@@ -295,6 +517,12 @@ DEPTH_SOURCES: Tuple[str, ...] = (
     "Native Blind 3D Spine (UnifiedFlowDiT)",
     "Depth-Anything-V2",
 )
+
+SAMPLER_CHOICES: List[Tuple[str, str]] = [
+    ("Midpoint (2nd-order, training parity)", "midpoint"),
+    ("Heun (2nd-order trapezoidal)", "heun"),
+    ("Euler (1st-order, fast)", "euler"),
+]
 
 WD_FALLBACK_TAGGER_REPO = "SmilingWolf/wd-eva02-large-tagger-v3"
 TAGGER_CHOICES: Tuple[str, ...] = (
@@ -435,9 +663,11 @@ def parse_checkpoint_spec(spec: str, *, base_repo: str = DEFAULT_OUT_MODEL_REPO)
         file_part = file_part.strip().lstrip("/")
         if not repo_part or not file_part:
             raise ValueError(f"Invalid `repo_id::path_in_repo` checkpoint spec: {spec!r}")
+        # Prefer `repo_part`'s own config.json (so switching between 706M chicken-run and 290M C007 is seamless!),
+        # with automatic fallback to `base_repo` inside `load_dit_from_spec` if `repo_part` has no config.json.
         return CheckpointSpec(
             kind="hf_subpath",
-            config_source=base,
+            config_source=repo_part,
             weights_source=f"{repo_part}::{file_part}",
             repo_id=repo_part,
             filename=file_part,
@@ -492,15 +722,27 @@ def _safe_dim(val: Any, fallback: int) -> float:
         return float(fallback)
 
 
-def snap_resolution(width: Any, height: Any, *, min_size: int = 256, max_size: int = 1024, step: int = 16) -> Tuple[int, int]:
+def snap_resolution(width: Any, height: Any, *, min_size: int = 256, max_size: int = 1280, step: int = 16) -> Tuple[int, int]:
     w = max(int(min_size), min(int(max_size), int(round(_safe_dim(width, DEFAULT_WIDTH) / step)) * step))
     h = max(int(min_size), min(int(max_size), int(round(_safe_dim(height, DEFAULT_HEIGHT) / step)) * step))
     return w, h
 
 
 def resolve_flow_shift(width: Any, height: Any, shift: float, auto_shift: bool = True) -> float:
+    """Exact 4-stage resolution-aware flow shift matching `chicken_run/corpus.py`:
+    1.5 @ 256px | 2.5 @ 512px | 3.1 @ 768px | 3.5 @ 1024px.
+    """
+    if not auto_shift:
+        return float(shift)
     w, h = snap_resolution(width, height)
-    return (3.1 if (int(w) * int(h) >= 500_000) else 2.5) if auto_shift else float(shift)
+    area = int(w) * int(h)
+    if area >= 900_000:
+        return 3.5
+    if area >= 480_000:
+        return 3.1
+    if area >= 150_000:
+        return 2.5
+    return 1.5
 
 
 def resolve_resolution_from_preset(preset: str, custom_w: Any, custom_h: Any) -> Tuple[int, int]:
@@ -932,14 +1174,14 @@ def attach_toggleable_lora_hooks(
 def norm_latents(z: torch.Tensor, mean_128: torch.Tensor, std_128: torch.Tensor) -> torch.Tensor:
     ch = int(z.shape[1])
     m = mean_128.view(-1, 4)[:ch, 0].to(device=z.device, dtype=z.dtype).view(1, ch, 1, 1)
-    s = std_128.view(-1, 4)[:ch, 0].clamp_min(1e-5).to(device=z.device, dtype=z.dtype).view(1, ch, 1, 1)
+    s = std_128.view(-1, 4)[:ch, 0].clamp_min(1e-4).to(device=z.device, dtype=z.dtype).view(1, ch, 1, 1)
     return (z - m) / s
 
 
 def denorm_latents(z: torch.Tensor, mean_128: torch.Tensor, std_128: torch.Tensor) -> torch.Tensor:
     ch = int(z.shape[1])
     m = mean_128.view(-1, 4)[:ch, 0].to(device=z.device, dtype=z.dtype).view(1, ch, 1, 1)
-    s = std_128.view(-1, 4)[:ch, 0].clamp_min(1e-5).to(device=z.device, dtype=z.dtype).view(1, ch, 1, 1)
+    s = std_128.view(-1, 4)[:ch, 0].clamp_min(1e-4).to(device=z.device, dtype=z.dtype).view(1, ch, 1, 1)
     return z * s + m
 
 
@@ -1117,40 +1359,8 @@ def _resolve_hf_token(explicit_token: Optional[str] = None) -> Optional[str]:
     return tok or None
 
 
-def load_dit_from_spec(
-    spec: CheckpointSpec | str,
-    device: torch.device,
-    *,
-    base_repo: str = DEFAULT_OUT_MODEL_REPO,
-    hf_token: Optional[str] = None,
-) -> Tuple[UnifiedFlowDiT, torch.Tensor, torch.Tensor, Dict[str, Any]]:
-    """Load `UnifiedFlowDiT` in strict `fp32` master precision from any local/HF specifier."""
-    parsed = spec if isinstance(spec, CheckpointSpec) else parse_checkpoint_spec(spec, base_repo=base_repo)
-    tok = _resolve_hf_token(hf_token)
-
-    cfg_dir = Path(parsed.config_source)
-    if cfg_dir.is_dir():
-        cfg_path = cfg_dir / "config.json"
-        if not cfg_path.is_file():
-            raise FileNotFoundError(f"Missing config.json in local directory: {cfg_dir}")
-    else:
-        from huggingface_hub import hf_hub_download
-
-        cfg_path = Path(hf_hub_download(parsed.config_source, "config.json", token=tok))
-
-    if parsed.kind in ("local_safetensors", "local_dir"):
-        w_path = Path(parsed.weights_source)
-        if not w_path.is_file():
-            raise FileNotFoundError(f"Checkpoint weights not found: {w_path}")
-    elif parsed.kind in ("hf_subpath", "hf_repo"):
-        from huggingface_hub import hf_hub_download
-
-        assert parsed.repo_id and parsed.filename
-        w_path = Path(hf_hub_download(parsed.repo_id, parsed.filename, token=tok))
-    else:
-        raise ValueError(f"Unsupported checkpoint spec kind: {parsed.kind!r}")
-
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+def build_dit_from_config_dict(cfg: Dict[str, Any]) -> UnifiedFlowDiT:
+    """Instantiate `UnifiedFlowDiT` + all permanent organs directly from a HF `config.json` dict."""
     dit_cfg = UnifiedFlowDiTConfig(
         patch_dim=int(cfg["patch_dim"]),
         hidden_dim=int(cfg["hidden_dim"]),
@@ -1170,6 +1380,13 @@ def load_dit_from_spec(
     )
     dit = UnifiedFlowDiT(dit_cfg)
 
+    if cfg.get("attached_scene_conditioner"):
+        sc = cfg["attached_scene_conditioner"]
+        dit.attach_scene_conditioner(
+            scene_dim=int(sc["scene_dim"]),
+            layer_indices=sc.get("layer_indices"),
+            num_heads=sc.get("num_heads"),
+        )
     if cfg.get("attached_scene_encoder"):
         se = cfg["attached_scene_encoder"]
         se_fields = set(LuciaSceneDocumentEncoderConfig.__dataclass_fields__.keys())
@@ -1189,11 +1406,94 @@ def load_dit_from_spec(
     if cfg.get("attached_imprint3d"):
         i3d = cfg["attached_imprint3d"]
         i3d_fields = set(CoreImprint3DConfig.__dataclass_fields__.keys())
-        dit.attach_imprint3d(CoreImprint3DConfig(**{k: v for k, v in i3d.items() if k in i3d_fields}), dtype=torch.float32)
+        dit.attach_imprint3d(
+            CoreImprint3DConfig(**{k: v for k, v in i3d.items() if k in i3d_fields}),
+            dtype=torch.float32,
+        )
     if cfg.get("attached_scene_blob_bridge"):
         sbb = cfg["attached_scene_blob_bridge"]
         sbb_fields = set(SceneBlobBridgeConfig.__dataclass_fields__.keys())
-        dit.attach_scene_blob_bridge(SceneBlobBridgeConfig(**{k: v for k, v in sbb.items() if k in sbb_fields}), dtype=torch.float32)
+        dit.attach_scene_blob_bridge(
+            SceneBlobBridgeConfig(**{k: v for k, v in sbb.items() if k in sbb_fields}),
+            dtype=torch.float32,
+        )
+    return dit
+
+
+def _resolve_latent_stats(
+    cfg: Dict[str, Any],
+    *,
+    config_source: str,
+    hf_token: Optional[str] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if cfg.get("latent_mean") is not None and cfg.get("latent_std") is not None:
+        return (
+            _expand_32_to_128(torch.tensor(cfg["latent_mean"], dtype=torch.float32)),
+            _expand_32_to_128(torch.tensor(cfg["latent_std"], dtype=torch.float32)),
+        )
+    cfg_dir = Path(config_source)
+    if cfg_dir.is_dir() and (cfg_dir / "latent_stats_apache.json").is_file():
+        st_j = json.loads((cfg_dir / "latent_stats_apache.json").read_text(encoding="utf-8"))
+        return (
+            _expand_32_to_128(torch.tensor(st_j["mean_32"], dtype=torch.float32)),
+            _expand_32_to_128(torch.tensor(st_j["std_32"], dtype=torch.float32)),
+        )
+    from huggingface_hub import hf_hub_download
+
+    stats_p = Path(hf_hub_download(config_source, "latent_stats_apache.json", token=hf_token))
+    st_j = json.loads(stats_p.read_text(encoding="utf-8"))
+    return (
+        _expand_32_to_128(torch.tensor(st_j["mean_32"], dtype=torch.float32)),
+        _expand_32_to_128(torch.tensor(st_j["std_32"], dtype=torch.float32)),
+    )
+
+
+def load_dit_from_spec(
+    spec: CheckpointSpec | str,
+    device: torch.device,
+    *,
+    base_repo: str = DEFAULT_OUT_MODEL_REPO,
+    hf_token: Optional[str] = None,
+) -> Tuple[UnifiedFlowDiT, torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Load `UnifiedFlowDiT` in strict `fp32` master precision from any local/HF specifier."""
+    parsed = spec if isinstance(spec, CheckpointSpec) else parse_checkpoint_spec(spec, base_repo=base_repo)
+    tok = _resolve_hf_token(hf_token)
+
+    cfg_source_used = parsed.config_source
+    cfg_dir = Path(parsed.config_source)
+    if cfg_dir.is_dir():
+        cfg_path = cfg_dir / "config.json"
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Missing config.json in local directory: {cfg_dir}")
+    else:
+        from huggingface_hub import hf_hub_download
+
+        try:
+            cfg_path = Path(hf_hub_download(parsed.config_source, "config.json", token=tok))
+        except Exception:
+            if base_repo and base_repo != parsed.config_source:
+                cfg_source_used = base_repo
+                if Path(base_repo).is_dir():
+                    cfg_path = Path(base_repo) / "config.json"
+                else:
+                    cfg_path = Path(hf_hub_download(base_repo, "config.json", token=tok))
+            else:
+                raise
+
+    if parsed.kind in ("local_safetensors", "local_dir"):
+        w_path = Path(parsed.weights_source)
+        if not w_path.is_file():
+            raise FileNotFoundError(f"Checkpoint weights not found: {w_path}")
+    elif parsed.kind in ("hf_subpath", "hf_repo"):
+        from huggingface_hub import hf_hub_download
+
+        assert parsed.repo_id and parsed.filename
+        w_path = Path(hf_hub_download(parsed.repo_id, parsed.filename, token=tok))
+    else:
+        raise ValueError(f"Unsupported checkpoint spec kind: {parsed.kind!r}")
+
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    dit = build_dit_from_config_dict(cfg)
 
     raw_sd = st.load_file(str(w_path), device="cpu")
     cleaned = {(k[6:] if k.startswith("model.") else k): v for k, v in raw_sd.items()}
@@ -1201,20 +1501,32 @@ def load_dit_from_spec(
     if missing or unexpected:
         raise RuntimeError(f"Strict state_dict load mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
 
-    l_mean = _expand_32_to_128(torch.tensor(cfg["latent_mean"], dtype=torch.float32))
-    l_std = _expand_32_to_128(torch.tensor(cfg["latent_std"], dtype=torch.float32))
+    l_mean, l_std = _resolve_latent_stats(cfg, config_source=cfg_source_used, hf_token=tok)
     patch_size = int(cfg.get("latent_patch_size", 2))
     latent_channels = int(cfg.get("latent_channels", int(cfg["patch_dim"]) // (patch_size * patch_size)))
+    has_live_scenedoc = bool(
+        dit.scene_encoder is not None
+        and len(dit.scene_conditioners) > 0
+        and (
+            dit.scene_blob_bridge is None
+            or int(dit.scene_blob_bridge.scene_dim) == int(dit.scene_encoder.config.scene_dim)
+        )
+    )
     meta = {
         "vae_id": cfg.get("vae_id") or DEFAULT_VAE_ID,
         "text_encoder_id": cfg.get("text_encoder_id") or DEFAULT_TEXT_ENCODER_ID,
         "lora_adapter_id": cfg.get("lora_adapter_id") or DEFAULT_LORA_ADAPTER_ID,
         "latent_channels": latent_channels,
         "latent_patch_size": patch_size,
+        "hidden_dim": int(cfg["hidden_dim"]),
+        "num_layers": int(cfg["num_layers"]),
+        "num_heads": int(cfg["num_heads"]),
+        "track_name": str(cfg.get("track_name") or ""),
+        "has_live_scenedoc": has_live_scenedoc,
         "config_path": str(cfg_path),
         "weights_path": str(w_path),
         "spec": parsed.raw_spec,
-        "base_repo": base_repo,
+        "base_repo": cfg_source_used,
     }
     dit = dit.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
     return dit, l_mean, l_std, meta
@@ -1288,10 +1600,12 @@ def sample_unified_flow_dit(
     device = next(dit.parameters()).device
     N, L_c = int(cond.shape[0]), int(cond.shape[1])
     channels = int(dit.config.patch_dim) // (int(patch_size) * int(patch_size))
-    sampler_key = "euler" if str(sampler).strip().lower().startswith("euler") else "midpoint"
+    s_raw = str(sampler).strip().lower()
+    sampler_key = "euler" if s_raw.startswith("euler") else ("heun" if s_raw.startswith("heun") else "midpoint")
     use_ac, ac_dtype = _resolve_autocast(device, autocast_dtype)
     cond_dtype = ac_dtype if use_ac else torch.float32
 
+    # Exact shifted RF timestep schedule matching `sample_chicken_ode` in `train_chicken_run_apache_ddp.py`
     u_lin = torch.linspace(0.0, 1.0, int(steps) + 1, device=device, dtype=torch.float32)
     ts = 1.0 - u_lin
     ts = (float(shift) * ts) / (1.0 + (float(shift) - 1.0) * ts)
@@ -1371,8 +1685,17 @@ def sample_unified_flow_dit(
             if clb is not None:
                 assign_b, q_ph, k_ph, q_bm, k_bm = build_assign_and_find_phases(clb, ow, cm, pb)
 
-            has_find = bool(find_enabled and (clb is not None) and (q_bm is not None) and (k_bm is not None) and bool(q_bm.any().item()) and bool(k_bm.any().item()))
+            has_find = bool(
+                find_enabled
+                and (clb is not None)
+                and (q_bm is not None)
+                and (k_bm is not None)
+                and bool(q_bm.any().item())
+                and bool(k_bm.any().item())
+            )
             eff_coop = float(coop_scale) if (ub is not None and clb is not None) else 0.0
+            # Guard 1: Bypass SceneBlobBridge ONLY when active SceneDoc dim != bridge.scene_dim (e.g. legacy C007 768 != 2048).
+            # For chicken-run-apache 706M, both are 1024d -> SceneBlobBridge runs LIVE on (feat_3d, scene_cond)!
             if (
                 eff_coop != 0.0
                 and sc_b is not None
@@ -1381,6 +1704,10 @@ def sample_unified_flow_dit(
                 and int(dit.scene_blob_bridge.scene_dim) != int(sc_b.shape[-1])
             ):
                 eff_coop = 0.0
+            # Guard 2: `assign_b` has token axis L_c (primary `cond`), NOT M (SceneDoc tokens).
+            # Only pass `scene_blob_assign_mask` when bridge operates on `cond` (`sc_b is None`);
+            # when `sc_b is not None`, pass `None` for learned SceneDoc <-> Blob attention (matches training 100%!).
+            eff_assign = assign_b if (eff_coop != 0.0 and sc_b is None) else None
 
             x = torch.cat(
                 [torch.randn((1, channels, int(lat_h), int(lat_w)), generator=torch.Generator(device=device).manual_seed(int(s_i)), device=device, dtype=torch.float32) for s_i in eff_seeds[start:end]],
@@ -1405,7 +1732,7 @@ def sample_unified_flow_dit(
                         imprint3d_undertone=ub, imprint3d_looseness=float(looseness),
                         imprint3d_scale=(float(imprint3d_scale) if ub is not None else 0.0),
                         imprint3d_token_cluster_map=clb,
-                        scene_blob_assign_mask=(assign_b if eff_coop != 0.0 else None),
+                        scene_blob_assign_mask=eff_assign,
                         scene_blob_coop_scale=eff_coop,
                     )
                     vc = _unpatchify_4d(vc_tok.float(), gh, gw, channels=channels, patch_size=patch_size)
@@ -1427,6 +1754,13 @@ def sample_unified_flow_dit(
                 v0 = _vel(x, t0)
                 if sampler_key == "euler":
                     x = x + dt * v0
+                elif sampler_key == "heun":
+                    x_eu = x + dt * v0
+                    if k < n_steps - 1 and t1 > 1e-5:
+                        v1 = _vel(x_eu, t1)
+                        x = x + (0.5 * dt) * (v0 + v1)
+                    else:
+                        x = x_eu
                 else:
                     v_mid = _vel(x + (0.5 * dt) * v0, t0 + 0.5 * dt)
                     x = x + dt * v_mid
@@ -1445,7 +1779,7 @@ def predict_blind_3d_spine(
     uncond: torch.Tensor,
     uncond_mask: torch.Tensor,
     *,
-    t_probe: float = 0.10,
+    t_probe: float = 0.02,
     autocast_dtype: str = "bf16",
     patch_size: int = 2,
 ) -> Dict[str, torch.Tensor]:
@@ -1588,9 +1922,14 @@ class ModelManager:
             self._scenedoc_cache.clear()
             return f"Cleared {n_c} prompt + {n_u} uncond + {n_s} SceneDoc cached embeddings."
 
+    def has_live_scenedoc(self) -> bool:
+        if self.dit is None:
+            return DEFAULT_CHICKEN_RUN_REPO in (self.pending_spec or "")
+        return bool(self.meta.get("has_live_scenedoc", True))
+
     def load_checkpoint(self, spec: str, *, base_repo: Optional[str] = None, label: Optional[str] = None) -> str:
         with self._lock:
-            use_base = (base_repo or self.base_repo or DEFAULT_BASE_V2_REPO).strip()
+            use_base = (base_repo or self.base_repo or DEFAULT_OUT_MODEL_REPO).strip()
             self.base_repo = use_base
             self.pending_spec = spec
             if self.dit is not None:
@@ -1600,8 +1939,10 @@ class ModelManager:
                 self._empty_cuda_cache()
             load_dev = torch.device("cpu") if self.low_vram else self.device
             dit, mean_128, std_128, meta = load_dit_from_spec(spec, load_dev, base_repo=use_base)
+            sbb_max = int(dit.scene_blob_bridge.max_clusters) if dit.scene_blob_bridge is not None else MAX_CLUSTERS
+            pairs = int(dit.config.phase_pairs)
             self.dit = dit
-            self.phase_bank = PhaseKeyBank(num_keys=MAX_CLUSTERS + 2, pairs=int(dit.config.phase_pairs), mode="simplex")
+            self.phase_bank = PhaseKeyBank(num_keys=min(max(MAX_CLUSTERS, sbb_max) + 2, 2 * pairs + 1), pairs=pairs, mode="simplex")
             self.mean_128, self.std_128, self.meta = mean_128, std_128, meta
             self.loaded_spec = spec
             self.loaded_label = label or spec
@@ -1795,7 +2136,14 @@ class ModelManager:
             return c, m
 
     @torch.no_grad()
-    def encode_scenedoc_bundle(self, scenedoc_text: str, *, max_sections: int = 24, max_doc_tokens: int = 512) -> Tuple[Dict[str, torch.Tensor], int, bool]:
+    def encode_scenedoc_bundle(
+        self,
+        scenedoc_text: str,
+        *,
+        max_sections: int = MAX_SCENE_SECTIONS,
+        max_doc_tokens: int = MAX_DOC_TOKENS,
+    ) -> Tuple[Dict[str, torch.Tensor], int, bool]:
+        """Exact training-parity SceneDoc encoder (`depth='deep'`, `exclude_wordings=('caption',)`, 0.5*mean + 0.5*last)."""
         with self._lock:
             raw = (scenedoc_text or "").strip()
             if not raw:
@@ -1804,11 +2152,13 @@ class ModelManager:
                 self._scenedoc_cache.move_to_end(raw)
                 b, n_s = self._scenedoc_cache[raw]
                 return b, n_s, True
-            doc = parse_lucia_document(raw)
-            rendered, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=())
+            doc = parse_lucia_document(raw, depth="deep")
+            rendered, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
             if not spans:
-                doc = parse_lucia_document(f"see: {clean_one_line(raw)}")
                 rendered, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=())
+            if not spans:
+                doc = parse_lucia_document(f"see: {clean_one_line(raw)}", depth="deep")
+                rendered, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
             spans = spans[: int(max_sections)]
             _, tok, _, lm = self._ensure_vlm()
             self.enable_lucia_lora()
@@ -1816,7 +2166,7 @@ class ModelManager:
             tok.padding_side = "right"
             try:
                 with self._use_module(lm):
-                    enc = tok([rendered if rendered.strip() else "see: empty scene"], padding=True, truncation=True, max_length=int(max_doc_tokens), return_offsets_mapping=True, return_tensors="pt")
+                    enc = tok([rendered if rendered.strip() else "see: scene"], padding=True, truncation=True, max_length=int(max_doc_tokens), return_offsets_mapping=True, return_tensors="pt")
                     offsets = enc.pop("offset_mapping")[0].tolist()
                     ids, am = enc["input_ids"].to(self.device), enc["attention_mask"].to(self.device)
                     no_ac = torch.autocast("cuda", enabled=False) if self.device.type == "cuda" else contextlib.nullcontext()
@@ -1833,16 +2183,16 @@ class ModelManager:
             valid_mask = torch.zeros((1, int(max_sections)), dtype=torch.bool)
             n_valid = 0
             for si, (sec, c_start, c_end) in enumerate(spans):
+                if sec.provenance == "unknown":
+                    continue
                 tok_idxs = [ti for ti in range(valid_len) if (offsets[ti][1] > offsets[ti][0]) and (offsets[ti][1] > c_start) and (offsets[ti][0] < c_end)]
                 if not tok_idxs:
                     continue
                 span_h = h[0, tok_idxs]
                 sec_embs[0, si] = (0.5 * span_h.mean(dim=0) + 0.5 * span_h[-1]).to(torch.bfloat16)
-                role_ids[0, si], facet_ids[0, si], prov_ids[0, si] = sec.role_id, sec.facet_id, sec.provenance_id
-                is_ok = sec.provenance != "unknown"
-                valid_mask[0, si] = is_ok
-                if is_ok:
-                    n_valid += 1
+                role_ids[0, si], facet_ids[0, si], prov_ids[0, si] = int(sec.role_id), int(sec.facet_id), int(sec.provenance_id)
+                valid_mask[0, si] = True
+                n_valid += 1
             bundle = {"section_embs": sec_embs, "role_ids": role_ids, "facet_ids": facet_ids, "prov_ids": prov_ids, "valid_mask": valid_mask}
             self._scenedoc_cache[raw] = (bundle, n_valid)
             while len(self._scenedoc_cache) > self.max_cache_entries:
@@ -1929,7 +2279,7 @@ class ModelManager:
             with self._use_module(vae):
                 for i in range(int(z_norm.shape[0])):
                     zb = denorm_latents(z_norm[i : i + 1].to(device=self.device, dtype=torch.float32), self.mean_128, self.std_128)
-                    rgb = vae.decode(zb).sample.clamp(-1.0, 1.0)
+                    rgb = vae.decode(zb).sample.float().clamp(-1.0, 1.0)
                     pils.append(Image.fromarray(((rgb + 1.0) * 127.5).round().clamp(0, 255).to(torch.uint8)[0].permute(1, 2, 0).cpu().numpy(), mode="RGB"))
             return pils
 
@@ -1962,7 +2312,7 @@ class ModelManager:
                 )
 
     @torch.no_grad()
-    def run_blind_3d(self, pil_img: Image.Image, width: int, height: int, t_probe: float = 0.10) -> Tuple[Image.Image, Dict[str, torch.Tensor]]:
+    def run_blind_3d(self, pil_img: Image.Image, width: int, height: int, t_probe: float = 0.02) -> Tuple[Image.Image, Dict[str, torch.Tensor]]:
         with self._lock:
             w, h = snap_resolution(width, height)
             fitted = ImageOps.fit(pil_img.convert("RGB"), (w, h), method=Image.LANCZOS)
@@ -1973,6 +2323,21 @@ class ModelManager:
             with self._use_module(dit):
                 pred = predict_blind_3d_spine(dit, z_norm, uncond, umask, t_probe=float(t_probe), autocast_dtype=self.autocast_dtype, patch_size=patch_size)
             return fitted, pred
+
+    def bridge_compat_note(self, eff_coop: float, eff_scene_scale: float) -> str:
+        if eff_coop <= 0.0:
+            return "OFF"
+        if self.dit is not None and self.dit.scene_blob_bridge is not None:
+            sbb_d = int(self.dit.scene_blob_bridge.scene_dim)
+            if eff_scene_scale > 0.0 and self.dit.scene_encoder is not None:
+                sc_d = int(self.dit.scene_encoder.config.scene_dim)
+                if sbb_d == sc_d:
+                    return f"LIVE SceneDoc<->3D ({sbb_d}d, scale={eff_coop:.2f})"
+                return f"bypassed (SceneDoc {sc_d}d != bridge {sbb_d}d)"
+            if sbb_d == int(self.dit.config.cond_dim):
+                return f"LIVE Cond<->3D ({sbb_d}d, scale={eff_coop:.2f})"
+            return f"standby (needs SceneDoc {sbb_d}d)"
+        return f"{eff_coop:.2f}"
 
     def status_markdown(self) -> str:
         dev_str, vram_str = str(self.device), "CPU"
@@ -1985,15 +2350,17 @@ class ModelManager:
         if self.dit is None:
             return f"**Status:** Not loaded yet (lazy-loads on first generate or **Load / Switch Checkpoint**) | **Pending:** `{self.pending_spec}` | **Device:** `{dev_str}` | **Offload:** `{'ON' if self.low_vram else 'OFF'}` | **Autocast:** `{self.autocast_dtype}`"
         n_params = sum(p.numel() for p in self.dit.parameters())
+        arch_str = f"{self.dit.config.num_layers}L×{self.dit.config.hidden_dim}d/{self.dit.config.num_heads}h"
         organs = []
         if self.dit.imprint3d_encoder is not None:
-            organs.append("CoreImprint3D")
+            imp_d = int(self.dit.imprint3d_config.inner_dim) if self.dit.imprint3d_config else 0
+            organs.append(f"CoreImprint3D({imp_d}d)")
         if self.dit.scene_encoder is not None and len(self.dit.scene_conditioners) > 0:
-            organs.append(f"SceneDoc({len(self.dit.scene_conditioners)}L)")
+            organs.append(f"SceneDoc({len(self.dit.scene_conditioners)}L/{self.dit.scene_encoder.config.scene_dim}d)")
         if self.dit.cond_bridge is not None:
             organs.append("CondBridge+scene_fusers" if self.dit.cond_bridge.scene_fusers is not None else "CondBridge")
         if self.dit.scene_blob_bridge is not None:
-            organs.append("SceneBlobBridge")
+            organs.append(f"SceneBlobBridge({self.dit.scene_blob_bridge.scene_dim}d)")
         fg_vals = [float(b.find_attn.find_gain.detach().float().mean().item()) for b in self.dit.blocks if getattr(b, "find_attn", None) is not None]
         if fg_vals:
             organs.append(f"FIND(gain={np.mean(fg_vals):.2f})")
@@ -2007,9 +2374,9 @@ class ModelManager:
         if self._tagger_repo is not None:
             aux.append(f"Tagger({self._tagger_repo.split('/')[-1]})")
         return (
-            f"**Loaded:** `{self.loaded_label}` (`{n_params/1e6:.1f}M` fp32 params) | **Organs:** `{', '.join(organs) or 'base trunk'}` | "
+            f"**Loaded:** `{self.loaded_label}` (`{n_params/1e6:.1f}M` fp32 | `{arch_str}`) | **Organs:** `{', '.join(organs) or 'base trunk'}` | "
             f"**Device:** `{dev_str}` | **VRAM:** `{vram_str}` | **Offload:** `{'ON' if self.low_vram else 'OFF'}` | "
-            f"**Autocast:** `{self.autocast_dtype}` (`patch_out=fp32`) | **Aux:** `{', '.join(aux) or 'lazy'}` | "
+            f"**Autocast:** `{self.autocast_dtype}` (`patch_out+spine=fp32`) | **Aux:** `{', '.join(aux) or 'lazy'}` | "
             f"**Cache:** `{len(self._text_cache)} txt / {len(self._scenedoc_cache)} scene`"
         )
 
@@ -2079,7 +2446,7 @@ def _build_layer_3d_controls(*, default_use_clay: bool = True, open_accordion: b
     with gr.Accordion("Layered 3D Undertone Flags & Noise Capacity (16-ch Control)", open=open_accordion):
         gr.Markdown(
             "Toggle individual 3D undertone layers **ON/OFF** and inject seeded **Noise Capacity** (`0.0`=lock, `0.2-0.5`=refine, `1.0`=noise). "
-            "*Note: all 6 layers ON (`noise=0.0`) matches Step 9k training; channel dropout & noise capacity are experimental until 6-layer dropout training.*"
+            "*All 6 layers ON (`noise=0.0`) matches `chicken-run-apache` L0/L1/L2 training.*"
         )
         with gr.Row():
             u_depth = gr.Checkbox(label="Use Depth (ch 0)", value=True, scale=1)
@@ -2107,28 +2474,53 @@ def build_app(
     initial_preset: Optional[str] = None,
     initial_custom_path: str = "",
     initial_base_repo: str = DEFAULT_OUT_MODEL_REPO,
+    live_discover: bool = False,
 ) -> Any:
     if gr is None:
         raise ImportError("`gradio` is required to build the UI. Install it with `pip install gradio`.")
 
-    mgr = manager or ModelManager(base_repo=initial_base_repo)
-    preset_names = list(CHECKPOINT_PRESETS.keys())
-    default_preset = initial_preset if (initial_preset in CHECKPOINT_PRESETS) else preset_names[0]
-    default_custom = initial_custom_path or CHECKPOINT_PRESETS.get(default_preset, "")
+    active_presets: Dict[str, str] = (
+        discover_chicken_run_checkpoints(initial_base_repo)
+        if live_discover
+        else dict(CHECKPOINT_PRESETS)
+    )
+    preset_names = list(active_presets.keys())
+    default_preset = initial_preset if (initial_preset in active_presets) else preset_names[0]
+    default_custom = initial_custom_path or active_presets.get(default_preset, "")
+    mgr = manager or ModelManager(base_repo=initial_base_repo, default_spec=default_custom)
     res_choices = list(RESOLUTION_PRESETS.keys())
-    sampler_choices = [("Midpoint (2nd-order, recommended)", "midpoint"), ("Euler (1st-order, fast)", "euler")]
 
     def _resolve_active_spec(preset_name: str, custom_path: str) -> Tuple[str, str]:
-        if preset_name == CUSTOM_PRESET_LABEL:
+        if preset_name == CUSTOM_PRESET_LABEL or preset_name not in active_presets:
             spec_s = (custom_path or "").strip() or mgr.base_repo
             return spec_s, spec_s
-        return CHECKPOINT_PRESETS[preset_name], preset_name
+        return active_presets[preset_name], preset_name
 
     def _make_const_fn(val: str) -> Callable[[], str]:
         return lambda: val
 
+    def _make_flagship_fn(p_txt: str, d_txt: str) -> Callable[[], Tuple[str, str]]:
+        return lambda: (p_txt, d_txt)
+
+    def on_refresh_checkpoints(base_repo: str, hf_token: str):
+        target_repo = (base_repo or DEFAULT_CHICKEN_RUN_REPO).strip() or DEFAULT_CHICKEN_RUN_REPO
+        discovered = discover_chicken_run_checkpoints(target_repo, hf_token=(hf_token or None))
+        active_presets.clear()
+        active_presets.update(discovered)
+        new_names = list(active_presets.keys())
+        top_name = new_names[0]
+        top_spec = active_presets[top_name]
+        if mgr.dit is None and top_spec:
+            mgr.pending_spec = top_spec
+        dd_upd = gr.update(choices=new_names, value=top_name) if hasattr(gr, "update") else top_name
+        return (
+            dd_upd,
+            top_spec,
+            f"{mgr.status_markdown()}  \n*Refreshed `{target_repo}`: found `{len(new_names) - 1}` checkpoints — top pick: `{top_name}`*",
+        )
+
     def on_preset_change(preset_name: str, cur_custom: str):
-        val = cur_custom if preset_name == CUSTOM_PRESET_LABEL else CHECKPOINT_PRESETS[preset_name]
+        val = cur_custom if preset_name == CUSTOM_PRESET_LABEL else active_presets.get(preset_name, cur_custom)
         if mgr.dit is None and val.strip():
             mgr.pending_spec = val.strip()
         return val, mgr.status_markdown()
@@ -2181,7 +2573,9 @@ def build_app(
         p, s = (stage3_prompt or "").strip(), (stage3_scenedoc or "").strip()
         if not p and not s:
             raise gr.Error("Run Introspect (Stage 3) first.")
-        return p, s, False, "*Sent Stage 3 Lucia Prompt & SceneDoc -> Tab 1 (Use Scene Inference left OFF for 768 Step 9k; enable only on 512px V2 or after SceneDoc co-train).*"
+        live = mgr.has_live_scenedoc()
+        next_mode = "Dual: English + SceneDoc" if (live and s) else "Plain English Bare"
+        return p, s, next_mode, f"*Sent Stage 3 Lucia Prompt & SceneDoc -> Tab 1 (`{next_mode}`).*"
 
     def on_clear_introspect():
         return "", "", "", "", "", "*Cleared cached Stage 1 / 2 / 3 introspect outputs.*"
@@ -2193,15 +2587,16 @@ def build_app(
         t0 = time.monotonic()
         raw_doc, wf = mgr.expand_prompt_to_scenedoc(prompt, depth=str(depth or "medium"))
         n_sec = len(parse_lucia_document(raw_doc, depth=str(depth or "medium")).sections(include_unknown=False))
+        next_mode = "Dual: English + SceneDoc" if mgr.has_live_scenedoc() else "Plain English Bare"
         return (
             raw_doc,
-            False,
-            f"**Expanded SceneDoc** (`{n_sec}` sections, `well_formed={wf}`, `{time.monotonic()-t0:.2f}s`) — *Use Scene Inference left OFF on 768 Step 9k (SceneDoc organs frozen at C007-512); enable manually for 512px V2 testing.*",
+            next_mode,
+            f"**Expanded SceneDoc** (`{n_sec}` sections, `well_formed={wf}`, `{time.monotonic()-t0:.2f}s`, mode=`{next_mode}`)",
             mgr.status_markdown(),
         )
 
     def run_t2i(
-        prompt: str, use_scene: bool, scene_scale: float, cb_scale: float, scenedoc_text: str,
+        prompt: str, cond_mode: str, scene_scale: float, cb_scale: float, scenedoc_text: str,
         use_custom_neg: bool, neg_prompt: str, res_preset: str, width: int, height: int,
         steps: int, sampler: str, enable_cfg: bool, cfg_scale: float, flow_shift: float, auto_shift: bool,
         seed: int, randomize_seed: bool, batch_count: int, progress=gr.Progress(track_tqdm=False),
@@ -2214,13 +2609,32 @@ def build_app(
         base_seed = resolve_seed(seed, randomize_seed)
         seeds = [base_seed + i for i in range(n_batch)]
         mgr.ensure_dit_loaded()
-        cond, cmask, owner = mgr.encode_prompt(prompt, ())
+
+        mode_str = str(cond_mode or DEFAULT_COND_MODE)
+        sdoc_clean = (scenedoc_text or "").strip()
         uncond, umask = mgr.encode_uncond(eff_neg)
-        scene_bundle, eff_sc, sc_info = None, 0.0, "OFF"
-        if bool(use_scene) and float(scene_scale) > 0.0 and (scenedoc_text or "").strip():
-            scene_bundle, n_sec, sc_hit = mgr.encode_scenedoc_bundle(scenedoc_text)
-            eff_sc = float(scene_scale)
-            sc_info = f"ON ({n_sec} sections, scale={eff_sc:.2f}, cache={'HIT' if sc_hit else 'MISS'})"
+
+        if mode_str == "SceneDoc ONLY":
+            if not sdoc_clean:
+                raise gr.Error("SceneDoc ONLY mode requires a SceneDoc — pick a Flagship Preset, type a SceneDoc, or click 'Expand Prompt → SceneDoc'.")
+            # Exact training parity (`train_chicken_run_apache_ddp.py` lines 458-460 & 1022-1028):
+            # primary text stream receives pure uncond `" "` while LuciaSceneDocumentEncoder drives conditioning!
+            cond, cmask = mgr.encode_uncond(" ")
+            owner = torch.zeros_like(cmask, dtype=torch.long)
+            scene_bundle, n_sec, sc_hit = mgr.encode_scenedoc_bundle(sdoc_clean)
+            eff_sc = float(scene_scale) if float(scene_scale) > 0.0 else 1.0
+            sc_info = f"SceneDoc ONLY ({n_sec} sections, scale={eff_sc:.2f}, cache={'HIT' if sc_hit else 'MISS'})"
+        elif mode_str == "Plain English Bare":
+            cond, cmask, owner = mgr.encode_prompt(prompt, ())
+            scene_bundle, eff_sc, sc_info = None, 0.0, "OFF (Plain English Bare)"
+        else:
+            cond, cmask, owner = mgr.encode_prompt(prompt, ())
+            scene_bundle, eff_sc, sc_info = None, 0.0, "OFF (SceneDoc box empty)"
+            if sdoc_clean and float(scene_scale) > 0.0:
+                scene_bundle, n_sec, sc_hit = mgr.encode_scenedoc_bundle(sdoc_clean)
+                eff_sc = float(scene_scale)
+                sc_info = f"Dual Eng+SceneDoc ({n_sec} sections, scale={eff_sc:.2f}, cache={'HIT' if sc_hit else 'MISS'})"
+
         z = mgr.sample_latents(
             cond.expand(n_batch, -1, -1), cmask.expand(n_batch, -1), owner.expand(n_batch, -1), uncond, umask,
             lat_h=h // 8, lat_w=w // 8, imprint3d_scale=0.0, coop_scale=0.0, find_enabled=False,
@@ -2230,7 +2644,7 @@ def build_app(
         pils = mgr.vae_decode_latents(z)
         sharps = [compute_laplacian_sharpness(im) for im in pils]
         cfg_txt = f"{float(cfg_scale):.2f}" if enable_cfg else "OFF (1.0)"
-        meta = f"**Seeds:** `{seeds}` | **Res:** `{w}x{h}` | **Shift:** `{eff_shift:.2f}` | **CFG:** `{cfg_txt}` | **Scene:** `{sc_info}` | **Wall:** `{time.monotonic()-t0:.2f}s` | **Sharpness:** `{np.mean(sharps):.6f}`"
+        meta = f"**Seeds:** `{seeds}` | **Res:** `{w}x{h}` | **Shift:** `{eff_shift:.2f}` | **Sampler:** `{sampler}` (`{int(steps)}`) | **CFG:** `{cfg_txt}` | **Cond:** `{sc_info}` | **Wall:** `{time.monotonic()-t0:.2f}s` | **Sharpness:** `{np.mean(sharps):.6f}`"
         return [(im, f"seed={s} | {w}x{h} | sharp={sh:.5f}") for im, s, sh in zip(pils, seeds, sharps)], meta, mgr.status_markdown()
 
     # ---- Tab 2 Handlers ----
@@ -2251,7 +2665,12 @@ def build_app(
         span_desc = ", ".join(f"cluster#{cid}='{prompt[a:b]}'" for cid, a, b in spans) or "(none)"
         return preview, f"**Prompt:** `{prompt}`  \n**Bound Spans:** `{span_desc}` | **Canvas:** `{w}x{h}`"
 
-    def _run_3d_scene(do_swap: bool, res_preset: str, width: int, height: int, optics_text: str, caption_text: str, enable_i3d: bool, i3d_scale: float, looseness: float, enable_bridge: bool, coop_scale: float, enable_find: bool, find_gain_override: float, steps: int, sampler: str, enable_cfg: bool, cfg_scale: float, flow_shift: float, auto_shift: bool, seed: int, randomize_seed: bool, *tail_args):
+    def _run_3d_scene(
+        do_swap: bool, res_preset: str, width: int, height: int, optics_text: str, caption_text: str,
+        enable_i3d: bool, i3d_scale: float, looseness: float, enable_bridge: bool, coop_scale: float,
+        enable_find: bool, find_gain_override: float, steps: int, sampler: str, enable_cfg: bool,
+        cfg_scale: float, flow_shift: float, auto_shift: bool, seed: int, randomize_seed: bool, *tail_args,
+    ):
         t0 = time.monotonic()
         w, h = snap_resolution(width, height)
         eff_shift, eff_seed = resolve_flow_shift(w, h, flow_shift, auto_shift), resolve_seed(seed, randomize_seed)
@@ -2303,7 +2722,7 @@ def build_app(
         fitted = ImageOps.fit(pil_img.convert("RGB"), (w, h), method=Image.LANCZOS)
         lat_h, lat_w = h // 8, w // 8
         if str(depth_source or "").startswith("Native"):
-            _, pred = mgr.run_blind_3d(fitted, w, h, t_probe=0.10)
+            _, pred = mgr.run_blind_3d(fitted, w, h, t_probe=0.02)
             depth_inv, normals_cam, fg_prob = pred["depth_inv"][0, 0], pred["normals_cam"][0], pred["fg_mask_prob"][0, 0]
             if mode.startswith("Level 2"):
                 bundle, _ = fit_primitive_blobs_from_masks_and_depth(depth_inv, None, out_h=lat_h, out_w=lat_w, patch_size=2, max_instances=int(max_blobs), shape_policy=str(policy), seed=int(seed))
@@ -2344,6 +2763,8 @@ def build_app(
             eff_scenedoc, s3_prm, _ = mgr.run_stage3_lucia_doc(img, s1, s2_tags)
             if not eff_prompt:
                 eff_prompt = s3_prm
+            if mgr.has_live_scenedoc():
+                eff_use_scene = True
         fitted, depth_inv, bundle, u_in = _extract_photo_bundle(img, depth_source, mode, sigma, policy, max_blobs, w, h, eff_seed, layer_cfg)
         clay_im = clay_and_clusters_to_pil(BlobUndertoneBundle(u_in, bundle.cluster_map, bundle.token_cluster_map, bundle.surviving_clusters, bundle.pruned_object_ids), max_side=448)
         cond, cmask, owner = mgr.encode_prompt(eff_prompt, ())
@@ -2355,7 +2776,7 @@ def build_app(
             sc_info = f"ON ({n_sec} sections, scale={eff_sc:.2f})"
         eff_i3d = float(i3d_scale) if layer_cfg.any_active() else 0.0
         eff_coop = float(coop_scale) if (enable_bridge and eff_i3d > 0.0) else 0.0
-        bridge_note = "bypassed (SceneDoc dim 768 != 2048)" if (eff_coop > 0.0 and eff_sc > 0.0) else f"{eff_coop:.2f}"
+        bridge_note = mgr.bridge_compat_note(eff_coop, eff_sc)
         z = mgr.sample_latents(
             cond, cmask, owner, uncond, umask,
             lat_h=h // 8, lat_w=w // 8, undertone=u_in.unsqueeze(0), cluster_map=bundle.token_cluster_map.unsqueeze(0),
@@ -2386,8 +2807,9 @@ def build_app(
         s2_tags, used_repo, fb_note = mgr.run_stage2_tagger(img, tagger_repo, hf_token=(hf_token or None))
         s2_fused = format_fused_context(s1, s2_tags)
         s3_doc, s3_prm, wf = mgr.run_stage3_lucia_doc(img, s1, s2_tags, depth=str(lucia_depth or "medium"))
+        live_sc = mgr.has_live_scenedoc()
         fb_tail = f"  \n> **Tagger note:** {fb_note}" if fb_note else ""
-        return s1, s2_tags, s2_fused, s3_doc, s3_prm, s3_prm, False, f"**Introspect Complete** (`{time.monotonic()-t0:.2f}s`, `{used_repo}`, `well_formed={wf}`) — *Prompt filled; Use Scene Inference left OFF on 768 Step 9k so SceneBlobBridge stays active.*{fb_tail}", mgr.status_markdown()
+        return s1, s2_tags, s2_fused, s3_doc, s3_prm, s3_prm, live_sc, f"**Introspect Complete** (`{time.monotonic()-t0:.2f}s`, `{used_repo}`, `well_formed={wf}`, Scene Inference=`{'ON' if live_sc else 'OFF'}`){fb_tail}", mgr.status_markdown()
 
     def run_introspect_stage3_only(img, s1, s2_tags, s2_fused, lucia_depth):
         if img is None:
@@ -2395,7 +2817,8 @@ def build_app(
         t0 = time.monotonic()
         c, t = parse_fused_context(s2_fused, fallback_caption=s1, fallback_tags=s2_tags)
         s3_doc, s3_prm, wf = mgr.run_stage3_lucia_doc(img, c, t, depth=str(lucia_depth or "medium"))
-        return format_fused_context(c, t), s3_doc, s3_prm, s3_prm, False, f"**Stage 3 Re-run Complete** (`{time.monotonic()-t0:.2f}s`, `well_formed={wf}`) — *Prompt filled; Use Scene Inference left OFF on 768 Step 9k.*", mgr.status_markdown()
+        live_sc = mgr.has_live_scenedoc()
+        return format_fused_context(c, t), s3_doc, s3_prm, s3_prm, live_sc, f"**Stage 3 Re-run Complete** (`{time.monotonic()-t0:.2f}s`, `well_formed={wf}`, Scene Inference=`{'ON' if live_sc else 'OFF'}`)", mgr.status_markdown()
 
     def run_tab4_generate(hf_token, img, res_preset, width, height, t_probe, spine_state, introspect_on, tagger_repo, lucia_depth, s1, s2_tags, s2_fused, s3_doc, s3_prm, gen_prompt, use_scene, scene_scale, cb_scale, use_custom_neg, neg_prompt, looseness, i3d_scale, enable_bridge, coop_scale, steps, sampler, enable_cfg, cfg_scale, flow_shift, auto_shift, seed, randomize_seed, *layer_args):
         if img is None and spine_state is None:
@@ -2423,7 +2846,7 @@ def build_app(
             if s3d_o:
                 if not eff_prompt:
                     eff_prompt = s3p_o or extract_diffusion_prompt_from_doc(parse_lucia_document(s3d_o))
-                i_status = "*Reused populated Stage 3 Prompt & SceneDoc (Use Scene Inference preserved as selected).*"
+                i_status = "*Reused populated Stage 3 Prompt & SceneDoc.*"
             else:
                 if img is None:
                     raise gr.Error("Image required for auto-introspect.")
@@ -2436,7 +2859,9 @@ def build_app(
                 s3d_o, s3p_o, wf = mgr.run_stage3_lucia_doc(img, c_eff, t_eff, depth=str(lucia_depth or "medium"))
                 if not eff_prompt:
                     eff_prompt = s3p_o
-                i_status = f"**Auto-Introspect Ran** (`well_formed={wf}`) — *Prompt filled; Use Scene Inference preserved as selected.*"
+                if mgr.has_live_scenedoc():
+                    eff_use_scene = True
+                i_status = f"**Auto-Introspect Ran** (`well_formed={wf}`) — *Stage 1/2/3 boxes populated for reuse.*"
         if not eff_prompt:
             eff_prompt = s3p_o or s1_o or "crisp natural photograph, realistic textures"
         bundle = undertone_from_blind_3d_spine(d_t, n_t, fg_t, out_h=h // 8, out_w=w // 8, patch_size=2)
@@ -2451,7 +2876,7 @@ def build_app(
             sc_info = f"ON ({n_sec} sections, scale={eff_sc:.2f})"
         eff_i3d = float(i3d_scale) if layer_cfg.any_active() else 0.0
         eff_coop = float(coop_scale) if (enable_bridge and eff_i3d > 0.0) else 0.0
-        bridge_note = "bypassed (SceneDoc dim 768 != 2048)" if (eff_coop > 0.0 and eff_sc > 0.0) else f"{eff_coop:.2f}"
+        bridge_note = mgr.bridge_compat_note(eff_coop, eff_sc)
         z = mgr.sample_latents(
             cond, cmask, owner, uncond, umask,
             lat_h=h // 8, lat_w=w // 8, undertone=u_comp.unsqueeze(0), cluster_map=bundle.token_cluster_map.unsqueeze(0),
@@ -2467,20 +2892,23 @@ def build_app(
         return fitted, depth_to_pil(d_t, target_size=(w, h)), normals_to_pil(n_t, target_size=(w, h)), mask_to_pil(fg_t, target_size=(w, h)), out_state, s1_o, s2t_o, s2f_o, s3d_o, s3p_o, eff_prompt, eff_use_scene, i_status, gal, meta, mgr.status_markdown()
 
     # ---- Layout ----
-    blocks = _create_blocks("UnifiedFlowDiT 289M — 512 -> 768 Full-Organ Studio")
+    blocks = _create_blocks("chicken-run-apache 706M — Native 768px Full-Organ Studio")
     with blocks:
         gr.Markdown(
-            "# UnifiedFlowDiT (289M) — 512 → 768 Full-Organ Studio\n"
-            "Local playground with **Step 9,000** (`AbstractPhil/unified-flow-dit-c007-768-scene-blob-v1`) default, **Native 3D Spine** direct layered generation, **SceneDoc Inference**, and **3-Stage `introspect`**.  \n"
-            "*Tip: `896×640`, `640×896`, and `960×576` are best-supported for Step 9k scenes/architecture/interiors; use `512×512` for portraits & multi-object still lifes until native high-res portrait coverage is added.*"
+            "# `chicken-run-apache` (706M Option C) — Native 768px Full-Organ Studio\n"
+            "Clean-room **`Apache-2.0`** `UnifiedFlowDiT` (`24L × 1024d`, `16h`, `imp_dim=512`) from "
+            "`AbstractPhil/lucia-diffusion-chicken-run` with **live 5-facet `SceneDoc`** (`Plain English Bare` / `SceneDoc ONLY` / `Dual`), "
+            "**CoreImprint3D + `1024d <-> 512d` SceneBlobBridge**, **Native Blind 3D Spine**, **3-Stage `introspect`**, "
+            "native multi-aspect **`768px`** + experimental **`1024px`** headroom, and dynamic HF checkpoint discovery."
         )
         with gr.Group():
             with gr.Row():
-                ckpt_preset = gr.Dropdown(label="Checkpoint Preset", choices=preset_names, value=default_preset, scale=3)
+                ckpt_preset = gr.Dropdown(label="Checkpoint Preset (Auto-ranked latest Stage 768 -> 512 -> 256 -> Legacy)", choices=preset_names, value=default_preset, scale=4)
+                refresh_btn = gr.Button("Refresh Checkpoints", variant="secondary", scale=1)
                 ckpt_custom = gr.Textbox(label="Checkpoint Path / HF Spec", value=default_custom, scale=4)
                 load_btn = gr.Button("Load / Switch Checkpoint", variant="primary", scale=1)
             with gr.Row():
-                base_repo_box = gr.Textbox(label="Base Config Repo", value=initial_base_repo, scale=3)
+                base_repo_box = gr.Textbox(label="Model / Config Repo", value=initial_base_repo, scale=3)
                 ac_dtype_dd = gr.Dropdown(label="Autocast Dtype", choices=["bf16", "fp16", "fp32"], value=mgr.autocast_dtype, scale=1)
                 low_vram_cb = gr.Checkbox(label="Low-VRAM Offload", value=mgr.low_vram, scale=1)
                 clear_cache_btn = gr.Button("Clear Prompt/Scene Cache", variant="secondary", scale=1)
@@ -2488,6 +2916,7 @@ def build_app(
                 hf_token_box = gr.Textbox(label="HF Token (optional)", value="", type="password")
             status_md = gr.Markdown(value=mgr.status_markdown(), elem_classes=["status-bar"])
 
+        refresh_btn.click(fn=on_refresh_checkpoints, inputs=[base_repo_box, hf_token_box], outputs=[ckpt_preset, ckpt_custom, status_md])
         ckpt_preset.change(fn=on_preset_change, inputs=[ckpt_preset, ckpt_custom], outputs=[ckpt_custom, status_md])
         ckpt_custom.change(fn=on_custom_path_change, inputs=[ckpt_custom], outputs=[status_md])
         base_repo_box.change(fn=on_base_repo_change, inputs=[base_repo_box], outputs=[])
@@ -2497,35 +2926,46 @@ def build_app(
         clear_cache_btn.click(fn=on_clear_cache, inputs=[], outputs=[status_md])
 
         with gr.Tabs():
-            with gr.Tab("1. Text-to-Image + Scene Inference"):
+            with gr.Tab("1. Text-to-Image + Live 5-Facet SceneDoc"):
                 with gr.Row():
                     with gr.Column(scale=5):
-                        t1_prompt = gr.Textbox(label="Prompt", lines=4, value=PROMPT_PRESETS["Architecture"])
+                        gr.Markdown("**1-Click Flagship Showcase Presets** *(populates BOTH Plain English & 5-Facet SceneDoc)*")
                         with gr.Row():
-                            for pname, ptext in PROMPT_PRESETS.items():
-                                gr.Button(pname, variant="secondary").click(fn=_make_const_fn(ptext), inputs=[], outputs=[t1_prompt])
-                        with gr.Accordion("Scene Inference (LuciaSceneDocumentEncoder + CondBridge.scene_fusers)", open=False):
+                            t1_preset_btns: List[Tuple[Any, str, str]] = []
+                            for item in FLAGSHIP_SHOWCASE_PROMPTS[:3]:
+                                t1_preset_btns.append((gr.Button(item["label"], variant="secondary"), item["prompt"], item["doc_text"]))
+                        with gr.Row():
+                            for item in FLAGSHIP_SHOWCASE_PROMPTS[3:]:
+                                t1_preset_btns.append((gr.Button(item["label"], variant="secondary"), item["prompt"], item["doc_text"]))
+
+                        t1_prompt = gr.Textbox(label="Plain English Prompt", lines=4, value=PROMPT_PRESETS[DEFAULT_SHOWCASE_LABEL])
+                        t1_cond_mode = gr.Radio(label="Conditioning Mode", choices=list(COND_MODES), value=DEFAULT_COND_MODE)
+
+                        with gr.Accordion("Lucia 5-Facet SceneDoc (see/form/place/light/colour/mood/check)", open=True):
                             with gr.Row():
-                                t1_use_scene = gr.Checkbox(label="Use Scene Inference (SceneDoc)", value=False)
-                                t1_scene_scale = gr.Slider(label="Scene Scale (0.0 on 768 Step 9k — frozen C007-512 SceneDoc)", minimum=0.0, maximum=2.0, step=0.05, value=0.0)
+                                t1_scene_scale = gr.Slider(label="Scene Scale (1.0 = chicken-run-apache native)", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                                 t1_cb_scale = gr.Slider(label="Cond Bridge Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                             with gr.Row():
-                                t1_expand_depth = gr.Dropdown(label="Depth", choices=list(LUCIA_DEPTH_CHOICES), value="medium")
+                                t1_expand_depth = gr.Dropdown(label="Expansion Depth", choices=list(LUCIA_DEPTH_CHOICES), value="medium")
                                 t1_expand_btn = gr.Button("Expand Prompt → SceneDoc (Lucia 2B Text-Only)", variant="secondary")
-                            t1_scenedoc = gr.Textbox(label="SceneDoc (editable)", lines=6, value="")
-                        t1_use_neg = gr.Checkbox(label="Use custom negative prompt", value=False)
+                            t1_scenedoc = gr.Textbox(label="SceneDoc (editable)", lines=7, value=SCENEDOC_PRESETS[DEFAULT_SHOWCASE_LABEL])
+
+                        for btn, p_txt, d_txt in t1_preset_btns:
+                            btn.click(fn=_make_flagship_fn(p_txt, d_txt), inputs=[], outputs=[t1_prompt, t1_scenedoc])
+
+                        t1_use_neg = gr.Checkbox(label="Use custom negative prompt (unchecked = exact training uncond ' ')", value=False)
                         t1_neg = gr.Textbox(label="Negative Prompt", value=" ", lines=1)
                         with gr.Row():
-                            t1_res = gr.Dropdown(label="Resolution Preset", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t1_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
-                            t1_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
+                            t1_res = gr.Dropdown(label="Resolution Preset", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET, scale=2)
+                            t1_w = gr.Slider(label="Width (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_WIDTH, scale=2)
+                            t1_h = gr.Slider(label="Height (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_HEIGHT, scale=2)
                         with gr.Row():
                             t1_steps = gr.Slider(label="Steps", minimum=4, maximum=60, step=1, value=28)
-                            t1_sampler = gr.Radio(label="ODE Sampler", choices=sampler_choices, value="midpoint")
+                            t1_sampler = gr.Radio(label="ODE Sampler", choices=SAMPLER_CHOICES, value="midpoint")
                         with gr.Row():
                             t1_cfg_on = gr.Checkbox(label="Enable CFG", value=True)
                             t1_cfg = gr.Slider(label="CFG Scale", minimum=1.0, maximum=10.0, step=0.1, value=5.0)
-                            t1_auto_shift = gr.Checkbox(label="Auto-Shift", value=True)
+                            t1_auto_shift = gr.Checkbox(label="Auto-Shift (1.5/2.5/3.1/3.5)", value=True)
                             t1_shift = gr.Slider(label="Flow Shift", minimum=1.0, maximum=5.0, step=0.05, value=3.1)
                         with gr.Row():
                             t1_seed = gr.Number(label="Seed", value=7700, precision=0)
@@ -2533,15 +2973,15 @@ def build_app(
                             t1_batch = gr.Slider(label="Batch Count", minimum=1, maximum=4, step=1, value=1)
                         t1_btn = gr.Button("Generate Image(s)", variant="primary")
                     with gr.Column(scale=6):
-                        t1_gallery = gr.Gallery(label="Generated Images", columns=2, height=520)
+                        t1_gallery = gr.Gallery(label="Generated Images", columns=2, height=540)
                         t1_send_t4_btn = gr.Button("Send Output → Tab 4 (Native 3D Spine & Introspect)", variant="secondary")
-                        t1_meta = gr.Markdown(value="*Ready.*", elem_classes=["meta-box"])
+                        t1_meta = gr.Markdown(value="*Ready — default preset: The Pet Bus (Storybook) @ 768×768 (`shift=3.1`).*", elem_classes=["meta-box"])
                 t1_res.change(fn=on_res_preset_change, inputs=[t1_res, t1_w, t1_h, t1_shift, t1_auto_shift], outputs=[t1_w, t1_h, t1_shift])
                 t1_w.change(fn=on_wh_or_autoshift_change, inputs=[t1_w, t1_h, t1_shift, t1_auto_shift], outputs=[t1_shift])
                 t1_h.change(fn=on_wh_or_autoshift_change, inputs=[t1_w, t1_h, t1_shift, t1_auto_shift], outputs=[t1_shift])
                 t1_auto_shift.change(fn=on_wh_or_autoshift_change, inputs=[t1_w, t1_h, t1_shift, t1_auto_shift], outputs=[t1_shift])
-                t1_expand_btn.click(fn=run_expand_scenedoc, inputs=[t1_prompt, t1_expand_depth], outputs=[t1_scenedoc, t1_use_scene, t1_meta, status_md])
-                t1_btn.click(fn=run_t2i, inputs=[t1_prompt, t1_use_scene, t1_scene_scale, t1_cb_scale, t1_scenedoc, t1_use_neg, t1_neg, t1_res, t1_w, t1_h, t1_steps, t1_sampler, t1_cfg_on, t1_cfg, t1_shift, t1_auto_shift, t1_seed, t1_rand, t1_batch], outputs=[t1_gallery, t1_meta, status_md])
+                t1_expand_btn.click(fn=run_expand_scenedoc, inputs=[t1_prompt, t1_expand_depth], outputs=[t1_scenedoc, t1_cond_mode, t1_meta, status_md])
+                t1_btn.click(fn=run_t2i, inputs=[t1_prompt, t1_cond_mode, t1_scene_scale, t1_cb_scale, t1_scenedoc, t1_use_neg, t1_neg, t1_res, t1_w, t1_h, t1_steps, t1_sampler, t1_cfg_on, t1_cfg, t1_shift, t1_auto_shift, t1_seed, t1_rand, t1_batch], outputs=[t1_gallery, t1_meta, status_md])
 
             with gr.Tab("2. Interactive 3D Blob Designer & Causal Swap"):
                 with gr.Row():
@@ -2576,7 +3016,7 @@ def build_app(
                         with gr.Row():
                             t2_i3d_on = gr.Checkbox(label="CoreImprint3D", value=True)
                             t2_i3d_scale = gr.Slider(label="Imprint3D Scale", minimum=0.0, maximum=1.5, step=0.05, value=1.0)
-                            t2_loose = gr.Slider(label="Looseness", minimum=0.0, maximum=1.0, step=0.02, value=0.72)
+                            t2_loose = gr.Slider(label="Looseness (0.0=exact -> 0.72=loose blobs)", minimum=0.0, maximum=1.0, step=0.02, value=0.72)
                         with gr.Row():
                             t2_bridge_on = gr.Checkbox(label="Scene-Blob Bridge", value=True)
                             t2_coop_scale = gr.Slider(label="Coop Scale", minimum=0.0, maximum=1.5, step=0.05, value=1.0)
@@ -2584,12 +3024,12 @@ def build_app(
                             t2_find_gain = gr.Slider(label="FIND Gain", minimum=-1.0, maximum=8.0, step=0.25, value=-1.0)
                         t2_layer_inputs = _build_layer_3d_controls(default_use_clay=True, open_accordion=False)
                         with gr.Row():
-                            t2_res = gr.Dropdown(label="Resolution Preset", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t2_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
-                            t2_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
+                            t2_res = gr.Dropdown(label="Resolution Preset", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET, scale=2)
+                            t2_w = gr.Slider(label="Width (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_WIDTH, scale=2)
+                            t2_h = gr.Slider(label="Height (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_HEIGHT, scale=2)
                         with gr.Row():
                             t2_steps = gr.Slider(label="Steps", minimum=4, maximum=60, step=1, value=28)
-                            t2_sampler = gr.Radio(label="ODE Sampler", choices=sampler_choices, value="midpoint")
+                            t2_sampler = gr.Radio(label="ODE Sampler", choices=SAMPLER_CHOICES, value="midpoint")
                         with gr.Row():
                             t2_cfg_on = gr.Checkbox(label="Enable CFG", value=True)
                             t2_cfg = gr.Slider(label="CFG Scale", minimum=1.0, maximum=10.0, step=0.1, value=5.0)
@@ -2632,8 +3072,8 @@ def build_app(
                         with gr.Accordion("Scene Inference & Auto-Introspect", open=False):
                             t3_introspect = gr.Checkbox(label="introspect (auto-run if SceneDoc empty)", value=False)
                             t3_tagger = gr.Dropdown(label="Tagger", choices=list(TAGGER_CHOICES), value=DEFAULT_TAGGER_REPO)
-                            t3_use_scene = gr.Checkbox(label="Use Scene Inference", value=False)
-                            t3_scene_scale = gr.Slider(label="Scene Scale (0.0 on 768 Step 9k — frozen C007-512 SceneDoc)", minimum=0.0, maximum=2.0, step=0.05, value=0.0)
+                            t3_use_scene = gr.Checkbox(label="Use Scene Inference (SceneDoc)", value=True)
+                            t3_scene_scale = gr.Slider(label="Scene Scale (1.0 = chicken-run-apache native)", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                             t3_cb_scale = gr.Slider(label="Cond Bridge Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                             t3_scenedoc = gr.Textbox(label="SceneDoc", lines=4, value="")
                         t3_use_neg = gr.Checkbox(label="Custom negative", value=False)
@@ -2644,12 +3084,12 @@ def build_app(
                             t3_bridge_on = gr.Checkbox(label="Bridge", value=True)
                             t3_coop_scale = gr.Slider(label="Coop Scale", minimum=0.0, maximum=1.5, step=0.05, value=1.0)
                         with gr.Row():
-                            t3_res = gr.Dropdown(label="Resolution", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t3_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
-                            t3_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
+                            t3_res = gr.Dropdown(label="Resolution", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET, scale=2)
+                            t3_w = gr.Slider(label="Width (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_WIDTH, scale=2)
+                            t3_h = gr.Slider(label="Height (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_HEIGHT, scale=2)
                         with gr.Row():
                             t3_steps = gr.Slider(label="Steps", minimum=4, maximum=60, step=1, value=28)
-                            t3_sampler = gr.Radio(label="Sampler", choices=sampler_choices, value="midpoint")
+                            t3_sampler = gr.Radio(label="Sampler", choices=SAMPLER_CHOICES, value="midpoint")
                         with gr.Row():
                             t3_cfg_on = gr.Checkbox(label="CFG", value=True)
                             t3_cfg = gr.Slider(label="CFG Scale", minimum=1.0, maximum=10.0, step=0.1, value=5.0)
@@ -2679,10 +3119,10 @@ def build_app(
                     with gr.Column(scale=4):
                         t4_img = gr.Image(label="Input RGB Image", type="pil", height=300)
                         with gr.Row():
-                            t4_res = gr.Dropdown(label="Bucket", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET)
-                            t4_w = gr.Number(label="Width (256–1024, snaps ×16)", value=DEFAULT_WIDTH, step=16, precision=0)
-                            t4_h = gr.Number(label="Height (256–1024, snaps ×16)", value=DEFAULT_HEIGHT, step=16, precision=0)
-                        t4_t = gr.Slider(label="Probe t", minimum=0.01, maximum=0.50, step=0.01, value=0.10)
+                            t4_res = gr.Dropdown(label="Bucket", choices=res_choices, value=DEFAULT_RESOLUTION_PRESET, scale=2)
+                            t4_w = gr.Slider(label="Width (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_WIDTH, scale=2)
+                            t4_h = gr.Slider(label="Height (px, ×16)", minimum=256, maximum=1280, step=16, value=DEFAULT_HEIGHT, scale=2)
+                        t4_t = gr.Slider(label="Probe Timestep t (0.02 = training eval default)", minimum=0.01, maximum=0.50, step=0.01, value=0.02)
                         t4_probe_btn = gr.Button("1. Probe Native 3D Spine", variant="primary")
                         t4_probe_meta = gr.Markdown(value="*Ready.*", elem_classes=["meta-box"])
                     with gr.Column(scale=7):
@@ -2714,8 +3154,8 @@ def build_app(
                     with gr.Column(scale=5):
                         t4_gen_prompt = gr.Textbox(label="Generation Prompt", lines=3, value="")
                         with gr.Row():
-                            t4_use_scene = gr.Checkbox(label="Use Scene Inference (SceneDoc)", value=False)
-                            t4_scene_scale = gr.Slider(label="Scene Scale (0.0 on 768 Step 9k — frozen C007-512 SceneDoc)", minimum=0.0, maximum=2.0, step=0.05, value=0.0)
+                            t4_use_scene = gr.Checkbox(label="Use Scene Inference (SceneDoc)", value=True)
+                            t4_scene_scale = gr.Slider(label="Scene Scale (1.0 = chicken-run-apache native)", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                             t4_cb_scale = gr.Slider(label="Cond Bridge Scale", minimum=0.0, maximum=2.0, step=0.05, value=1.0)
                         t4_layer_inputs = _build_layer_3d_controls(default_use_clay=True, open_accordion=True)
                         with gr.Row():
@@ -2727,7 +3167,7 @@ def build_app(
                         t4_neg = gr.Textbox(label="Negative", value=" ")
                         with gr.Row():
                             t4_steps = gr.Slider(label="Steps", minimum=4, maximum=60, step=1, value=28)
-                            t4_sampler = gr.Radio(label="Sampler", choices=sampler_choices, value="midpoint")
+                            t4_sampler = gr.Radio(label="Sampler", choices=SAMPLER_CHOICES, value="midpoint")
                         with gr.Row():
                             t4_cfg_on = gr.Checkbox(label="CFG", value=True)
                             t4_cfg = gr.Slider(label="CFG Scale", minimum=1.0, maximum=10.0, step=0.1, value=5.0)
@@ -2746,7 +3186,7 @@ def build_app(
                 t4_h.change(fn=on_wh_or_autoshift_change, inputs=[t4_w, t4_h, t4_shift, t4_auto_shift], outputs=[t4_shift])
                 t4_auto_shift.change(fn=on_wh_or_autoshift_change, inputs=[t4_w, t4_h, t4_shift, t4_auto_shift], outputs=[t4_shift])
                 t1_send_t4_btn.click(fn=on_send_t1_to_t4, inputs=[t1_gallery], outputs=[t4_img, t4_probe_meta])
-                t4_send_t1_btn.click(fn=on_send_stage3_to_t1, inputs=[t4_stage3_prompt_box, t4_stage3_scenedoc_box], outputs=[t1_prompt, t1_scenedoc, t1_use_scene, t4_introspect_status])
+                t4_send_t1_btn.click(fn=on_send_stage3_to_t1, inputs=[t4_stage3_prompt_box, t4_stage3_scenedoc_box], outputs=[t1_prompt, t1_scenedoc, t1_cond_mode, t4_introspect_status])
                 t4_clear_intro_btn.click(fn=on_clear_introspect, inputs=[], outputs=[t4_stage1_box, t4_stage2_tags_box, t4_stage2_fused_box, t4_stage3_scenedoc_box, t4_stage3_prompt_box, t4_introspect_status])
                 t4_probe_btn.click(fn=run_blind_3d_probe, inputs=[t4_img, t4_res, t4_w, t4_h, t4_t], outputs=[t4_fitted, t4_depth, t4_normals, t4_fg, t4_spine_state, t4_probe_meta, status_md])
                 t4_introspect_btn.click(fn=run_introspect_full, inputs=[hf_token_box, t4_img, t4_tagger_dd, t4_depth_dd], outputs=[t4_stage1_box, t4_stage2_tags_box, t4_stage2_fused_box, t4_stage3_scenedoc_box, t4_stage3_prompt_box, t4_gen_prompt, t4_use_scene, t4_introspect_status, status_md])
@@ -2756,31 +3196,42 @@ def build_app(
     return blocks
 
 
+build_demo = build_app
+
+
 # --------------------------------------------------------------------------- CLI Entrypoint
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Local Gradio Playground for UnifiedFlowDiT (289M) Full-Organ Studio")
-    ap.add_argument("--ckpt", default="", help="Checkpoint to pre-select/load (defaults to 768px Step 9,000 pHEMA g=8).")
+    ap = argparse.ArgumentParser(description="Local Gradio Playground for chicken-run-apache (706M) Full-Organ Studio")
+    ap.add_argument("--ckpt", default="", help="Checkpoint to pre-select/load (defaults to latest chicken-run-apache 706M Stage 768).")
     ap.add_argument("--base-repo", default=DEFAULT_OUT_MODEL_REPO, help="Base HF repo ID or local dir providing config.json.")
     ap.add_argument("--host", default="127.0.0.1", help="Server bind host.")
     ap.add_argument("--port", type=int, default=7860, help="Server bind port.")
     ap.add_argument("--share", action="store_true", help="Create a public Gradio share link.")
     ap.add_argument("--no-low-vram", action="store_true", help="Keep all submodels resident on GPU.")
     ap.add_argument("--preload", action="store_true", help="Eagerly load the selected checkpoint on startup.")
+    ap.add_argument("--no-live-discover", action="store_true", help="Skip live HF checkpoint listing on startup.")
     return ap.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    default_preset = next(iter(CHECKPOINT_PRESETS.keys()))
-    initial_preset, initial_custom = default_preset, CHECKPOINT_PRESETS[default_preset]
+    presets = CHECKPOINT_PRESETS if args.no_live_discover else discover_chicken_run_checkpoints(args.base_repo)
+    default_preset = next(iter(presets.keys()))
+    initial_preset, initial_custom = default_preset, presets[default_preset]
     if args.ckpt:
-        matched = next((k for k, v in CHECKPOINT_PRESETS.items() if v == args.ckpt), None)
-        initial_preset, initial_custom = (matched, CHECKPOINT_PRESETS[matched]) if matched is not None else (CUSTOM_PRESET_LABEL, args.ckpt)
+        matched = next((k for k, v in presets.items() if v == args.ckpt), None)
+        initial_preset, initial_custom = (matched, presets[matched]) if matched is not None else (CUSTOM_PRESET_LABEL, args.ckpt)
     mgr = ModelManager(low_vram=(not args.no_low_vram), base_repo=args.base_repo, default_spec=initial_custom)
     if args.preload:
         print(mgr.load_checkpoint(initial_custom, base_repo=args.base_repo, label=initial_preset), flush=True)
-    app = build_app(mgr, initial_preset=initial_preset, initial_custom_path=initial_custom, initial_base_repo=args.base_repo)
+    app = build_app(
+        mgr,
+        initial_preset=initial_preset,
+        initial_custom_path=initial_custom,
+        initial_base_repo=args.base_repo,
+        live_discover=(not args.no_live_discover),
+    )
     _launch_blocks(app, host=args.host, port=args.port, share=args.share)
     return 0
 
