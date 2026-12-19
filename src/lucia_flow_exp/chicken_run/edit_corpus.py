@@ -167,15 +167,24 @@ def build_relational_edit_manifest(
     op_counts: Dict[str, int] = collections.Counter()
     dir_counts: Dict[str, int] = collections.Counter()
     bkt_counts: Dict[str, int] = collections.Counter()
+    exists_cache: Dict[str, bool] = {}
+
+    def _is_file_cached(p_rel: str) -> Tuple[Path, bool]:
+        p_abs = local_repo_dir / p_rel
+        ok = exists_cache.get(p_rel)
+        if ok is None:
+            ok = p_abs.is_file()
+            exists_cache[p_rel] = ok
+        return p_abs, ok
 
     for i in range(n_raw):
         src_rel = str(cols["src_image_repo_path"][i] or "")
         dst_rel = str(cols["dst_image_repo_path"][i] or "")
         if not src_rel or not dst_rel:
             continue
-        src_abs = local_repo_dir / src_rel
-        dst_abs = local_repo_dir / dst_rel
-        if (not src_abs.is_file()) or (not dst_abs.is_file()):
+        src_abs, src_ok = _is_file_cached(src_rel)
+        dst_abs, dst_ok = _is_file_cached(dst_rel)
+        if (not src_ok) or (not dst_ok):
             missing_imgs += 1
             continue
 

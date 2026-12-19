@@ -359,6 +359,7 @@ def main() -> int:
     ap.add_argument("--eval-cfg-img", type=float, default=1.6)
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--no-phema", action="store_true")
+    ap.add_argument("--refresh-manifest", action="store_true", help="Force rebuilding edit_manifest_<stage>.json even if cached")
     ap.add_argument("--max-pairs", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.04)
     ap.add_argument("--seed", type=int, default=20261219)
@@ -392,19 +393,23 @@ def main() -> int:
     cache_root.mkdir(parents=True, exist_ok=True)
     stats_path = Path(args.latent_stats_json)
 
-    # 1. Build paired relational-edit manifest on rank 0 & broadcast cache dir
+    # 1. Build paired relational-edit manifest on rank 0 & broadcast cache dir (reuse if already cached!)
     manifest_file = cache_root / f"edit_manifest_{stage}.json"
     if rank == 0:
-        tr_p, va_p, mstats = build_relational_edit_manifest(
-            prep_repo=args.prep_repo,
-            stage=stage,
-            local_repo_dir=Path(args.local_prep_dir),
-            val_frac=float(args.val_frac),
-            max_pairs=int(args.max_pairs),
-            hf_token=tok_hf or None,
-        )
-        manifest_file.write_text(json.dumps({"train": tr_p, "val": va_p, "stats": mstats}), encoding="utf-8")
-        print(f"[EDIT-MANIFEST r0] {json.dumps(mstats)}", flush=True)
+        if manifest_file.is_file() and manifest_file.stat().st_size > 100 and not getattr(args, "refresh_manifest", False):
+            cached_m = json.loads(manifest_file.read_text(encoding="utf-8"))
+            print(f"[EDIT-MANIFEST r0] Reusing cached {manifest_file} | {json.dumps(cached_m.get('stats', {}))}", flush=True)
+        else:
+            tr_p, va_p, mstats = build_relational_edit_manifest(
+                prep_repo=args.prep_repo,
+                stage=stage,
+                local_repo_dir=Path(args.local_prep_dir),
+                val_frac=float(args.val_frac),
+                max_pairs=int(args.max_pairs),
+                hf_token=tok_hf or None,
+            )
+            manifest_file.write_text(json.dumps({"train": tr_p, "val": va_p, "stats": mstats}), encoding="utf-8")
+            print(f"[EDIT-MANIFEST r0] {json.dumps(mstats)}", flush=True)
     if dist.is_initialized():
         dist.barrier()
 
