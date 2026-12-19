@@ -248,17 +248,33 @@ DEFAULT_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 CUSTOM_PRESET_LABEL = "Custom Local / HF Path"
 
 _STAGE_FINAL_RE = re.compile(
-    r"^stages/stage_(\d+)px/chicken_run_apache_([A-Za-z0-9]+)_stage(\d+)_phema_g(\d+)\.safetensors$"
+    r"^stages/stage_(\d+)px(?:_(v\d+))?/chicken_run_apache_([A-Za-z0-9]+)_stage_?\d+(?:px)?(?:_(v\d+))?_phema_g(\d+)\.safetensors$"
 )
 _STAGE_STEP_RE = re.compile(
-    r"^stages/stage_(\d+)px/stage(\d+)_step(\d+)_phema_g(\d+)\.safetensors$"
+    r"^stages/stage_(\d+)px(?:_(v\d+))?/stage_?\d+(?:px)?(?:_(v\d+))?_step(\d+)_phema_g(\d+)\.safetensors$"
 )
+
+
+def _parse_stage_rev(rev_tag: Optional[str]) -> Tuple[int, str]:
+    """Parse optional revision tag (`None` -> `(10, '')`, `'v11'` -> `(11, ' v1.1')`, `'v2'` -> `(20, ' v2')`)."""
+    if not rev_tag:
+        return 10, ""
+    digits = rev_tag.lstrip("vV")
+    if not digits.isdigit():
+        return 10, f" {rev_tag}"
+    val = int(digits)
+    if len(digits) == 2:
+        return val, f" v{digits[0]}.{digits[1]}"
+    if len(digits) == 1:
+        return val * 10, f" v{val}"
+    return val, f" {rev_tag}"
+
 
 FALLBACK_CHICKEN_RUN_FILES: Tuple[str, ...] = (
     "model.safetensors",
-    "stages/stage_768px/stage768_step006750_phema_g8.safetensors",
-    "stages/stage_768px/stage768_step004500_phema_g8.safetensors",
-    "stages/stage_768px/stage768_step002250_phema_g8.safetensors",
+    "stages/stage_768px_v11/chicken_run_apache_706m_stage_768px_v11_phema_g8.safetensors",
+    "stages/stage_768px_v11/stage_768px_v11_step005250_phema_g8.safetensors",
+    "stages/stage_768px/chicken_run_apache_706m_stage768_phema_g8.safetensors",
     "stages/stage_512px/chicken_run_apache_706m_stage512_phema_g8.safetensors",
     "stages/stage_256px/chicken_run_apache_706m_stage256_phema_g8.safetensors",
 )
@@ -283,13 +299,13 @@ def discover_chicken_run_checkpoints(
     """Discover & rank checkpoints in `AbstractPhil/lucia-diffusion-chicken-run`.
 
     Priority order (highest first):
-      1. Stage 1024px (FINAL -> descending steps)
-      2. Stage 768px  (FINAL `chicken_run_apache_706m_stage768_phema_g8.safetensors` -> descending steps)
-      3. Stage 512px  (FINAL -> optional descending steps)
-      4. Stage 256px  (FINAL -> optional descending steps)
-      5. Root AutoModel `model.safetensors`
-      6. Optional Legacy C007 (290M) checkpoints for side-by-side comparison
-      7. Custom Local / HF Path
+      1. Highest Stage resolution & revision (e.g. Stage 1024px -> Stage 768px v1.1 -> Stage 768px v1.0)
+         with FINAL ranked above descending step checkpoints
+      2. Stage 512px  (FINAL -> optional descending steps)
+      3. Stage 256px  (FINAL -> optional descending steps)
+      4. Root AutoModel `model.safetensors`
+      5. Optional Legacy C007 (290M) checkpoints for side-by-side comparison
+      6. Custom Local / HF Path
     """
     files: List[str]
     if repo_files is not None:
@@ -303,7 +319,7 @@ def discover_chicken_run_checkpoints(
         except Exception:
             files = list(FALLBACK_CHICKEN_RUN_FILES)
 
-    staged: List[Tuple[Tuple[int, int, int, int], str, str]] = []
+    staged: List[Tuple[Tuple[int, int, int, int, int], str, str]] = []
     has_root_model = False
     for path in files:
         if path == "model.safetensors":
@@ -312,25 +328,27 @@ def discover_chicken_run_checkpoints(
         m_fin = _STAGE_FINAL_RE.match(path)
         if m_fin:
             res = int(m_fin.group(1))
-            arch = m_fin.group(2).upper()
-            gamma = int(m_fin.group(4))
-            label = f"chicken-run-apache {arch} — Stage {res}px FINAL (pHEMA g={gamma})"
-            staged.append(((res, 1, 10**9, gamma), label, f"{repo_id}::{path}"))
+            rev_num, rev_lbl = _parse_stage_rev(m_fin.group(2) or m_fin.group(4))
+            arch = m_fin.group(3).upper()
+            gamma = int(m_fin.group(5))
+            label = f"chicken-run-apache {arch} — Stage {res}px{rev_lbl} FINAL (pHEMA g={gamma})"
+            staged.append(((res, rev_num, 1, 10**9, gamma), label, f"{repo_id}::{path}"))
             continue
         m_step = _STAGE_STEP_RE.match(path)
         if m_step:
             res = int(m_step.group(1))
-            step = int(m_step.group(3))
-            gamma = int(m_step.group(4))
-            label = f"chicken-run-apache 706M — Stage {res}px Step {step:,} (pHEMA g={gamma})"
-            staged.append(((res, 0, step, gamma), label, f"{repo_id}::{path}"))
+            rev_num, rev_lbl = _parse_stage_rev(m_step.group(2) or m_step.group(3))
+            step = int(m_step.group(4))
+            gamma = int(m_step.group(5))
+            label = f"chicken-run-apache 706M — Stage {res}px{rev_lbl} Step {step:,} (pHEMA g={gamma})"
+            staged.append(((res, rev_num, 0, step, gamma), label, f"{repo_id}::{path}"))
 
     staged.sort(key=lambda item: item[0], reverse=True)
-    max_stage = max((item[0][0] for item in staged), default=0)
+    max_stage_rev = max(((item[0][0], item[0][1]) for item in staged), default=(0, 0))
 
     presets: Dict[str, str] = {}
-    for (res, is_final, _step, _g), label, spec in staged:
-        if not include_intermediate_older_stages and (not is_final) and res < max_stage:
+    for (res, rev_num, is_final, _step, _g), label, spec in staged:
+        if not include_intermediate_older_stages and (not is_final) and (res, rev_num) < max_stage_rev:
             continue
         presets[label] = spec
 
@@ -338,8 +356,8 @@ def discover_chicken_run_checkpoints(
         presets["chicken-run-apache 706M — Published Root AutoModel (model.safetensors)"] = repo_id
 
     if not presets:
-        presets["chicken-run-apache 706M — Stage 768px Step 6,750 (pHEMA g=8)"] = (
-            f"{repo_id}::stages/stage_768px/stage768_step006750_phema_g8.safetensors"
+        presets["chicken-run-apache 706M — Stage 768px v1.1 FINAL (pHEMA g=8)"] = (
+            f"{repo_id}::stages/stage_768px_v11/chicken_run_apache_706m_stage_768px_v11_phema_g8.safetensors"
         )
 
     if include_legacy:

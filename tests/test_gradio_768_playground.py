@@ -325,6 +325,19 @@ def test_dynamic_checkpoint_discovery_sorting_priority():
     presets_1024 = pg.discover_chicken_run_checkpoints(repo_files=files_1024)
     assert next(iter(presets_1024.values())).endswith("chicken_run_apache_706m_stage1024_phema_g8.safetensors")
 
+    # Case D: Stage 768 v1.1 Polish auto-promotes #1 above Stage 768 v1.0 FINAL for 1-click A/B!
+    files_with_v11 = files_with_final + [
+        "stages/stage_768px_v11/stage_768px_v11_step005250_phema_g8.safetensors",
+        "stages/stage_768px_v11/chicken_run_apache_706m_stage_768px_v11_phema_g8.safetensors",
+    ]
+    presets_v11 = pg.discover_chicken_run_checkpoints(repo_files=files_with_v11)
+    specs_v11 = list(presets_v11.values())
+    labels_v11 = list(presets_v11.keys())
+    assert specs_v11[0] == f"{pg.DEFAULT_CHICKEN_RUN_REPO}::stages/stage_768px_v11/chicken_run_apache_706m_stage_768px_v11_phema_g8.safetensors"
+    assert "Stage 768px v1.1 FINAL" in labels_v11[0]
+    assert specs_v11[1] == f"{pg.DEFAULT_CHICKEN_RUN_REPO}::stages/stage_768px_v11/stage_768px_v11_step005250_phema_g8.safetensors"
+    assert specs_v11[2] == f"{pg.DEFAULT_CHICKEN_RUN_REPO}::stages/stage_768px/chicken_run_apache_706m_stage768_phema_g8.safetensors"
+
 
 def test_parse_checkpoint_spec_all_formats():
     # HF repo::subpath uses repo_part as config_source so 706M and legacy 290M hot-swap seamlessly
