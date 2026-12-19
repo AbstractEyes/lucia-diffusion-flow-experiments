@@ -14,6 +14,25 @@ from .corpus import (
     stage_apache_base_manifest,
 )
 
+from .edit_corpus import (
+    DEFAULT_EDIT_PREP_REPO,
+    DIRECTION_WEIGHTS,
+    OP_TYPE_WEIGHTS,
+    PairedSceneEditStore,
+    build_relational_edit_manifest,
+    cache_relational_edit_corpus_ddp,
+    format_edit_prompt_text,
+)
+from .scene_edit import (
+    DualFrameAxialRoPE,
+    DualFrameSceneEditDiT,
+    RefContextEditOrgan,
+    build_scene_edit_param_groups,
+    load_scene_edit_checkpoint,
+    sample_edit_midpoint_ode,
+    save_scene_edit_checkpoint,
+)
+
 __all__ = [
     "ALL_CHICKEN_BUCKETS",
     "APACHE_BASE_DATASETS",
@@ -24,7 +43,21 @@ __all__ = [
     "BUCKETS_1024",
     "ApacheMmapBucketStore",
     "BucketSpec",
+    "DEFAULT_EDIT_PREP_REPO",
+    "DIRECTION_WEIGHTS",
+    "DualFrameAxialRoPE",
+    "DualFrameSceneEditDiT",
+    "OP_TYPE_WEIGHTS",
+    "PairedSceneEditStore",
+    "RefContextEditOrgan",
     "assign_stage_bucket",
+    "build_relational_edit_manifest",
+    "build_scene_edit_param_groups",
     "cache_apache_corpus_ddp",
+    "cache_relational_edit_corpus_ddp",
+    "format_edit_prompt_text",
+    "load_scene_edit_checkpoint",
+    "sample_edit_midpoint_ode",
+    "save_scene_edit_checkpoint",
     "stage_apache_base_manifest",
 ]
