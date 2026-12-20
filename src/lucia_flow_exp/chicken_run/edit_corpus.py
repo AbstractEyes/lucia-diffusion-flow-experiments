@@ -199,16 +199,22 @@ def build_relational_edit_manifest(
         prep_repo, "compound/scenes.parquet", repo_type="dataset",
         local_dir=str(local_repo_dir), token=hf_token or None,
     )
-    snapshot_download(
-        repo_id=prep_repo,
-        repo_type="dataset",
-        local_dir=str(local_repo_dir),
-        allow_patterns=["extractions/relational_edit_v1/*/images/*.webp"],
-        max_workers=32,
-        token=hf_token or None,
-    )
-
     sc_tbl = pq.read_table(scenes_pq)
+    repos_to_sync = [prep_repo]
+    if "source_repo" in sc_tbl.column_names:
+        for sr in sorted({str(x) for x in sc_tbl.column("source_repo").to_pylist() if x}):
+            if sr not in repos_to_sync:
+                repos_to_sync.append(sr)
+    for r_sync in repos_to_sync:
+        snapshot_download(
+            repo_id=r_sync,
+            repo_type="dataset",
+            local_dir=str(local_repo_dir),
+            allow_patterns=["extractions/relational_edit_v1/*/images/*.webp"],
+            max_workers=32,
+            token=hf_token or None,
+        )
+
     sc_aspect: Dict[str, Tuple[int, int]] = {}
     for fam_id, w, h in zip(
         sc_tbl.column("scene_family_id").to_pylist(),
