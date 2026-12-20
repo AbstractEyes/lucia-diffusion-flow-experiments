@@ -688,6 +688,20 @@ def _fit_to_qwen_bucket(im: Image.Image) -> Tuple[Image.Image, str, Tuple[int, i
     return fitted, asp, (bw, bh)
 
 
+def _get_ds_cache_dir(worker_idx: int) -> Optional[str]:
+    """Use RAM-speed /dev/shm for ephemeral multi-GB dataset tar/parquet shards whenever >=40GB free!"""
+    try:
+        import shutil as _sh
+        shm_free = _sh.disk_usage("/dev/shm").free / (1024 ** 3)
+        if shm_free >= 40.0:
+            p = Path(f"/dev/shm/w7_ds_cache_w{worker_idx:02d}")
+            p.mkdir(parents=True, exist_ok=True)
+            return str(p)
+    except Exception:
+        pass
+    return None
+
+
 def _unlink_hf_blob(lp: str) -> None:
     """Delete BOTH the HF cache symlink AND its underlying multi-GB blob file immediately!"""
     try:
@@ -714,6 +728,7 @@ def harvest_tier_a_unseen_bases(
 ) -> List[Dict[str, Any]]:
     """Harvest Tier-A BRAND-NEW UNSEEN pure-Apache/CC0 1024px bases (disjoint shards per worker!)."""
     out_img_dir.mkdir(parents=True, exist_ok=True)
+    ds_cache = _get_ds_cache_dir(worker_idx)
     rng = random.Random(seed + worker_idx * 997)
     bases: List[Dict[str, Any]] = []
 
@@ -724,7 +739,7 @@ def harvest_tier_a_unseen_bases(
         if got_pd >= n_pd12m:
             break
         try:
-            lp = hf_hub_download("Spawning/pd12m-full", tar_rel, repo_type="dataset", token=hf_token or None)
+            lp = hf_hub_download("Spawning/pd12m-full", tar_rel, repo_type="dataset", cache_dir=ds_cache, token=hf_token or None)
         except Exception as e:
             print(f"  [TierA PD12M WARN] {tar_rel}: {e}", flush=True)
             continue
@@ -795,7 +810,7 @@ def harvest_tier_a_unseen_bases(
         if got_oe >= n_omniedit:
             break
         try:
-            lp = hf_hub_download("TIGER-Lab/OmniEdit-Filtered-1.2M", oe_rel, repo_type="dataset", token=hf_token or None)
+            lp = hf_hub_download("TIGER-Lab/OmniEdit-Filtered-1.2M", oe_rel, repo_type="dataset", cache_dir=ds_cache, token=hf_token or None)
         except Exception as e:
             print(f"  [TierA OmniEdit WARN] {oe_rel}: {e}", flush=True)
             continue
@@ -858,7 +873,7 @@ def harvest_tier_a_unseen_bases(
         if got_ph >= n_phase0:
             break
         try:
-            lp = hf_hub_download("AbstractPhil/sdxl-qwen-phase0", ph_rel, repo_type="dataset", token=hf_token or None)
+            lp = hf_hub_download("AbstractPhil/sdxl-qwen-phase0", ph_rel, repo_type="dataset", cache_dir=ds_cache, token=hf_token or None)
         except Exception as e:
             print(f"  [TierA Phase0 WARN] {ph_rel}: {e}", flush=True)
             continue
@@ -919,7 +934,7 @@ def harvest_tier_a_unseen_bases(
     got_art = 0
     if n_cc0_art > 0:
         try:
-            lp_art = hf_hub_download("AbstractPowered/lucia-9b-synth-scene-pretrain", "data/cc0_museum_art/train-0000.parquet", repo_type="dataset", token=hf_token or None)
+            lp_art = hf_hub_download("AbstractPowered/lucia-9b-synth-scene-pretrain", "data/cc0_museum_art/train-0000.parquet", repo_type="dataset", cache_dir=ds_cache, token=hf_token or None)
             t_art = pq.read_table(lp_art, columns=["sample_id", "dataset", "prompt", "lucia_scenedoc", "image_spec_json"]).to_pylist()
             rng.shuffle(t_art)
             cands = [r for i, r in enumerate(t_art) if i % max(1, num_workers) == worker_idx][: int(n_cc0_art * 2.5)]
@@ -990,11 +1005,12 @@ def harvest_tier_b_captioned_in_corpus_bases(
 ) -> List[Dict[str, Any]]:
     """Harvest Tier-B HIGH-UTILITY ALREADY-LUCIA-9B-CAPTIONED Apache bases (`train-*` ONLY, ZERO `val-0000`!)."""
     out_img_dir.mkdir(parents=True, exist_ok=True)
+    ds_cache = _get_ds_cache_dir(worker_idx)
     rng = random.Random(seed + 5000 + worker_idx * 997)
 
     by_ds: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for sub in ("train-0000.parquet", "train-0001.parquet", "train-0002.parquet"):
-        lp = hf_hub_download("AbstractPowered/lucia-9b-synth-scene-pretrain", f"data/apache_mit_cc0_t2i/{sub}", repo_type="dataset", token=hf_token or None)
+        lp = hf_hub_download("AbstractPowered/lucia-9b-synth-scene-pretrain", f"data/apache_mit_cc0_t2i/{sub}", repo_type="dataset", cache_dir=ds_cache, token=hf_token or None)
         t = pq.read_table(lp, columns=["sample_id", "dataset", "license", "license_tier", "prompt", "lucia_scenedoc", "width", "height", "image_spec_json"]).to_pylist()
         for r in t:
             ds = str(r["dataset"])
@@ -1040,7 +1056,7 @@ def harvest_tier_b_captioned_in_corpus_bases(
     bases: List[Dict[str, Any]] = []
     for (kind, repo, fpath), rows_f in selected_by_file.items():
         try:
-            lp = hf_hub_download(repo, fpath, repo_type="dataset", token=hf_token or None)
+            lp = hf_hub_download(repo, fpath, repo_type="dataset", cache_dir=ds_cache, token=hf_token or None)
         except Exception as e:
             print(f"  [TierB FETCH WARN] {repo}:{fpath}: {e}", flush=True)
             continue
