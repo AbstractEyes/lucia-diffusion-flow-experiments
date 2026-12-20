@@ -688,6 +688,18 @@ def _fit_to_qwen_bucket(im: Image.Image) -> Tuple[Image.Image, str, Tuple[int, i
     return fitted, asp, (bw, bh)
 
 
+def _unlink_hf_blob(lp: str) -> None:
+    """Delete BOTH the HF cache symlink AND its underlying multi-GB blob file immediately!"""
+    try:
+        p = Path(lp)
+        real = p.resolve()
+        if real.is_file() and real != p:
+            real.unlink(missing_ok=True)
+        p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def harvest_tier_a_unseen_bases(
     *,
     out_img_dir: Path,
@@ -773,11 +785,7 @@ def harvest_tier_a_unseen_bases(
                         got_pd += 1
         except Exception as e:
             print(f"  [TierA PD12M TAR ERR] {tar_rel}: {e}", flush=True)
-        # Clean tar from local cache immediately to save disk!
-        try:
-            Path(lp).unlink(missing_ok=True)
-        except Exception:
-            pass
+        _unlink_hf_blob(lp)
     print(f"  [w{worker_idx} TierA] Harvested {got_pd}/{n_pd12m} UNSEEN PD12M modern photos", flush=True)
 
     # 2. Unused OmniEdit shards (MIT) — high-res src_img ONLY!
@@ -838,10 +846,7 @@ def harvest_tier_a_unseen_bases(
                     got_oe += 1
         except Exception as e:
             print(f"  [TierA OmniEdit ERR] {oe_rel}: {e}", flush=True)
-        try:
-            Path(lp).unlink(missing_ok=True)
-        except Exception:
-            pass
+        _unlink_hf_blob(lp)
     print(f"  [w{worker_idx} TierA] Harvested {got_oe}/{n_omniedit} UNSEEN OmniEdit high-res bases", flush=True)
 
     # 3. Unused sdxl-qwen-phase0 shards (Apache-2.0, 1024px anime/storybook/objects/scenes)
@@ -872,7 +877,6 @@ def harvest_tier_a_unseen_bases(
                     row_i += 1
                     if got_ph >= n_phase0:
                         break
-                    # Stride cleanly across workers if sharing a shard
                     if (row_i % max(1, num_workers)) != (worker_idx % max(1, num_workers)) and len(TIER_A_PHASE0_SHARDS) < num_workers:
                         continue
                     cap = str(r.get(txt_col) or "") if txt_col else ""
@@ -908,10 +912,7 @@ def harvest_tier_a_unseen_bases(
                     got_ph += 1
         except Exception as e:
             print(f"  [TierA Phase0 ERR] {ph_rel}: {e}", flush=True)
-        try:
-            Path(lp).unlink(missing_ok=True)
-        except Exception:
-            pass
+        _unlink_hf_blob(lp)
     print(f"  [w{worker_idx} TierA] Harvested {got_ph}/{n_phase0} UNSEEN sdxl-qwen-phase0 1024px bases", flush=True)
 
     # 4. Already-Lucia-9B-captioned UNSEEN cc0_museum_art (CC0-1.0, ZERO base captioning cost!)
@@ -956,7 +957,7 @@ def harvest_tier_a_unseen_bases(
                     bases.append({
                         "scene_key": skey,
                         "tier_source": "tier_a_unseen_captioned",
-                        "needs_base_caption_9b": False,  # ALREADY Lucia-9B captioned!
+                        "needs_base_caption_9b": False,
                         "source_dataset": f"cc0_art_{row['dataset']}",
                         "source_sample_id": row["sample_id"],
                         "license": "CC0-1.0",
@@ -987,14 +988,10 @@ def harvest_tier_b_captioned_in_corpus_bases(
     hf_token: Optional[str],
     seed: int = 20261220,
 ) -> List[Dict[str, Any]]:
-    """Harvest Tier-B HIGH-UTILITY ALREADY-LUCIA-9B-CAPTIONED Apache bases (`train-*` ONLY, ZERO `val-0000`!).
-
-    Grouped by upstream shard file so each tar/parquet/zip is downloaded ONCE per worker and deleted cleanly!
-    """
+    """Harvest Tier-B HIGH-UTILITY ALREADY-LUCIA-9B-CAPTIONED Apache bases (`train-*` ONLY, ZERO `val-0000`!)."""
     out_img_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed + 5000 + worker_idx * 997)
 
-    # Read ONLY train-0000..0002 (NEVER val-0000!)
     by_ds: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for sub in ("train-0000.parquet", "train-0001.parquet", "train-0002.parquet"):
         lp = hf_hub_download("AbstractPowered/lucia-9b-synth-scene-pretrain", f"data/apache_mit_cc0_t2i/{sub}", repo_type="dataset", token=hf_token or None)
@@ -1011,13 +1008,11 @@ def harvest_tier_b_captioned_in_corpus_bases(
                 continue
             by_ds[ds].append(r)
 
-    # Deterministically shard each dataset across workers, grouped by upstream shard path for fast O(1) fetch!
     selected_by_file: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
     for ds, q_want in quotas.items():
         pool = by_ds.get(ds, [])
         if not pool:
             continue
-        # Group rows by upstream file path so each worker touches minimal files!
         by_path: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
         for r in pool:
             try:
@@ -1169,10 +1164,7 @@ def harvest_tier_b_captioned_in_corpus_bases(
                         })
         except Exception as e:
             print(f"  [TierB PARSE ERR] {repo}:{fpath}: {e}", flush=True)
-        try:
-            Path(lp).unlink(missing_ok=True)
-        except Exception:
-            pass
+        _unlink_hf_blob(lp)
     print(f"  [w{worker_idx} TierB] Harvested {len(bases)} HIGH-UTILITY already-Lucia-9B-captioned bases!", flush=True)
     return bases
 
