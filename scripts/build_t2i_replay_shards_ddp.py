@@ -54,7 +54,7 @@ def main() -> int:
     if rank == 0:
         if (shards_dir / ".rank0_done.json").is_file():
             st_check = ApacheMmapBucketStore(shards_dir)
-            print(f"[REPLAY-CACHE r0] Already built & verified: {shards_dir} ({st_check.total_samples:,} samples)", flush=True)
+            print(f"[REPLAY-CACHE r0] Already built & verified: {shards_dir} ({sum(st_check.bucket_totals.values()):,} samples)", flush=True)
         else:
             summary = stage_apache_base_manifest(
                 volume_dir=Path(args.volume_dir),
@@ -109,7 +109,7 @@ def main() -> int:
         st_v = ApacheMmapBucketStore(shards_dir)
         pairs, _ = cr_train.build_step_schedule_weights(st_v, weights_preset="v11_polish")
         print(
-            f"[REPLAY-CACHE r0 READY] {shards_dir} verified: {st_v.total_samples:,} samples | "
+            f"[REPLAY-CACHE r0 READY] {shards_dir} verified: {sum(st_v.bucket_totals.values()):,} samples | "
             f"{len(pairs)} (source, bucket) pairs active under v11_polish!",
             flush=True,
         )

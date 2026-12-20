@@ -1014,6 +1014,10 @@ class ApacheMmapBucketStore:
                 self.buckets[bname] = shards
                 self.bucket_totals[bname] = tot
 
+    @property
+    def total_samples(self) -> int:
+        return sum(self.bucket_totals.values())
+
     def available_source_buckets(self, source_name: str) -> List[Tuple[str, int]]:
         out = []
         for (bname, sname), idx_list in sorted(self.index_by_bucket_source.items()):
