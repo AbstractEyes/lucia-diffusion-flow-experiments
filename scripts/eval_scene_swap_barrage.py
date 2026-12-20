@@ -636,9 +636,10 @@ def run_sheet_b6_looseness_counterfactual_clash(
 
 
 def _build_cam5d(az_deg: float, el_deg: float, dist_factor: float = 1.0) -> List[float]:
-    az_r = math.radians(float(az_deg))
+    az_r = math.radians(float(az_deg) % 360.0)
     el_r = math.radians(float(el_deg))
-    return [math.sin(az_r), math.cos(az_r), math.sin(el_r), math.cos(el_r), float(dist_factor)]
+    dist = max(0.2, float(dist_factor))
+    return [math.sin(az_r), math.cos(az_r), math.sin(el_r), math.cos(el_r), math.log(dist)]
 
 
 def _load_dual_frame_edit_model(mgr: ModelManager) -> Optional[Any]:

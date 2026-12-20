@@ -53,31 +53,78 @@ from .corpus import (
 
 DEFAULT_EDIT_PREP_REPO = "AbstractPhil/qwen-image-edit-extractions-prep"
 
-# Balanced direction & op_type sampling targets (prevents cross_facet from starving atomic forward/repair edits!)
-DIRECTION_WEIGHTS: Dict[str, float] = {
-    "forward": 0.45,
-    "repair_to_base": 0.45,
-    "reverse": 0.25,
-    "cross_facet": 0.30,
+# Exact hierarchical sampling mixture (prevents 47 distinct `A->B` cross_facet strings from swallowing >50% of batches!):
+#   1. Direction budget: 62% forward/repair_to_base, 23% reverse (incl. reverse(spatial_add)->remove), 15% cross_facet.
+#   2. Within atomic forward/reverse directions, exact semantic sub-bucket quotas guarantee strong coverage of:
+#      - 5D camera orbits (`camera_angle`)
+#      - Hero & clutter removal (`spatial_remove`)
+#      - Wave-5 24-Archetype 9-Axis Style & Polymer Claymation (`style9_medium`, promoted out of generic optics_shift!)
+#      - Portrait grooming/beard/eyewear (`style_grooming`) & outfit/material (`style_material`)
+#      - Wave-6 precision primitives (`hand_repair`, `face_swap`, `object_align`, `occlusion_flip`, `grounding_physics`, `horizon_align`, `text_edit`)
+DIRECTION_GROUP_WEIGHTS: Dict[str, float] = {
+    "atomic_forward": 0.62,   # direction in ("forward", "repair_to_base")
+    "atomic_reverse": 0.23,   # direction == "reverse"
+    "cross_facet": 0.15,      # direction == "cross_facet" (pooled together, NEVER 47x multiplied!)
 }
 
-OP_TYPE_WEIGHTS: Dict[str, float] = {
-    "style_spectrum": 0.20,
-    "camera_angle": 0.20,
-    "spatial_remove": 0.16,  # Raised 0.09 -> 0.16 in v1 to cure sticky hero foreground removal
-    "optics_shift": 0.14,
-    "spatial_swap": 0.12,
-    "mobility_3d": 0.10,
-    "spatial_add": 0.08,
-    # Wave 6 precision pure-Apache edit primitives
-    "hand_repair": 0.14,
-    "face_swap": 0.12,
-    "object_align": 0.10,
-    "occlusion_flip": 0.10,
-    "grounding_physics": 0.08,
-    "horizon_align": 0.08,
-    "text_edit": 0.08,
+ATOMIC_SUBBUCKET_WEIGHTS: Dict[str, float] = {
+    "camera_angle": 0.16,
+    "spatial_remove": 0.14,
+    "style9_medium": 0.12,        # Wave-5 9-Axis Style Pack (Polymer Claymation, Felted Wool, Papercut, Cel Anime, Tri-X B&W...)
+    "optics_shift": 0.10,
+    "style_grooming": 0.06,       # hair, beard, mustache, glasses/eyewear, makeup, jewelry
+    "style_material": 0.06,       # garments, materials, textures, colors
+    "mobility_3d": 0.08,
+    "spatial_swap": 0.05,
+    "spatial_add": 0.05,
+    # Wave 6 precision pure-Apache edit primitives (18% combined)
+    "hand_repair": 0.06,
+    "face_swap": 0.05,
+    "object_align": 0.03,
+    "occlusion_flip": 0.015,
+    "grounding_physics": 0.010,
+    "horizon_align": 0.0075,
+    "text_edit": 0.0075,
 }
+
+_GROOMING_KEYWORDS = (
+    "beard", "mustache", "moustache", "facial hair", "stubble", "goatee",
+    "glasses", "eyewear", "spectacles", "sunglasses",
+    "hair", "hairstyle", "makeup", "lipstick", "eyeshadow", "jewelry", "earring", "necklace", "eye color",
+)
+_STYLE9_KEYWORDS = (
+    "claymation", "polymer clay", "needle-felted", "felted wool", "papercut", "paper craft",
+    "cel-shaded anime", "theatrical 2d anime", "storybook gouache", "ukiyo-e", "woodblock",
+    "tri-x", "monochrome", "black-and-white", "linocut", "stained glass", "porcelain",
+    "watercolor", "oil painting", "pixel art", "isometric diorama", "origami", "embroidery",
+)
+
+
+def classify_edit_sampling_subbucket(row: Dict[str, Any]) -> Tuple[str, str]:
+    """Return `(dir_group, subbucket)` for exact hierarchical sampling without cross_facet explosion."""
+    d = str(row.get("direction") or "forward")
+    op = str(row.get("op_type") or "style_spectrum")
+    if d == "cross_facet" or "->" in op:
+        return "cross_facet", "cross_camera" if bool(row.get("is_camera_orbit", False)) else "cross_general"
+    dir_grp = "atomic_reverse" if d == "reverse" else "atomic_forward"
+    if op in (
+        "camera_angle", "spatial_remove", "mobility_3d", "spatial_swap", "spatial_add",
+        "hand_repair", "face_swap", "object_align", "occlusion_flip",
+        "grounding_physics", "horizon_align", "text_edit",
+    ):
+        return dir_grp, op
+
+    pid = str(row.get("pair_id") or "").lower()
+    txt = f"{row.get('prompt_text', '')} {row.get('instruction', '')} {row.get('booru_tags_str', '')}".lower()
+    if "wave5_style9" in pid or "s9_" in pid or "t2_feel_" in pid or any(kw in txt for kw in _STYLE9_KEYWORDS):
+        return dir_grp, "style9_medium"
+    if op == "style_spectrum":
+        if any(kw in txt for kw in _GROOMING_KEYWORDS):
+            return dir_grp, "style_grooming"
+        return dir_grp, "style_material"
+    if op == "optics_shift":
+        return dir_grp, "optics_shift"
+    return dir_grp, "style_material"
 
 
 def _family_is_val(scene_family_id: str, val_frac: float = 0.04) -> bool:
@@ -209,10 +256,10 @@ def build_relational_edit_manifest(
         cam_vec = _safe_json_list(cols["camera_3d_vec_json"][i], expected_len=5) if is_cam else [0.0] * 5
         if is_cam and all(abs(v) < 1e-8 for v in cam_vec):
             # Reconstruct exact 5D vector from azimuth/elevation/distance columns if JSON omitted
-            az_rad = math.radians(float(cols["camera_azimuth_deg"][i] or 0.0))
+            az_rad = math.radians(float(cols["camera_azimuth_deg"][i] or 0.0) % 360.0)
             el_rad = math.radians(float(cols["camera_elevation_deg"][i] or 0.0))
-            df = float(cols["camera_distance_factor"][i] or 1.0)
-            cam_vec = [math.sin(az_rad), math.cos(az_rad), math.sin(el_rad), math.cos(el_rad), df]
+            df = max(0.2, float(cols["camera_distance_factor"][i] or 1.0))
+            cam_vec = [math.sin(az_rad), math.cos(az_rad), math.sin(el_rad), math.cos(el_rad), math.log(df)]
 
         row_dict = {
             "pair_id": str(cols["pair_id"][i]),
@@ -707,19 +754,53 @@ class PairedSceneEditStore:
             if r["bucket"] in self.images:
                 self.by_bucket[r["bucket"]].append(idx)
 
-        # Compute inverse-frequency balanced weights per (direction, op_type) inside each bucket
+        # Compute exact hierarchical (direction_group -> semantic subbucket) sampling weights inside each bucket!
+        # Prevents 47 distinct `A->B` cross_facet strings from swallowing >50% of every microbatch.
         self.bucket_totals: Dict[str, int] = {}
+        self.effective_dir_pct: Dict[str, float] = collections.defaultdict(float)
+        self.effective_subbucket_pct: Dict[str, float] = collections.defaultdict(float)
+        total_bkt_mass = 0.0
         for bname, idxs in self.by_bucket.items():
             self.bucket_totals[bname] = len(idxs)
-            dir_cnt = collections.Counter(self.pairs[i]["direction"] for i in idxs)
-            op_cnt = collections.Counter(self.pairs[i]["op_type"] for i in idxs)
-            ws = []
+            grp_sub_counts: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
+            pair_labels: List[Tuple[str, str]] = []
             for i in idxs:
-                r = self.pairs[i]
-                dw = DIRECTION_WEIGHTS.get(r["direction"], 0.20) / max(1, dir_cnt[r["direction"]])
-                ow = OP_TYPE_WEIGHTS.get(r["op_type"], 0.08) / max(1, op_cnt[r["op_type"]])
-                ws.append(float(math.sqrt(max(dw * ow, 1e-12))))
+                dg, sb = classify_edit_sampling_subbucket(self.pairs[i])
+                pair_labels.append((dg, sb))
+                grp_sub_counts[dg][sb] += 1
+
+            # Normalize present direction groups to sum to 1.0
+            active_dgs = {dg: DIRECTION_GROUP_WEIGHTS.get(dg, 0.15) for dg in grp_sub_counts.keys()}
+            dg_sum = sum(active_dgs.values()) or 1.0
+            dg_probs = {dg: w / dg_sum for dg, w in active_dgs.items()}
+
+            # Within each direction group, normalize present subbuckets cleanly
+            sub_probs: Dict[str, Dict[str, float]] = {}
+            for dg, sc in grp_sub_counts.items():
+                if dg == "cross_facet":
+                    # Pool cross_facet cleanly: 25% cross-camera, 75% cross-general (no 47x explosion!)
+                    raw_sw = {sb: (0.25 if sb == "cross_camera" else 0.75) for sb in sc.keys()}
+                else:
+                    raw_sw = {sb: ATOMIC_SUBBUCKET_WEIGHTS.get(sb, 0.03) for sb in sc.keys()}
+                sw_sum = sum(raw_sw.values()) or 1.0
+                sub_probs[dg] = {sb: w / sw_sum for sb, w in raw_sw.items()}
+
+            ws: List[float] = []
+            for dg, sb in pair_labels:
+                p_pair = (dg_probs[dg] * sub_probs[dg][sb]) / max(1, grp_sub_counts[dg][sb])
+                ws.append(float(p_pair))
             self.bucket_weights[bname] = ws
+
+            b_mass = float(len(idxs))
+            total_bkt_mass += b_mass
+            for dg, dp in dg_probs.items():
+                self.effective_dir_pct[dg] += b_mass * dp
+                for sb, sp in sub_probs[dg].items():
+                    self.effective_subbucket_pct[sb] += b_mass * dp * sp
+
+        if total_bkt_mass > 0:
+            self.effective_dir_pct = {k: round(100.0 * v / total_bkt_mass, 2) for k, v in sorted(self.effective_dir_pct.items(), key=lambda x: -x[1])}
+            self.effective_subbucket_pct = {k: round(100.0 * v / total_bkt_mass, 2) for k, v in sorted(self.effective_subbucket_pct.items(), key=lambda x: -x[1])}
 
         self.available_buckets: List[str] = sorted(self.by_bucket.keys())
         self.bucket_schedule_weights: List[float] = [float(self.bucket_totals[b]) for b in self.available_buckets]

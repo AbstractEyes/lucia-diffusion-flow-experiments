@@ -638,7 +638,9 @@ def main() -> int:
             f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
             f"  steps={steps} ({steps * eff_batch:,} views) | trunk_lr={lr:.1e} | organ_lr={organ_lr:.1e} | scene={scene_lr:.1e} | i3d={imprint3d_lr:.1e} | coop={coop_lr:.1e}\n"
             f"  edit_boost={args.edit_boost} | remove_edit_boost={args.remove_edit_boost} | grad_ckpt={bool(args.grad_checkpointing)} | grad_sync={args.grad_sync_dtype} | w_3d={args.w_3d}\n"
-            f"  edit_buckets={edit_store.bucket_totals}",
+            f"  edit_buckets={edit_store.bucket_totals}\n"
+            f"  sampling_dirs={edit_store.effective_dir_pct}\n"
+            f"  sampling_subbuckets={edit_store.effective_subbucket_pct}",
             flush=True,
         )
 
