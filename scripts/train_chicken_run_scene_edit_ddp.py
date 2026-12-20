@@ -444,6 +444,8 @@ def main() -> int:
     ap.add_argument("--muon-lr-ratio", type=float, default=6.0)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-steps", type=int, default=150)
+    ap.add_argument("--organ-warmup-steps", type=int, default=150, help="Steps to freeze trunk while zero-born edit_organ aligns to v1.1 hidden basis (prevents early basis rotation!)")
+    ap.add_argument("--val-loss-every", type=int, default=500, help="Evaluate held-out family-disjoint val velocity loss every N steps on rank 0 to detect overfitting live")
     ap.add_argument("--edit-boost", type=float, default=1.75)
     ap.add_argument("--remove-edit-boost", type=float, default=3.5, help="Inside-bbox spatial loss boost strictly on spatial_remove pairs")
     ap.add_argument("--teacher-anchor-weight", type=float, default=0.25, help="Weight on frozen v1.1 teacher high-noise velocity anchoring (L_vel_anchor) during T2I replay")
@@ -787,6 +789,11 @@ def main() -> int:
             step_l3d += float(l3.item()) / float(grad_accum)
 
         grad_sync.sync()
+        if int(args.organ_warmup_steps) > 0 and step < int(args.organ_warmup_steps):
+            # Keep pristine v1.1 trunk & 3D organs strictly untouched while edit_organ aligns to v1.1's hidden basis!
+            for p in model.dit.parameters():
+                if p.grad is not None:
+                    p.grad.zero_()
         gnorm = float(torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0).item())
         opt.step()
         if phema is not None:
@@ -812,12 +819,47 @@ def main() -> int:
             l3km = float(np.mean(hist_l3k[-40:])) if hist_l3k else 0.0
             vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
             eta_min = ((steps - (step + 1)) / max(sps, 1e-6)) / 60.0
+            wtag = " [ORGAN-WARMUP]" if (int(args.organ_warmup_steps) > 0 and step < int(args.organ_warmup_steps)) else ""
             print(
-                f"  [edit-{stage} | step {step+1:5d}/{steps} | {last_tag:14s}] "
+                f"  [edit-{stage} | step {step+1:5d}/{steps} | {last_tag:14s}]{wtag} "
                 f"vel_edit={ve:.4f} vel_t2i={vt:.4f} l3d={l3m:.4f} anc={ancm:.4f} l3k={l3km:.4f} | "
                 f"gn={gnorm:.2f} lr={lr_mult:.3f} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_min:.1f}m",
                 flush=True,
             )
+
+        if int(args.val_loss_every) > 0 and (step + 1) % int(args.val_loss_every) == 0:
+            if rank == 0 and val_store is not None and val_store.available_buckets:
+                model.eval()
+                val_vels = []
+                rng_vl = random.Random(7777)
+                g_vl = torch.Generator(device=device).manual_seed(7777)
+                with torch.no_grad():
+                    for _ in range(16):
+                        vbkt = val_store.sample_bucket_name(rng_vl)
+                        vcpu = val_store.sample_edit_microbatch(vbkt, 1, rng_vl, pin_memory=False, apply_dropout=False)
+                        vb = _move_edit_batch_to_device(vcpu, device)
+                        vx0 = vb["x0"]
+                        vu = torch.rand((1,), generator=g_vl, device=device, dtype=torch.float32).clamp(0.05, 0.95)
+                        vsh = float(vb["spec"].flow_shift)
+                        vt_v = (vsh * vu) / (1.0 + (vsh - 1.0) * vu)
+                        veps = torch.randn(vx0.shape, generator=g_vl, device=device, dtype=torch.float32)
+                        vxt_tok, vgh, vgw = _patchify_4d((1.0 - vt_v[:, None, None, None]) * vx0 + vt_v[:, None, None, None] * veps, 2)
+                        vtgt_tok, _, _ = _patchify_4d(veps - vx0, 2)
+                        vref_tok, _, _ = _patchify_4d(vb["z_src"], 2)
+                        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+                            vsc = model.dit.scene_encoder(vb["sec_embs"], vb["sec_roles"], vb["sec_facets"], vb["sec_provs"], vb["sec_valid"], facet_only_mask=vb["facet_only"])
+                            vp_tok, _ = model.forward_edit(
+                                vxt_tok, vt_v, vgh, vgw, x_ref=vref_tok, ref_active=vb["ref_active"],
+                                camera_vec=vb["camera_vec"], camera_active=vb["camera_active"],
+                                cond=vb["cond"], cond_valid_mask=vb["cmask"],
+                                scene_cond=vsc.scene_tokens, scene_valid_mask=vsc.scene_mask, scene_global=vsc.scene_global,
+                                scene_scale=0.85, return_imprint3d_pred=False,
+                            )
+                        val_vels.append(float(F.mse_loss(vp_tok.float(), vtgt_tok.float()).item()))
+                print(f"  [VAL-MONITOR step {step+1:5d}] held_out_val_vel={float(np.mean(val_vels)):.4f} (n=16 fixed-seed val pairs)", flush=True)
+                model.train()
+            if dist.is_initialized():
+                dist.barrier()
 
         if args.save_every > 0 and (step + 1) % int(args.save_every) == 0 and (step + 1) < steps:
             if rank == 0:

@@ -789,18 +789,24 @@ class PairedSceneEditStore:
                 sw_sum = sum(raw_sw.values()) or 1.0
                 sub_probs[dg] = {sb: w / sw_sum for sb, w in raw_sw.items()}
 
-            ws: List[float] = []
+            ws_raw: List[float] = []
             for dg, sb in pair_labels:
                 p_pair = (dg_probs[dg] * sub_probs[dg][sb]) / max(1, grp_sub_counts[dg][sb])
-                ws.append(float(p_pair))
+                ws_raw.append(float(p_pair))
+            # Anti-overfit guardrail: cap any individual pair's sampling probability at 6.0x uniform
+            # so tiny sub-buckets (e.g. 80 rows) can NEVER be repeated hundreds of times per run!
+            u_mean = (sum(ws_raw) / max(1, len(ws_raw))) if ws_raw else 1.0
+            w_cap = 6.0 * u_mean
+            ws = [min(w, w_cap) for w in ws_raw]
+            w_sum = sum(ws) or 1.0
+            ws = [w / w_sum for w in ws]
             self.bucket_weights[bname] = ws
 
             b_mass = float(len(idxs))
             total_bkt_mass += b_mass
-            for dg, dp in dg_probs.items():
-                self.effective_dir_pct[dg] += b_mass * dp
-                for sb, sp in sub_probs[dg].items():
-                    self.effective_subbucket_pct[sb] += b_mass * dp * sp
+            for (dg, sb), w_norm in zip(pair_labels, ws):
+                self.effective_dir_pct[dg] += b_mass * w_norm
+                self.effective_subbucket_pct[sb] += b_mass * w_norm
 
         if total_bkt_mass > 0:
             self.effective_dir_pct = {k: round(100.0 * v / total_bkt_mass, 2) for k, v in sorted(self.effective_dir_pct.items(), key=lambda x: -x[1])}
