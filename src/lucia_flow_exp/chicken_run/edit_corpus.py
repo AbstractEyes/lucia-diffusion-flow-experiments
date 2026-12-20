@@ -87,6 +87,10 @@ ATOMIC_SUBBUCKET_WEIGHTS: Dict[str, float] = {
     "text_edit": 0.0075,
 }
 
+# Backwards-compatible export aliases for package __init__.py
+DIRECTION_WEIGHTS = DIRECTION_GROUP_WEIGHTS
+OP_TYPE_WEIGHTS = ATOMIC_SUBBUCKET_WEIGHTS
+
 _GROOMING_KEYWORDS = (
     "beard", "mustache", "moustache", "facial hair", "stubble", "goatee",
     "glasses", "eyewear", "spectacles", "sunglasses",
