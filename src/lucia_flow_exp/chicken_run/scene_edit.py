@@ -595,18 +595,25 @@ def save_scene_edit_checkpoint(
     return path
 
 
-def load_scene_edit_checkpoint(
-    model: DualFrameSceneEditDiT,
-    ckpt_spec: str,
-    *,
-    hf_token: Optional[str] = None,
-) -> str:
-    """Load either a bare `chicken-run-apache` checkpoint (zero-born warm-start) or a full edit checkpoint."""
+def _resolve_ckpt_path(ckpt_spec: str, hf_token: Optional[str] = None) -> str:
     rs = str(ckpt_spec).strip()
     if "::" in rs and not Path(rs).is_file():
         from huggingface_hub import hf_hub_download
         repo_id, sub_path = rs.split("::", 1)
         rs = hf_hub_download(repo_id.strip(), sub_path.strip(), token=hf_token or None)
+    return rs
+
+
+def load_scene_edit_checkpoint(
+    model: DualFrameSceneEditDiT,
+    ckpt_spec: str,
+    *,
+    init_edit_organ_ckpt: Optional[str] = None,
+    hf_token: Optional[str] = None,
+) -> str:
+    """Load a bare `chicken-run-apache` checkpoint (zero-born warm-start), a full edit checkpoint,
+    or a hybrid warm-start (`ckpt_spec` pristine T2I trunk + `init_edit_organ_ckpt` trained `edit_organ`)."""
+    rs = _resolve_ckpt_path(ckpt_spec, hf_token=hf_token)
     raw = st.load_file(rs, device="cpu")
 
     dit_sd: Dict[str, torch.Tensor] = {}
@@ -624,6 +631,19 @@ def load_scene_edit_checkpoint(
     missing, unexpected = model.dit.load_state_dict(dit_sd, strict=True)
     if missing or unexpected:
         raise RuntimeError(f"DiT load mismatch from {ckpt_spec}: missing={missing[:5]}, unexpected={unexpected[:5]}")
+
+    if init_edit_organ_ckpt and str(init_edit_organ_ckpt).strip():
+        org_rs = _resolve_ckpt_path(str(init_edit_organ_ckpt), hf_token=hf_token)
+        org_raw = st.load_file(org_rs, device="cpu")
+        ext_org = {k[len("edit_organ."):]: v for k, v in org_raw.items() if k.startswith("edit_organ.")}
+        if not ext_org:
+            raise RuntimeError(f"init_edit_organ_ckpt {init_edit_organ_ckpt!r} contains zero 'edit_organ.*' keys!")
+        om, ou = model.edit_organ.load_state_dict(ext_org, strict=True)
+        if om or ou:
+            raise RuntimeError(
+                f"edit_organ load mismatch from {init_edit_organ_ckpt}: missing={om[:5]}, unexpected={ou[:5]}"
+            )
+        return "hybrid_trunk_plus_edit_organ"
 
     if org_sd:
         om, ou = model.edit_organ.load_state_dict(org_sd, strict=True)

@@ -386,3 +386,106 @@ def test_cm_l2_primitive_blob_fitter_end_to_end_through_scene_blob_bridge():
     assert v_pred.shape == (B, N, 128) and torch.isfinite(v_pred).all()
     assert pred_3d is not None and pred_3d["depth_inv"].shape == (B, 1, lat_h, lat_w)
 
+
+def test_v1_hybrid_warmstart_and_organ_tiered_lrs(tmp_path: Path):
+    torch.manual_seed(41)
+    m_base = DualFrameSceneEditDiT(_build_tiny_chicken_dit())
+    m_v0 = DualFrameSceneEditDiT(_build_tiny_chicken_dit())
+    with torch.no_grad():
+        m_base.dit.patch_in.weight.fill_(0.025)
+        m_v0.dit.patch_in.weight.fill_(-0.075)
+        m_v0.edit_organ.ref_role_emb.fill_(0.333)
+        m_v0.edit_organ.cam_fc2.weight.fill_(0.088)
+
+    p_base = tmp_path / "v11_trunk.safetensors"
+    p_v0 = tmp_path / "edit_v0.safetensors"
+    st.save_file({f"model.{k}": v.detach().cpu().contiguous() for k, v in m_base.dit.state_dict().items()}, str(p_base))
+    save_scene_edit_checkpoint(m_v0, p_v0)
+
+    m_hyb = DualFrameSceneEditDiT(_build_tiny_chicken_dit())
+    mode = load_scene_edit_checkpoint(m_hyb, str(p_base), init_edit_organ_ckpt=str(p_v0))
+    assert mode == "hybrid_trunk_plus_edit_organ"
+    assert torch.equal(m_hyb.dit.patch_in.weight, m_base.dit.patch_in.weight)
+    assert torch.equal(m_hyb.edit_organ.ref_role_emb, m_v0.edit_organ.ref_role_emb)
+    assert torch.equal(m_hyb.edit_organ.cam_fc2.weight, m_v0.edit_organ.cam_fc2.weight)
+
+    lr = 3.5e-5
+    groups, _ = build_scene_edit_param_groups(
+        m_hyb, trunk_lr=lr, edit_organ_lr=lr * 3.0,
+        imprint3d_lr=lr * 0.35, scene_lr=lr * 0.60, coop_lr=lr * 0.35,
+    )
+    by_name = {g["name"]: g["lr"] for g in groups}
+    assert any("imprint3d" in k and abs(v - lr * 0.35) < 1e-10 for k, v in by_name.items())
+    assert any("coop" in k and abs(v - lr * 0.35) < 1e-10 for k, v in by_name.items())
+    assert abs(by_name["edit_organ_adam"] - lr * 3.0) < 1e-10
+
+
+def test_v1_per_sample_remove_boost_and_teacher_preservation_losses():
+    import numpy as np
+    from PIL import Image
+    import train_chicken_run_scene_edit_ddp as ed
+    import eval_scene_swap_barrage as bar
+
+    # 1. Per-sample spatial_remove 3.5x inside-bbox boost vs standard 1.75x boost
+    bb = torch.tensor([[0.25, 0.25, 0.75, 0.75], [0.25, 0.25, 0.75, 0.75]])
+    is_rem = torch.tensor([False, True])
+    sp_w = ed.build_per_sample_edit_spatial_weight_map(bb, 8, 8, boost=1.75, is_remove=is_rem, remove_boost=3.5)
+    assert sp_w.shape == (2, 64, 1)
+    assert abs(sp_w[0].mean().item() - 1.0) < 1e-4 and abs(sp_w[1].mean().item() - 1.0) < 1e-4
+    assert sp_w[1].max().item() > sp_w[0].max().item() * 1.4
+
+    # 2. Frozen reference teacher velocity anchor (L_vel_anchor) & blind 3D spine lock (L_3D_lock)
+    torch.manual_seed(43)
+    student = DualFrameSceneEditDiT(_build_tiny_chicken_dit()).train()
+    teacher = _build_tiny_chicken_dit().eval()
+    teacher.load_state_dict(student.dit.state_dict(), strict=True)
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    B, gh, gw = 2, 4, 4
+    x_tok = torch.randn(B, gh * gw, 128)
+    t = torch.tensor([0.2, 0.8])
+    cond = torch.randn(B, 5, 64)
+    cmask = torch.ones(B, 5, dtype=torch.bool)
+    u_in = torch.randn(B, 16, gh * 2, gw * 2)
+    loose = torch.tensor([0.3, 0.7])
+    act = torch.tensor([1.0, 1.0])
+    cm = torch.zeros(B, gh, gw, dtype=torch.long)
+
+    v_s0, p3_s0 = student.forward_edit(
+        x_tok, t, gh, gw, x_ref=None, cond=cond, cond_valid_mask=cmask,
+        imprint3d_undertone=u_in, imprint3d_looseness=loose, imprint3d_active_mask=act,
+        imprint3d_token_cluster_map=cm, return_imprint3d_pred=True,
+    )
+    with torch.no_grad():
+        v_t, p3_t, _ = teacher.forward_with_imprint3d(
+            x_tok, t, gh, gw, cond=cond, cond_valid_mask=cmask,
+            imprint3d_undertone=u_in, imprint3d_looseness=loose, imprint3d_active_mask=act,
+            imprint3d_token_cluster_map=cm, return_imprint3d_pred=True, return_imprint3d_writes=False,
+        )
+    l_anc0, l_3dk0 = ed.compute_teacher_preservation_losses(v_s0, v_t, t, p3_s0, p3_t)
+    assert l_anc0.item() < 1e-6 and l_3dk0.item() < 1e-6
+
+    with torch.no_grad():
+        student.dit.patch_out.weight.add_(0.05)
+        student.dit.patch_in.weight.add_(0.05)
+    v_s1, p3_s1 = student.forward_edit(
+        x_tok, t, gh, gw, x_ref=None, cond=cond, cond_valid_mask=cmask,
+        imprint3d_undertone=u_in, imprint3d_looseness=loose, imprint3d_active_mask=act,
+        imprint3d_token_cluster_map=cm, return_imprint3d_pred=True,
+    )
+    l_anc1, l_3dk1 = ed.compute_teacher_preservation_losses(v_s1, v_t, t, p3_s1, p3_t)
+    assert l_anc1.item() > 0.0 and l_3dk1.item() > 0.0
+    (0.25 * l_anc1 + 0.15 * l_3dk1).backward()
+    assert student.dit.patch_out.weight.grad is not None and torch.isfinite(student.dit.patch_out.weight.grad).all()
+
+    # 3. Twu31 inside-patch red-object removal selectivity metric
+    bg = np.full((128, 128, 3), [180, 140, 95], dtype=np.uint8)
+    src_arr = bg.copy()
+    src_arr[40:80, 40:80] = [215, 25, 25]
+    m_clean = bar._compute_red_object_removal_metrics(Image.fromarray(src_arr), Image.fromarray(bg))
+    m_copy = bar._compute_red_object_removal_metrics(Image.fromarray(src_arr), Image.fromarray(src_arr))
+    assert m_clean["red_area_remaining_frac"] == 0.0 and m_clean["patch_selectivity_ratio"] > 100.0
+    assert m_copy["fg_l1_vs_src"] == 0.0 and m_copy["red_area_remaining_frac"] == 1.0
+
+

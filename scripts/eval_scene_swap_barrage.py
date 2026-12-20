@@ -733,6 +733,31 @@ def _run_dual_frame_edit(
     return mgr.vae_decode_latents(z_out)[0]
 
 
+def _compute_red_object_removal_metrics(src_im: Image.Image, ed_im: Image.Image) -> Dict[str, Any]:
+    """Twu31 inside-patch removal metric targeting glossy red foreground object (e.g. red apple on oak table).
+
+    Detects red-dominant foreground pixels in `src_im` (`R - max(G, B) > 0.16` and `R > 0.35`)
+    and computes `fg_l1_vs_src`, `bg_l1_vs_src`, `patch_selectivity_ratio`, and residual red area ratio!
+    """
+    a = np.asarray(src_im.convert("RGB"), dtype=np.float32) / 255.0
+    b = np.asarray(ed_im.convert("RGB").resize(src_im.size, Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    red_src = (a[..., 0] - np.maximum(a[..., 1], a[..., 2]) > 0.16) & (a[..., 0] > 0.35)
+    red_dst = (b[..., 0] - np.maximum(b[..., 1], b[..., 2]) > 0.16) & (b[..., 0] > 0.35)
+    if int(red_src.sum()) < 32:
+        return {"detected_red_px": int(red_src.sum()), "fg_l1_vs_src": None, "bg_l1_vs_src": None, "patch_selectivity_ratio": None, "red_area_remaining_frac": None}
+    diff = np.abs(b - a).mean(axis=-1)
+    fg_l1 = float(diff[red_src].mean())
+    bg_l1 = float(diff[~red_src].mean()) if (~red_src).any() else 0.0
+    rem_frac = float((red_dst & red_src).sum()) / max(1.0, float(red_src.sum()))
+    return {
+        "detected_red_px": int(red_src.sum()),
+        "fg_l1_vs_src": round(fg_l1, 4),
+        "bg_l1_vs_src": round(bg_l1, 4),
+        "patch_selectivity_ratio": round(fg_l1 / max(bg_l1, 1e-4), 3),
+        "red_area_remaining_frac": round(rem_frac, 4),
+    }
+
+
 def run_sheet_b7_dual_frame_edit_cures(
     mgr: ModelManager,
     edit_model: Any,
@@ -741,7 +766,7 @@ def run_sheet_b7_dual_frame_edit_cures(
     out_dir: Path,
     edit_res: int = 512,
 ) -> Dict[str, Any]:
-    """Sheet B7: Native 512px Dual-Frame z_src-Anchored Edits + 5D Camera Controller on Pre-Edit Nightmare Cases!"""
+    """Sheet B7: Native Dual-Frame z_src-Anchored Edits + 5D Camera Controller on Pre-Edit Nightmare Cases!"""
     t0 = time.monotonic()
     sh = 2.5 if edit_res <= 512 else 3.1
 
@@ -811,6 +836,7 @@ def run_sheet_b7_dual_frame_edit_cures(
 
     rows_vis: List[Tuple[str, List[Image.Image]]] = []
     rec_rows: List[Dict[str, Any]] = []
+    apple_removal_metrics: Optional[Dict[str, Any]] = None
     for row_lbl, src_p, seed, edits in src_specs:
         src_im = _run_t2i(mgr, src_p, width=edit_res, height=edit_res, seed=seed, steps=steps, cfg=4.5, shift=sh)
         z_src = mgr.vae_encode_pil(src_im)
@@ -824,9 +850,13 @@ def run_sheet_b7_dual_frame_edit_cures(
             )
             preds.append(ed_im)
             d_l1s.append(round(_img_l1(src_im, ed_im), 4))
+            if e_lbl == "Remove Red Apple":
+                apple_removal_metrics = _compute_red_object_removal_metrics(src_im, ed_im)
         rows_vis.append((f"{row_lbl}  (dSrc L1={d_l1s})", preds))
         rec_rows.append({"row": row_lbl, "edit_labels": [e[0] for e in edits], "l1_vs_src": d_l1s})
         print(f"  [B7 @ {edit_res}px] {row_lbl}: dSrc={d_l1s}", flush=True)
+    if apple_removal_metrics is not None:
+        print(f"  [B7 Apple Removal Twu31] {apple_removal_metrics}", flush=True)
 
     sheet = _compose_grid(
         f"BARRAGE B7 — Native {edit_res}px Dual-Frame z_src-Anchored Edits & 5D Camera Controller (Cure Verification)",
@@ -835,7 +865,13 @@ def run_sheet_b7_dual_frame_edit_cures(
     )
     out_p = out_dir / "barrage_B7_dual_frame_edit_cures_512px.png"
     sheet.save(out_p)
-    return {"sheet": str(out_p), "wall_s": round(time.monotonic() - t0, 1), "res": edit_res, "rows": rec_rows}
+    return {
+        "sheet": str(out_p),
+        "wall_s": round(time.monotonic() - t0, 1),
+        "res": edit_res,
+        "apple_removal_metrics": apple_removal_metrics,
+        "rows": rec_rows,
+    }
 
 
 def run_sheet_b8_zeroshot_768_edit_probe(
@@ -845,13 +881,13 @@ def run_sheet_b8_zeroshot_768_edit_probe(
     steps: int,
     out_dir: Path,
 ) -> Dict[str, Any]:
-    """Sheet B8: Zero-Shot 768px Dual-Frame Scene Edit Probe (tests 512px-trained edit_organ at 768x768!)."""
+    """Sheet B8: 768x768 Dual-Frame Scene Edit Probe (includes Twu31 inside-patch apple removal check!)."""
     t0 = time.monotonic()
     res768 = 768
     sh = 3.1
     cases = [
         (
-            "1. Zero-Shot 768px Portrait Edit (Hair | Burgundy Velvet Coat | Hold Coffee Mug)",
+            "1. 768px Portrait Edit (Hair | Burgundy Velvet Coat | Hold Coffee Mug)",
             "Editorial studio portrait photograph of a confident adult woman in her thirties wearing a tailored emerald green wool coat over a cream knit turtleneck, standing calmly in a warm sunlit loft studio",
             7801,
             [
@@ -861,7 +897,7 @@ def run_sheet_b8_zeroshot_768_edit_probe(
             ],
         ),
         (
-            "2. Zero-Shot 768px 5D Camera Orbit (Pier Walk -> Right Profile | From Behind | Bird's-Eye)",
+            "2. 768px 5D Camera Orbit (Pier Walk -> Right Profile | From Behind | Bird's-Eye)",
             "Full-body candid photograph of an adult woman wearing a camel trench coat and brown leather boots walking forward along a sunlit coastal wooden pier over turquoise ocean, crisp daylight, front view",
             7802,
             [
@@ -871,12 +907,12 @@ def run_sheet_b8_zeroshot_768_edit_probe(
             ],
         ),
         (
-            "3. Zero-Shot 768px Teapot & Apple (Midnight Neon | Pure Tri-X B&W | Remove Apple)",
+            "3. 768px Teapot & Apple (Midnight Neon | Polymer Claymation | Remove Apple)",
             "Fine-art tabletop still life photograph of an ornate antique vintage brass teapot beside a single glossy red apple on a warm sunlit oak table with soft parlor window bokeh behind",
             7803,
             [
                 ("Edit: Keep the exact same brass teapot, red apple, table, and framing locked. Relight the entire scene into dark rainy midnight blue-hour neon reflections with cyan and magenta highlights. | Tags: night, neon lights", None, 1.55),
-                ("Edit: Keep the exact same brass teapot, apple, table, and framing locked. Render the entire image in pure 100% monochrome black-and-white 35mm Tri-X silver-gelatin film with zero color anywhere. | Tags: monochrome, black and white", None, 1.55),
+                ("Edit: Keep the exact same brass teapot, apple, table, and framing locked. Render the entire scene as a handcrafted stop-motion 3D polymer claymation miniature diorama with soft macro studio lighting and subtle clay texture. | Tags: claymation, miniature, diorama", None, 1.45),
                 ("Edit: Keep the exact same brass teapot, oak table, window background, and lighting locked. Cleanly remove ONLY the red apple, reconstructing the continuous bare oak tabletop naturally. | Tags: object removal", None, 1.70),
             ],
         ),
@@ -884,6 +920,7 @@ def run_sheet_b8_zeroshot_768_edit_probe(
 
     rows_vis: List[Tuple[str, List[Image.Image]]] = []
     rec_rows: List[Dict[str, Any]] = []
+    apple_removal_metrics: Optional[Dict[str, Any]] = None
     for row_lbl, src_p, seed, edits in cases:
         src_im = _run_t2i(mgr, src_p, width=res768, height=res768, seed=seed, steps=steps, cfg=4.5, shift=sh)
         z_src = mgr.vae_encode_pil(src_im)
@@ -897,18 +934,28 @@ def run_sheet_b8_zeroshot_768_edit_probe(
             )
             preds.append(ed_im)
             d_l1s.append(round(_img_l1(src_im, ed_im), 4))
+            if "Remove Apple" in row_lbl and ei == 2:
+                apple_removal_metrics = _compute_red_object_removal_metrics(src_im, ed_im)
         rows_vis.append((f"{row_lbl}  (dSrc L1={d_l1s})", preds))
         rec_rows.append({"row": row_lbl, "l1_vs_src": d_l1s})
-        print(f"  [B8 @ 768px zero-shot] {row_lbl}: dSrc={d_l1s}", flush=True)
+        print(f"  [B8 @ 768px] {row_lbl}: dSrc={d_l1s}", flush=True)
+    if apple_removal_metrics is not None:
+        print(f"  [B8 768px Apple Removal Twu31] {apple_removal_metrics}", flush=True)
 
     sheet = _compose_grid(
-        "BARRAGE B8 — Zero-Shot 768px Dual-Frame Edit Generalization Probe (512px-trained edit_organ @ 768x768)",
-        ["1. Source 768px (z_src)", "2. Zero-Shot Edit 1", "3. Zero-Shot Edit 2", "4. Zero-Shot Edit 3"],
+        "BARRAGE B8 — 768x768 Dual-Frame Scene Edit Probe (Portrait, 5D Orbit, Neon, Claymation, Hero Removal)",
+        ["1. Source 768px (z_src)", "2. 768px Edit 1", "3. 768px Edit 2", "4. 768px Edit 3"],
         rows_vis, tile_sz=360,
     )
     out_p = out_dir / "barrage_B8_zeroshot_768px_edit_probe.png"
     sheet.save(out_p)
-    return {"sheet": str(out_p), "wall_s": round(time.monotonic() - t0, 1), "res": res768, "rows": rec_rows}
+    return {
+        "sheet": str(out_p),
+        "wall_s": round(time.monotonic() - t0, 1),
+        "res": res768,
+        "apple_removal_metrics": apple_removal_metrics,
+        "rows": rec_rows,
+    }
 
 
 def main() -> int:

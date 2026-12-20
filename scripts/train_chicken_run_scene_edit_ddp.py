@@ -38,6 +38,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -69,8 +70,66 @@ from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d
 STAGE_EDIT_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "256": {"steps": 1500, "micro_batch": 16, "grad_accum": 1, "lr": 6.0e-5, "organ_lr": 1.8e-4, "shift": 1.5, "grad_w": 0.06, "x0_w": 0.20},
     "512": {"steps": 3500, "micro_batch": 4,  "grad_accum": 4, "lr": 5.0e-5, "organ_lr": 1.5e-4, "shift": 2.5, "grad_w": 0.06, "x0_w": 0.20},
-    "768": {"steps": 2500, "micro_batch": 2,  "grad_accum": 8, "lr": 3.5e-5, "organ_lr": 1.0e-4, "shift": 3.1, "grad_w": 0.06, "x0_w": 0.20},
+    "768": {"steps": 3000, "micro_batch": 2,  "grad_accum": 8, "lr": 3.5e-5, "organ_lr": 1.05e-4, "shift": 3.1, "grad_w": 0.06, "x0_w": 0.20},
 }
+
+
+def build_per_sample_edit_spatial_weight_map(
+    edit_bbox: torch.Tensor,
+    gh: int,
+    gw: int,
+    *,
+    boost: float = 1.75,
+    is_remove: Optional[torch.Tensor] = None,
+    remove_boost: float = 3.5,
+) -> torch.Tensor:
+    """Mean-normalized `[B, gh*gw, 1]` spatial loss weights with extra inside-bbox boost on `spatial_remove`."""
+    B = int(edit_bbox.shape[0])
+    dev = edit_bbox.device
+    w_map = torch.ones((B, gh, gw), device=dev, dtype=torch.float32)
+    rem_flags = is_remove.detach().cpu().tolist() if is_remove is not None else [False] * B
+    bb_cpu = edit_bbox.detach().cpu().tolist()
+    for bi, (x0, y0, x1, y1) in enumerate(bb_cpu):
+        eff_boost = float(remove_boost) if bool(rem_flags[bi]) else float(boost)
+        if eff_boost <= 1.0:
+            continue
+        if x1 > x0 and y1 > y0:
+            ix0 = max(0, min(gw - 1, int(math.floor(x0 * gw))))
+            ix1 = max(ix0 + 1, min(gw, int(math.ceil(x1 * gw))))
+            iy0 = max(0, min(gh - 1, int(math.floor(y0 * gh))))
+            iy1 = max(iy0 + 1, min(gh, int(math.ceil(y1 * gh))))
+            w_map[bi, iy0:iy1, ix0:ix1] = eff_boost
+            w_map[bi] = w_map[bi] / w_map[bi].mean().clamp_min(1e-4)
+    return w_map.reshape(B, gh * gw, 1)
+
+
+def compute_teacher_preservation_losses(
+    v_pred_tok: torch.Tensor,
+    v_ref_tok: torch.Tensor,
+    t: torch.Tensor,
+    pred_3d: Optional[Dict[str, torch.Tensor]],
+    pred_3d_ref: Optional[Dict[str, torch.Tensor]],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute high-noise-weighted teacher velocity anchor (`L_vel_anchor`) & blind 3D spine lock (`L_3D_lock`).
+
+    Uses `w(t) = 0.5 + 1.5 * t^2` (DiffusionGrow / DCO pattern) to lock coarse layout & global palette
+    while matching `CoreSubPredictor3DHead`'s exact `depth_inv` and `normals_cam` outputs.
+    """
+    B = int(v_pred_tok.shape[0])
+    w_t = (0.5 + 1.5 * t.float().pow(2)).view(B, 1, 1)
+    l_anchor = (w_t * (v_pred_tok.float() - v_ref_tok.detach().float()).pow(2)).mean()
+
+    l_3d_lock = l_anchor.new_zeros(())
+    if pred_3d is not None and pred_3d_ref is not None:
+        if "depth_inv" in pred_3d and "depth_inv" in pred_3d_ref:
+            l_3d_lock = l_3d_lock + F.smooth_l1_loss(
+                pred_3d["depth_inv"].float(), pred_3d_ref["depth_inv"].detach().float()
+            )
+        if "normals_cam" in pred_3d and "normals_cam" in pred_3d_ref:
+            l_3d_lock = l_3d_lock + 0.5 * F.smooth_l1_loss(
+                pred_3d["normals_cam"].float(), pred_3d_ref["normals_cam"].detach().float()
+            )
+    return l_anchor, l_3d_lock
 
 
 def _move_edit_batch_to_device(cpu_b: Dict[str, Any], device: torch.device) -> Dict[str, Any]:
@@ -94,6 +153,8 @@ def _move_edit_batch_to_device(cpu_b: Dict[str, Any], device: torch.device) -> D
         "loose": cpu_b["loose"].to(device=device, dtype=torch.float32, non_blocking=True),
         "active": cpu_b["active"].to(device=device, dtype=torch.float32, non_blocking=True),
     }
+    if "is_remove" in cpu_b:
+        out["is_remove"] = cpu_b["is_remove"].to(device=device, non_blocking=True)
     if out["is_edit"]:
         out["z_src"] = cpu_b["z_src"].to(device=device, dtype=torch.float32, non_blocking=True)
         out["ref_active"] = cpu_b["ref_active"].to(device=device, dtype=torch.float32, non_blocking=True)
@@ -151,15 +212,15 @@ def run_edit_eval_and_sheet(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Pick diverse held-out validation rows spanning all available op_types (prioritizing forward/camera/swap/remove!)
-    want_ops = ["style_spectrum", "camera_angle", "spatial_swap", "spatial_add", "spatial_remove", "optics_shift", "mobility_3d"]
+    # Pick diverse held-out validation rows spanning all available op_types (prioritizing forward/repair/remove!)
+    want_ops = ["spatial_remove", "style_spectrum", "camera_angle", "spatial_swap", "spatial_add", "optics_shift", "mobility_3d", "hand_repair", "face_swap"]
     by_op: Dict[str, List[int]] = collections.defaultdict(list)
     for idx, r in enumerate(val_store.pairs):
-        if r["direction"] == "forward":
+        if r["direction"] in ("forward", "repair_to_base"):
             by_op[r["op_type"]].append(idx)
-    # Fallback to any direction if forward absent for some op
+    # Fallback to any direction (e.g. reverse(spatial_add) -> spatial_remove!) if forward absent for some op
     for idx, r in enumerate(val_store.pairs):
-        if not by_op[r["op_type"]]:
+        if len(by_op[r["op_type"]]) < 3:
             by_op[r["op_type"]].append(idx)
 
     chosen_idxs: List[int] = []
@@ -191,9 +252,10 @@ def run_edit_eval_and_sheet(
     rng_ev = random.Random(2026)
     row_cards: List[Tuple[Image.Image, Image.Image, Image.Image, Image.Image, str]] = []
     bg_l1s, dst_l1s, diff_srcs, cam_dst_l1s = [], [], [], []
+    rem_fg_dsts, rem_fg_srcs, rem_bgs, rem_sels = [], [], [], []
     per_row_metrics: List[Dict[str, Any]] = []
 
-    tile_sz = 384 if stage == "512" else 320
+    tile_sz = 384 if stage in ("512", "768") else 320
     for ri, pi in enumerate(chosen_idxs):
         meta = val_store.pairs[pi]
         bname = meta["bucket"]
@@ -258,26 +320,49 @@ def run_edit_eval_and_sheet(
         if meta["is_camera_orbit"]:
             cam_dst_l1s.append(l1_dst)
 
-        # Background stability outside edit bbox (for localized non-camera edits)
+        # Twu31 inside-patch & outside-bbox selectivity metrics (catches identity-copy removal shortcuts!)
         x0, y0, x1, y1 = meta["edit_bbox"]
         H_im, W_im = a_src.shape[:2]
         bg_l1 = float("nan")
+        fg_l1_dst = float("nan")
+        fg_l1_src = float("nan")
+        patch_sel = float("nan")
         if (not meta["is_camera_orbit"]) and (x1 > x0 and y1 > y0):
-            mask_bg = np.ones((H_im, W_im), dtype=bool)
-            mask_bg[int(y0 * H_im):int(y1 * H_im), int(x0 * W_im):int(x1 * W_im)] = False
+            mask_fg = np.zeros((H_im, W_im), dtype=bool)
+            iy0, iy1 = max(0, int(y0 * H_im)), min(H_im, max(int(y0 * H_im) + 1, int(y1 * H_im)))
+            ix0, ix1 = max(0, int(x0 * W_im)), min(W_im, max(int(x0 * W_im) + 1, int(x1 * W_im)))
+            mask_fg[iy0:iy1, ix0:ix1] = True
+            mask_bg = ~mask_fg
+            if mask_fg.any():
+                fg_l1_dst = float(np.abs(a_prd[mask_fg] - a_dst[mask_fg]).mean())
+                fg_l1_src = float(np.abs(a_prd[mask_fg] - a_src[mask_fg]).mean())
             if mask_bg.any():
                 bg_l1 = float(np.abs(a_prd[mask_bg] - a_src[mask_bg]).mean())
                 bg_l1s.append(bg_l1)
+            if mask_fg.any() and mask_bg.any():
+                patch_sel = float(fg_l1_src / max(bg_l1, 1e-4))
+            if meta["op_type"] == "spatial_remove" and not math.isnan(fg_l1_dst):
+                rem_fg_dsts.append(fg_l1_dst)
+                rem_fg_srcs.append(fg_l1_src)
+                if not math.isnan(bg_l1):
+                    rem_bgs.append(bg_l1)
+                if not math.isnan(patch_sel):
+                    rem_sels.append(patch_sel)
 
-        label = f"[{meta['op_type']} | {meta['direction']}] {meta['prompt_text'][:96]} (dstL1={l1_dst:.3f}, dSrc={l1_src:.3f})"
+        sel_tag = f", sel={patch_sel:.1f}x" if not math.isnan(patch_sel) else ""
+        label = f"[{meta['op_type']} | {meta['direction']}] {meta['prompt_text'][:84]} (dstL1={l1_dst:.3f}, dSrc={l1_src:.3f}{sel_tag})"
         row_cards.append((src_im, dst_im, pred_im, heat_im, label))
         per_row_metrics.append({
             "pair_id": meta["pair_id"],
             "op_type": meta["op_type"],
+            "direction": meta["direction"],
             "is_camera_orbit": meta["is_camera_orbit"],
             "l1_pred_vs_dst": round(l1_dst, 4),
             "l1_pred_vs_src": round(l1_src, 4),
+            "fg_l1_vs_dst": None if math.isnan(fg_l1_dst) else round(fg_l1_dst, 4),
+            "fg_l1_vs_src": None if math.isnan(fg_l1_src) else round(fg_l1_src, 4),
             "bg_l1_outside_bbox": None if math.isnan(bg_l1) else round(bg_l1, 4),
+            "patch_selectivity_ratio": None if math.isnan(patch_sel) else round(patch_sel, 3),
         })
 
     # Compose crisp labeled 4-column visual proof sheet: [Source | GT Target | Chicken-Run Edit | |Pred-Src|]
@@ -320,6 +405,13 @@ def run_edit_eval_and_sheet(
         "mean_l1_pred_vs_src": round(float(np.mean(diff_srcs)), 4) if diff_srcs else None,
         "mean_bg_l1_localized": round(float(np.mean(bg_l1s)), 4) if bg_l1s else None,
         "mean_camera_l1_vs_dst": round(float(np.mean(cam_dst_l1s)), 4) if cam_dst_l1s else None,
+        "spatial_remove_summary": {
+            "n_rows": len(rem_fg_dsts),
+            "mean_fg_l1_vs_dst": round(float(np.mean(rem_fg_dsts)), 4) if rem_fg_dsts else None,
+            "mean_fg_l1_vs_src": round(float(np.mean(rem_fg_srcs)), 4) if rem_fg_srcs else None,
+            "mean_bg_l1_vs_src": round(float(np.mean(rem_bgs)), 4) if rem_bgs else None,
+            "mean_patch_selectivity_ratio": round(float(np.mean(rem_sels)), 3) if rem_sels else None,
+        },
         "sheet_path": str(sheet_path),
         "rows": per_row_metrics,
     }
@@ -328,29 +420,37 @@ def run_edit_eval_and_sheet(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Multi-GPU Dual-Frame Scene Edit Full-Finetune Prototype (`chicken-run-edit-proto`)")
-    ap.add_argument("--stage", choices=["256", "512", "768"], default="512")
+    ap = argparse.ArgumentParser(description="Multi-GPU Dual-Frame Scene Edit Full-Finetune Trainer (`chicken-run-edit`)")
+    ap.add_argument("--stage", choices=["256", "512", "768"], default="768")
     ap.add_argument("--arch", choices=sorted(cr_train.ARCH_PRESETS.keys()), default="706m")
     ap.add_argument("--prep-repo", type=str, default=DEFAULT_EDIT_PREP_REPO)
     ap.add_argument("--local-prep-dir", type=str, default="/content/edit_prep_repo")
     ap.add_argument("--cache-root", type=str, default="/workspace/chicken_run_edit_cache")
     ap.add_argument("--latent-stats-json", type=str, required=True, help="Path to chicken-run latent_stats_apache.json")
-    ap.add_argument("--t2i-replay-shards", type=str, default="", help="Optional path to existing chicken-run shards_<stage> for 20% T2I replay")
-    ap.add_argument("--t2i-replay-prob", type=float, default=0.20, help="Fraction of steps running bit-exact T2I replay (when shards present)")
-    ap.add_argument("--resume-ckpt", type=str, required=True, help="chicken-run-apache v1.1 safetensors (or resumed edit ckpt)")
-    ap.add_argument("--out-dir", type=str, default="/content/chicken_run_edit_proto_512")
+    ap.add_argument("--t2i-replay-shards", type=str, default="", help="Path to existing chicken-run shards_<stage> for live T2I + SceneBlobBridge replay")
+    ap.add_argument("--t2i-replay-prob", type=float, default=0.28, help="Fraction of microbatches running bit-exact T2I + 3D-blob replay")
+    ap.add_argument("--require-t2i-replay", action="store_true", help="Fail fast if --t2i-replay-shards is missing or empty (prevents silent replay=OFF drift!)")
+    ap.add_argument("--resume-ckpt", type=str, required=True, help="Pristine chicken-run-apache v1.1 safetensors (or full resumed edit ckpt)")
+    ap.add_argument("--init-edit-organ-ckpt", type=str, default="", help="Optional existing edit checkpoint whose trained edit_organ.* weights warm-start the edit organ alongside pristine --resume-ckpt trunk")
+    ap.add_argument("--out-dir", type=str, default="/content/chicken_run_edit_v1_768")
     ap.add_argument("--steps", type=int, default=0)
     ap.add_argument("--micro-batch", type=int, default=0)
     ap.add_argument("--grad-accum", type=int, default=0)
     ap.add_argument("--lr", type=float, default=0.0)
     ap.add_argument("--organ-lr", type=float, default=0.0)
+    ap.add_argument("--imprint3d-lr-mult", type=float, default=0.35, help="LR multiplier on CoreImprint3D organ relative to trunk --lr")
+    ap.add_argument("--coop-lr-mult", type=float, default=0.35, help="LR multiplier on SceneBlobBridge coop organ relative to trunk --lr")
+    ap.add_argument("--scene-lr-mult", type=float, default=0.60, help="LR multiplier on LuciaSceneDocumentEncoder relative to trunk --lr")
     ap.add_argument("--muon-lr-ratio", type=float, default=6.0)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-steps", type=int, default=150)
     ap.add_argument("--edit-boost", type=float, default=1.75)
+    ap.add_argument("--remove-edit-boost", type=float, default=3.5, help="Inside-bbox spatial loss boost strictly on spatial_remove pairs")
+    ap.add_argument("--teacher-anchor-weight", type=float, default=0.25, help="Weight on frozen v1.1 teacher high-noise velocity anchoring (L_vel_anchor) during T2I replay")
+    ap.add_argument("--teacher-3d-lock-weight", type=float, default=0.15, help="Weight on frozen v1.1 mid-layer blind 3D spine lock (L_3D_lock) during T2I replay")
     ap.add_argument("--grad-weight", type=float, default=-1.0)
     ap.add_argument("--x0-weight", type=float, default=-1.0)
-    ap.add_argument("--w-3d", type=float, default=0.06)
+    ap.add_argument("--w-3d", type=float, default=0.04)
     ap.add_argument("--grad-checkpointing", action="store_true")
     ap.add_argument("--grad-sync-dtype", choices=["fp32", "bf16"], default="fp32")
     ap.add_argument("--save-every", type=int, default=1000)
@@ -359,13 +459,13 @@ def main() -> int:
     ap.add_argument("--eval-cfg-img", type=float, default=1.6)
     ap.add_argument("--eval-only", action="store_true")
     ap.add_argument("--no-phema", action="store_true")
-    ap.add_argument("--refresh-manifest", action="store_true", help="Force rebuilding edit_manifest_<stage>.json even if cached")
+    ap.add_argument("--refresh-manifest", action="store_true", help="Force rebuilding edit_manifest_<stage>.json and invalidating stale edit_cache_<stage> even if cached")
     ap.add_argument("--max-pairs", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.04)
-    ap.add_argument("--seed", type=int, default=20261219)
+    ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--upload-hf", action="store_true")
     ap.add_argument("--hf-upload-repo", type=str, default="AbstractPhil/lucia-diffusion-chicken-run")
-    ap.add_argument("--upload-stage-tag", type=str, default="edit_proto_512px_v0")
+    ap.add_argument("--upload-stage-tag", type=str, default="edit_v1_768px")
     args = ap.parse_args()
 
     rank, world, local_rank, device = cr_train.init_dist_if_launched()
@@ -393,6 +493,21 @@ def main() -> int:
     cache_root.mkdir(parents=True, exist_ok=True)
     stats_path = Path(args.latent_stats_json)
 
+    # 0. Fail-fast T2I replay verification BEFORE expensive edit caching!
+    t2i_store: Optional[ApacheMmapBucketStore] = None
+    t2i_pairs: List[Tuple[str, str]] = []
+    t2i_weights: List[float] = []
+    if args.t2i_replay_shards and Path(args.t2i_replay_shards).is_dir() and float(args.t2i_replay_prob) > 0.0:
+        t2i_store = ApacheMmapBucketStore(Path(args.t2i_replay_shards))
+        t2i_pairs, t2i_weights = cr_train.build_step_schedule_weights(t2i_store, weights_preset="v11_polish")
+        if not t2i_pairs:
+            t2i_store = None
+    if args.require_t2i_replay and t2i_store is None:
+        raise RuntimeError(
+            f"--require-t2i-replay is set, but --t2i-replay-shards={args.t2i_replay_shards!r} "
+            f"(prob={args.t2i_replay_prob}) could not load any valid Apache T2I replay buckets! Refusing to train with t2i_replay=OFF."
+        )
+
     # 1. Build paired relational-edit manifest on rank 0 & broadcast cache dir (reuse if already cached!)
     manifest_file = cache_root / f"edit_manifest_{stage}.json"
     if rank == 0:
@@ -400,6 +515,12 @@ def main() -> int:
             cached_m = json.loads(manifest_file.read_text(encoding="utf-8"))
             print(f"[EDIT-MANIFEST r0] Reusing cached {manifest_file} | {json.dumps(cached_m.get('stats', {}))}", flush=True)
         else:
+            if getattr(args, "refresh_manifest", False):
+                import shutil
+                stale_dir = cache_root / f"edit_cache_{stage}"
+                if stale_dir.is_dir():
+                    print(f"[EDIT-MANIFEST r0] --refresh-manifest clearing stale cache dir {stale_dir}", flush=True)
+                    shutil.rmtree(stale_dir, ignore_errors=True)
             tr_p, va_p, mstats = build_relational_edit_manifest(
                 prep_repo=args.prep_repo,
                 stage=stage,
@@ -426,12 +547,22 @@ def main() -> int:
         seed=args.seed,
     )
 
-    # 2. Build UnifiedFlowDiT + DualFrameSceneEditDiT and warm-start / resume
+    # 2. Build UnifiedFlowDiT + DualFrameSceneEditDiT and warm-start / hybrid-resume
     dit = cr_train.build_chicken_run_dit(args.arch, flow_shift=float(sdef["shift"]), fast_sdpa=True, device=device)
     model = DualFrameSceneEditDiT(dit, camera_dim=5).to(device=device, dtype=torch.float32)
-    load_mode = load_scene_edit_checkpoint(model, args.resume_ckpt, hf_token=tok_hf or None)
+    load_mode = load_scene_edit_checkpoint(
+        model,
+        args.resume_ckpt,
+        init_edit_organ_ckpt=(args.init_edit_organ_ckpt or None),
+        hf_token=tok_hf or None,
+    )
     if rank == 0:
-        print(f"[INIT] Loaded {args.resume_ckpt} (mode={load_mode})", flush=True)
+        print(
+            f"[INIT] Loaded trunk={args.resume_ckpt}"
+            + (f" + edit_organ={args.init_edit_organ_ckpt}" if args.init_edit_organ_ckpt else "")
+            + f" (mode={load_mode})",
+            flush=True,
+        )
 
     st_j = json.loads(stats_path.read_text(encoding="utf-8"))
     mean_32 = torch.tensor(st_j["mean_32"], dtype=torch.float32)
@@ -458,10 +589,36 @@ def main() -> int:
             dist.broadcast(p.data, src=0)
         dist.barrier()
 
+    # Optional frozen reference teacher (pristine v1.1 trunk, ~1.42 GB VRAM in bf16) for L_vel_anchor + L_3D_lock!
+    use_teacher = (t2i_store is not None) and (
+        float(args.teacher_anchor_weight) > 0.0 or float(args.teacher_3d_lock_weight) > 0.0
+    )
+    teacher_dit: Optional[nn.Module] = None
+    if use_teacher:
+        # Keep teacher weights in fp32 (2.84 GB VRAM, zero grad/opt/activation overhead):
+        # autocast runs the 24 trunk blocks at full bf16 speed while fp32_guard readouts stay exact fp32!
+        teacher_dit = cr_train.build_chicken_run_dit(args.arch, flow_shift=float(sdef["shift"]), fast_sdpa=True, device=device)
+        teacher_dit.load_state_dict(model.dit.state_dict(), strict=True)
+        teacher_dit = teacher_dit.to(device=device, dtype=torch.float32).eval()
+        for tp in teacher_dit.parameters():
+            tp.requires_grad_(False)
+        if rank == 0:
+            print(
+                f"[TEACHER] Frozen v1.1 reference teacher active (fp32 weights / bf16 autocast) | "
+                f"w_anchor={args.teacher_anchor_weight} | w_3d_lock={args.teacher_3d_lock_weight}",
+                flush=True,
+            )
+
+    imprint3d_lr = lr * float(args.imprint3d_lr_mult)
+    coop_lr = lr * float(args.coop_lr_mult)
+    scene_lr = lr * float(args.scene_lr_mult)
     groups, p_stats = build_scene_edit_param_groups(
         model,
         trunk_lr=lr,
         edit_organ_lr=organ_lr,
+        imprint3d_lr=imprint3d_lr,
+        scene_lr=scene_lr,
+        coop_lr=coop_lr,
         muon_lr_ratio=float(args.muon_lr_ratio),
         weight_decay=float(args.weight_decay),
     )
@@ -470,25 +627,17 @@ def main() -> int:
     opt = ab.DifferentialMuonAdamOptimizer(groups)
 
     edit_store = PairedSceneEditStore(edit_cache_dir, split="train")
-    t2i_store: Optional[ApacheMmapBucketStore] = None
-    t2i_pairs: List[Tuple[str, str]] = []
-    t2i_weights: List[float] = []
-    if args.t2i_replay_shards and Path(args.t2i_replay_shards).is_dir() and float(args.t2i_replay_prob) > 0.0:
-        t2i_store = ApacheMmapBucketStore(Path(args.t2i_replay_shards))
-        t2i_pairs, t2i_weights = cr_train.build_step_schedule_weights(t2i_store, weights_preset="v11_polish")
-        if not t2i_pairs:
-            t2i_store = None
-
     eff_batch = micro_batch * grad_accum * world
     if rank == 0:
         print(
-            f"\n=== CHICKEN-RUN SCENE EDIT PROTOTYPE ({args.arch.upper()} | STAGE {stage}px [{args.upload_stage_tag}] | {world} GPUs) ===\n"
+            f"\n=== CHICKEN-RUN SCENE EDIT ({args.arch.upper()} | STAGE {stage}px [{args.upload_stage_tag}] | {world} GPUs) ===\n"
             f"  load_mode={load_mode} | params={sum(p.numel() for p in all_params):,} | edit_organ={sum(p.numel() for p in model.edit_organ.parameters()):,}\n"
             f"  edit_train_pairs={len(edit_store.pairs):,} | val_pairs={len(val_store.pairs) if val_store else 0:,}\n"
-            f"  t2i_replay={'ON (' + str(int(args.t2i_replay_prob*100)) + '%)' if t2i_store is not None else 'OFF'}\n"
+            f"  t2i_replay={'ON (' + str(int(args.t2i_replay_prob*100)) + '% | ' + str(len(t2i_pairs)) + ' src-bkts)' if t2i_store is not None else 'OFF'}\n"
+            f"  teacher_anchor={'ON (w_vel=' + str(args.teacher_anchor_weight) + ', w_3d=' + str(args.teacher_3d_lock_weight) + ')' if teacher_dit is not None else 'OFF'}\n"
             f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
-            f"  steps={steps} ({steps * eff_batch:,} views) | trunk_lr={lr:.1e} | organ_lr={organ_lr:.1e}\n"
-            f"  grad_ckpt={bool(args.grad_checkpointing)} | grad_sync={args.grad_sync_dtype} | w_3d={args.w_3d}\n"
+            f"  steps={steps} ({steps * eff_batch:,} views) | trunk_lr={lr:.1e} | organ_lr={organ_lr:.1e} | scene={scene_lr:.1e} | i3d={imprint3d_lr:.1e} | coop={coop_lr:.1e}\n"
+            f"  edit_boost={args.edit_boost} | remove_edit_boost={args.remove_edit_boost} | grad_ckpt={bool(args.grad_checkpointing)} | grad_sync={args.grad_sync_dtype} | w_3d={args.w_3d}\n"
             f"  edit_buckets={edit_store.bucket_totals}",
             flush=True,
         )
@@ -501,7 +650,7 @@ def main() -> int:
     use_ac = device.type == "cuda"
 
     # Deterministic per-(step, ga) mode & bucket schedule shared across all ranks so shapes always match!
-    hist_vel_edit, hist_vel_t2i, hist_l3d = [], [], []
+    hist_vel_edit, hist_vel_t2i, hist_l3d, hist_anc, hist_l3k = [], [], [], [], []
     t0 = time.monotonic()
 
     for step in range(steps):
@@ -509,7 +658,8 @@ def main() -> int:
         opt.set_lr_scale(lr_mult)
         opt.zero_grad(set_to_none=True)
 
-        step_vel_e, step_vel_t, step_l3d = [], [], 0.0
+        step_vel_e, step_vel_t, step_anc, step_l3k = [], [], [], []
+        step_l3d = 0.0
         last_tag = ""
 
         for ga in range(grad_accum):
@@ -543,7 +693,14 @@ def main() -> int:
             v_tgt = eps - x0
             x_tok, gh, gw = _patchify_4d(xt, 2)
             v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
-            sp_w = cr_train.build_edit_spatial_weight_map(batch["edit_bbox"], gh, gw, boost=float(args.edit_boost))
+            sp_w = build_per_sample_edit_spatial_weight_map(
+                batch["edit_bbox"],
+                gh,
+                gw,
+                boost=float(args.edit_boost),
+                is_remove=batch.get("is_remove"),
+                remove_boost=float(args.remove_edit_boost),
+            )
 
             x_ref_tok: Optional[torch.Tensor] = None
             if batch["is_edit"]:
@@ -582,7 +739,41 @@ def main() -> int:
                 x0_weight=x0_w, grad_weight=grad_w,
             )
             l3 = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])["loss_3d"] if pred_3d is not None else l_vel.new_zeros(())
-            loss_micro = (l_flow + float(args.w_3d) * l3) / float(grad_accum)
+            loss_total = l_flow + float(args.w_3d) * l3
+
+            # Frozen v1.1 reference teacher velocity anchor (L_vel_anchor) + blind 3D spine lock (L_3D_lock) on T2I replay!
+            if (not batch["is_edit"]) and (teacher_dit is not None):
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+                    t_sc_enc = teacher_dit.scene_encoder(
+                        batch["sec_embs"], batch["sec_roles"], batch["sec_facets"],
+                        batch["sec_provs"], batch["sec_valid"], facet_only_mask=batch["facet_only"],
+                    )
+                    v_ref_tok, pred_3d_ref, _ = teacher_dit.forward_with_imprint3d(
+                        x_t=x_tok,
+                        t=t,
+                        height=gh,
+                        width=gw,
+                        cond=batch["cond"],
+                        cond_valid_mask=batch["cmask"],
+                        find_enabled=True,
+                        scene_cond=t_sc_enc.scene_tokens,
+                        scene_valid_mask=t_sc_enc.scene_mask,
+                        scene_global=t_sc_enc.scene_global,
+                        scene_scale=sc_scale,
+                        imprint3d_undertone=batch["u_in"],
+                        imprint3d_looseness=batch["loose"],
+                        imprint3d_active_mask=batch["active"],
+                        imprint3d_token_cluster_map=batch["cm_l2"],
+                        scene_blob_coop_scale=1.0,
+                        return_imprint3d_pred=True,
+                        return_imprint3d_writes=False,
+                    )
+                l_anc, l_3dk = compute_teacher_preservation_losses(v_pred_tok, v_ref_tok, t, pred_3d, pred_3d_ref)
+                loss_total = loss_total + float(args.teacher_anchor_weight) * l_anc + float(args.teacher_3d_lock_weight) * l_3dk
+                step_anc.append(float(l_anc.item()))
+                step_l3k.append(float(l_3dk.item()))
+
+            loss_micro = loss_total / float(grad_accum)
             if not torch.isfinite(loss_micro):
                 raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({last_tag}): {loss_micro.item()}")
             loss_micro.backward()
@@ -603,6 +794,10 @@ def main() -> int:
             hist_vel_edit.append(float(np.mean(step_vel_e)))
         if step_vel_t:
             hist_vel_t2i.append(float(np.mean(step_vel_t)))
+        if step_anc:
+            hist_anc.append(float(np.mean(step_anc)))
+        if step_l3k:
+            hist_l3k.append(float(np.mean(step_l3k)))
         hist_l3d.append(step_l3d)
 
         if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
@@ -611,12 +806,14 @@ def main() -> int:
             ve = float(np.mean(hist_vel_edit[-40:])) if hist_vel_edit else 0.0
             vt = float(np.mean(hist_vel_t2i[-40:])) if hist_vel_t2i else 0.0
             l3m = float(np.mean(hist_l3d[-40:]))
+            ancm = float(np.mean(hist_anc[-40:])) if hist_anc else 0.0
+            l3km = float(np.mean(hist_l3k[-40:])) if hist_l3k else 0.0
             vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
             eta_min = ((steps - (step + 1)) / max(sps, 1e-6)) / 60.0
             print(
                 f"  [edit-{stage} | step {step+1:5d}/{steps} | {last_tag:14s}] "
-                f"vel_edit={ve:.4f} vel_t2i={vt:.4f} l3d={l3m:.4f} | gn={gnorm:.2f} lr={lr_mult:.3f} | "
-                f"{1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_min:.1f}m",
+                f"vel_edit={ve:.4f} vel_t2i={vt:.4f} l3d={l3m:.4f} anc={ancm:.4f} l3k={l3km:.4f} | "
+                f"gn={gnorm:.2f} lr={lr_mult:.3f} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_min:.1f}m",
                 flush=True,
             )
 
@@ -644,6 +841,13 @@ def main() -> int:
             if dist.is_initialized():
                 dist.barrier()
 
+    # Release frozen reference teacher cleanly before VAE eval!
+    if teacher_dit is not None:
+        del teacher_dit
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
     # 3. Save final pHEMA g=8 checkpoint + run held-out edit proof sheet & quantitative metrics!
     model.gradient_checkpointing = False
     wall_s = time.monotonic() - t0
@@ -664,24 +868,38 @@ def main() -> int:
             cfg_text=args.eval_cfg_text, cfg_img=args.eval_cfg_img,
         )
         rec = {
-            "codename": "chicken-run-edit-proto",
+            "codename": "chicken-run-edit-v1",
             "arch": args.arch,
             "stage": stage,
             "upload_stage_tag": args.upload_stage_tag,
             "resume_ckpt": args.resume_ckpt,
+            "init_edit_organ_ckpt": args.init_edit_organ_ckpt or None,
+            "load_mode": load_mode,
             "steps": steps,
             "effective_batch": eff_batch,
+            "t2i_replay_active": t2i_store is not None,
+            "t2i_replay_prob": float(args.t2i_replay_prob) if t2i_store is not None else 0.0,
+            "preservation": {
+                "teacher_anchor_weight": float(args.teacher_anchor_weight) if use_teacher else 0.0,
+                "teacher_3d_lock_weight": float(args.teacher_3d_lock_weight) if use_teacher else 0.0,
+                "imprint3d_lr_mult": float(args.imprint3d_lr_mult),
+                "coop_lr_mult": float(args.coop_lr_mult),
+                "scene_lr_mult": float(args.scene_lr_mult),
+                "remove_edit_boost": float(args.remove_edit_boost),
+            },
             "wall_sec": round(wall_s, 1),
             "sec_per_step": round(wall_s / max(1, steps), 3),
             "vel_edit_start": round(float(np.mean(hist_vel_edit[:16])), 5) if hist_vel_edit else None,
             "vel_edit_end": round(float(np.mean(hist_vel_edit[-40:])), 5) if hist_vel_edit else None,
             "vel_t2i_end": round(float(np.mean(hist_vel_t2i[-40:])), 5) if hist_vel_t2i else None,
             "l3d_end": round(float(np.mean(hist_l3d[-40:])), 5) if hist_l3d else None,
+            "teacher_anchor_end": round(float(np.mean(hist_anc[-40:])), 5) if hist_anc else None,
+            "teacher_3d_lock_end": round(float(np.mean(hist_l3k[-40:])), 5) if hist_l3k else None,
             "eval_summary": {k: v for k, v in ev_metrics.items() if k != "rows"},
         }
         rec_p = out_dir / f"train_edit_receipt_{stage}px.json"
         rec_p.write_text(json.dumps(rec, indent=2), encoding="utf-8")
-        print(f"\n[DONE] Edit prototype complete! {json.dumps(rec, indent=2)}", flush=True)
+        print(f"\n[DONE] Edit training complete! {json.dumps(rec, indent=2)}", flush=True)
 
         if tok_hf and args.upload_hf:
             from huggingface_hub import HfApi
@@ -700,7 +918,7 @@ def main() -> int:
                         repo_id=args.hf_upload_repo,
                         repo_type="model",
                     )
-            print(f"[HF] Uploaded all edit prototype artifacts -> https://huggingface.co/{args.hf_upload_repo}/tree/main/stages/{args.upload_stage_tag}", flush=True)
+            print(f"[HF] Uploaded all edit artifacts -> https://huggingface.co/{args.hf_upload_repo}/tree/main/stages/{args.upload_stage_tag}", flush=True)
 
     if dist.is_initialized():
         dist.barrier()

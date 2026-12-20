@@ -53,21 +53,30 @@ from .corpus import (
 
 DEFAULT_EDIT_PREP_REPO = "AbstractPhil/qwen-image-edit-extractions-prep"
 
-# Balanced direction & op_type sampling targets (prevents 66% cross_facet from starving atomic forward edits!)
+# Balanced direction & op_type sampling targets (prevents cross_facet from starving atomic forward/repair edits!)
 DIRECTION_WEIGHTS: Dict[str, float] = {
     "forward": 0.45,
+    "repair_to_base": 0.45,
     "reverse": 0.25,
     "cross_facet": 0.30,
 }
 
 OP_TYPE_WEIGHTS: Dict[str, float] = {
-    "style_spectrum": 0.22,
-    "camera_angle": 0.22,
-    "optics_shift": 0.16,
+    "style_spectrum": 0.20,
+    "camera_angle": 0.20,
+    "spatial_remove": 0.16,  # Raised 0.09 -> 0.16 in v1 to cure sticky hero foreground removal
+    "optics_shift": 0.14,
     "spatial_swap": 0.12,
-    "spatial_add": 0.10,
-    "spatial_remove": 0.09,
-    "mobility_3d": 0.09,
+    "mobility_3d": 0.10,
+    "spatial_add": 0.08,
+    # Wave 6 precision pure-Apache edit primitives
+    "hand_repair": 0.14,
+    "face_swap": 0.12,
+    "object_align": 0.10,
+    "occlusion_flip": 0.10,
+    "grounding_physics": 0.08,
+    "horizon_align": 0.08,
+    "text_edit": 0.08,
 }
 
 
@@ -861,9 +870,11 @@ class PairedSceneEditStore:
             actives_3d.append(act3)
             facet_only.append(f_only)
 
+        is_rem = torch.tensor([self.pairs[pi]["op_type"] == "spatial_remove" for pi in pair_indices], dtype=torch.bool)
         out: Dict[str, Any] = {
             "spec": spec,
             "is_edit": True,
+            "is_remove": is_rem,
             "z_src": z_src,
             "x0": z_dst,
             "ref_active": ref_act,
