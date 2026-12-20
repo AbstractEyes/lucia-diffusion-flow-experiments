@@ -69,6 +69,7 @@ TIER_A_PHASE0_SHARDS: Tuple[str, ...] = (
     "data/train-00006-of-00010.parquet",
     "data/train-00007-of-00010.parquet",
     "data/train-00008-of-00010.parquet",
+    "data/train-00009-of-00010.parquet",
 )
 
 # Age-23+ / SFW safety regex (matches commercial_highres_specs strict policy)
@@ -358,17 +359,31 @@ def assign_qwen_aspect_bucket(w: int, h: int) -> Tuple[str, Tuple[int, int]]:
 
 
 def classify_scene_domain(text: str, dataset: str) -> str:
-    """Classify base scene into 4 clean edit-routing domains so every edit makes physical sense."""
+    """Classify base scene into 5 clean edit-routing domains so every edit makes physical sense."""
     low = f"{dataset} {text}".lower()
     if dataset in ("qwen_deepfashion_fused", "qwen_synth_characters_fused", "omniedit_humans_w3"):
         if any(w in low for w in ("full body", "full-body", "standing", "walking", "trousers", "jeans", "boots", "shoes", "skirt", "dress")):
             return "human_fullbody"
         return "human_portrait"
-    if any(w in low for w in ("portrait", "woman", "man", "person", "lady", "gentleman", "face", "smiling", "model", "wearing")):
-        if not any(w in low for w in ("statue", "sculpture", "painting", "doll", "mannequin")):
-            if any(w in low for w in ("standing", "walking", "full-body", "full body", "shoes", "boots", "pants")):
-                return "human_fullbody"
-            return "human_portrait"
+    # Only route generic datasets to human_portrait/fullbody when clearly a foreground person (NOT crowd/factory/landscape/statue!)
+    is_non_portrait_scene = any(
+        w in low for w in (
+            "statue", "sculpture", "painting", "doll", "mannequin", "crowd", "factory", "warehouse",
+            "aerial", "bird's-eye", "landscape", "cityscape", "mountain", "street view", "building",
+            "specimen", "taxidermy", "herbarium", "still life", "interior room", "living room",
+        )
+    )
+    is_explicit_person = bool(
+        re.search(
+            r"\b(portrait of|headshot|close-up of a (?:woman|man|person)|"
+            r"(?:a|one)\s+(?:young\s+|older\s+|smiling\s+)?(?:woman|man|lady|gentleman|model)\s+(?:standing|sitting|wearing|smiling|looking|posing|holding))\b",
+            low,
+        )
+    )
+    if is_explicit_person and not is_non_portrait_scene:
+        if any(w in low for w in ("standing", "walking", "full-body", "full body", "shoes", "boots", "pants")):
+            return "human_fullbody"
+        return "human_portrait"
     if any(w in low for w in ("table", "tabletop", "desk", "counter", "plate", "bowl", "cup", "mug", "vase", "teapot", "apple", "fruit", "bottle", "still life", "book", "flower", "food", "bread", "coffee")):
         return "stilllife_object"
     if any(w in low for w in ("cat", "dog", "puppy", "kitten", "bird", "bear", "rabbit", "bunny", "animal", "horse", "car", "bus", "train", "bicycle", "boat", "anime", "cartoon", "illustration", "storybook")):
@@ -379,14 +394,12 @@ def classify_scene_domain(text: str, dataset: str) -> str:
 def extract_hero_noun_for_removal(text: str, domain: str) -> str:
     """Extract a concrete, prominent foreground entity phrase from caption/SceneDoc for hero removal."""
     low = (text or "").strip()
-    # Look for 'see:' line in Lucia SceneDoc first
     see_line = ""
     for ln in low.splitlines():
         if ln.strip().lower().startswith("see:"):
             see_line = ln.split(":", 1)[1].strip()
             break
     src = see_line or low
-    # Concrete common prominent removable nouns (ordered concrete foreground props first!)
     prop_patterns = [
         r"\b((?:red|green|yellow|blue|white|black|wooden|ceramic|glass|brass|metal|vintage|small|large)\s+(?:apple|mug|cup|bowl|vase|teapot|bottle|lamp|chair|stool|bench|bag|basket|hat|book|clock|car|bicycle|boat|sign|umbrella|plant|pot|flowerpot|box|suitcase|dog|cat|bird))\b",
         r"\b(a\s+[a-z-]+\s+(?:mug|cup|bowl|vase|teapot|bottle|lamp|chair|bench|bag|basket|hat|book|umbrella|bicycle|sign|apple|orange|lemon|plant|pot|dog|cat|bird|car|boat|statue))\b",
@@ -421,14 +434,7 @@ def build_4_edits_for_base(
     rng: random.Random,
     edits_per_scene: int = 4,
 ) -> List[Dict[str, Any]]:
-    """Build 4 diverse, physically grounded, zero-slug edits per base scene hitting target Wave 7 mix!
-
-    Every scene gets:
-      - Slot 1 (Hero Removal OR Clean Add-for-Exact-Reverse-Removal — 25% of edits!)
-      - Slot 2 (9-Axis Style & Tactile Polymer Claymation / Cel Anime / Tri-X B&W / Optics — 25% of edits!)
-      - Slot 3 (Domain-matched Surgical Edit: Portrait Grooming/FaceSwap/Mobility/1-Way Hand Repair OR Spatial Swap/Align — 25% of edits!)
-      - Slot 4 (Clean 5D Camera Orbit with exact log(dist) vector + natural English + Booru tags — 25% of edits!)
-    """
+    """Build 4 diverse, physically grounded, zero-slug edits per base scene hitting target Wave 7 mix!"""
     edits: List[Dict[str, Any]] = []
 
     # --- SLOT 1: Hero Foreground Removal (60%) OR Clean Spatial Add (40% -> exact GT reverse removal!) ---
@@ -469,8 +475,8 @@ def build_4_edits_for_base(
             "scenedoc_delta": {"tier": "tier1_atomic", "facet": "PLACE", "field": "object_add", "entity": prop["entity"], "from": "empty", "to": prop["region"]},
         })
 
-    # --- SLOT 2: 9-Axis Tactile Style / Claymation / Cel Anime / Tri-X B&W (70%) OR Optics Shift (30%) ---
-    if rng.random() < 0.70:
+    # --- SLOT 2: 9-Axis Tactile Style / Claymation / Cel Anime / Tri-X B&W (72%) OR Optics Shift (28%) ---
+    if rng.random() < 0.72:
         s9 = _weighted_choice(rng, STYLE9_MEDIUM_POOL)
         edits.append({
             "op_id": f"w7_{s9['slug']}",
@@ -507,7 +513,6 @@ def build_4_edits_for_base(
     if domain in ("human_portrait", "human_fullbody"):
         r_h = rng.random()
         if r_h < 0.58:
-            # Surgical glasses, beard, hair color, outfit, jewelry!
             g = rng.choice(PORTRAIT_GROOMING_POOL)
             edits.append({
                 "op_id": f"w7_{g['slug']}",
@@ -524,7 +529,6 @@ def build_4_edits_for_base(
                 "scenedoc_delta": {"tier": "tier1_atomic", "facet": "HOLD", "field": g["slug"], "entity": g["entity"]},
             })
         elif r_h < 0.88:
-            # Face swap or 3D body mobility!
             p = rng.choice(PORTRAIT_PRECISION_POOL)
             edits.append({
                 "op_id": f"w7_{p['slug']}",
@@ -541,7 +545,6 @@ def build_4_edits_for_base(
                 "scenedoc_delta": {"tier": "tier1_atomic", "facet": "SEE", "field": p["op_type"], "entity": p["entity"]},
             })
         else:
-            # Strictly ONE-WAY Hand Repair (synthesizes degraded hand -> compounder pairs degraded_src -> clean_GT_base ONLY!)
             edits.append({
                 "op_id": "w7_hand_degrade_for_repair",
                 "op_type": "hand_repair",
@@ -571,7 +574,6 @@ def build_4_edits_for_base(
                 },
             })
     else:
-        # Still-life / Animal / Vehicle / Architecture: Swap, Align, Horizon, or 2nd Style/Optics!
         if rng.random() < 0.65:
             sw = rng.choice(SPATIAL_SWAP_OPS)
             otype = sw.get("op_type", "spatial_swap")
@@ -606,8 +608,9 @@ def build_4_edits_for_base(
                 "scenedoc_delta": {"tier": "tier2_facet", "facet": "LIGHT", "field": "relighting", "to": opt["slug"]},
             })
 
-    # --- SLOT 4: Clean 5D Camera Orbit (exact log(dist) 5D vector + fused Multiple-Angles-LoRA pass!) ---
-    cam = rng.choice(CAMERA_ORBIT_POOL)
+    # --- SLOT 4: Clean 5D Camera Orbit (prevent wide zoom-out hallucinations on tight portraits!) ---
+    cam_pool = [c for c in CAMERA_ORBIT_POOL if c["dist"] <= 1.0] if domain == "human_portrait" else list(CAMERA_ORBIT_POOL)
+    cam = rng.choice(cam_pool)
     cvec = camera_pose_to_5d_log(cam["az"], cam["el"], cam["dist"])
     edits.append({
         "op_id": f"w7_cam_{cam['slug']}",
@@ -646,8 +649,13 @@ def build_4_edits_for_base(
 # ---------------------------------------------------------------------------
 
 def passes_modern_color_gate(im: Image.Image, caption: str = "") -> bool:
-    """Fast modern color photo filter matching commercial_highres_specs (rejects B&W/sepia/vintage scans)."""
-    if re.search(r"\b(18\d\d|19[0-6]\d|engraving|etching|woodcut|daguerreotype|sepia|monochrome|black and white|postcard|newspaper|manuscript|map of)\b", caption or "", re.I):
+    """Fast modern color photo filter (rejects B&W/sepia/vintage scans & museum specimen cards)."""
+    if re.search(
+        r"\b(18\d\d|19[0-6]\d|engraving|etching|woodcut|daguerreotype|sepia|monochrome|black and white|"
+        r"postcard|newspaper|manuscript|map of|specimen|taxidermy|herbarium|catalog card|archive|museum tag)\b",
+        caption or "",
+        re.I,
+    ):
         return False
     thumb = im.convert("RGB").resize((64, 64), Image.BILINEAR)
     arr = np.asarray(thumb, dtype=np.float32) / 255.0
@@ -1096,6 +1104,8 @@ def harvest_tier_b_captioned_in_corpus_bases(
                             im0 = _decode_pil_bytes(fobj.read())
                             if im0 is None or min(im0.size) < 640:
                                 continue
+                            if "pd12m" in str(row.get("dataset") or "") and not passes_modern_color_gate(im0, str(row.get("lucia_scenedoc") or row.get("prompt") or "")):
+                                continue
                             fitted, asp, (bw, bh) = _fit_to_qwen_bucket(im0)
                             sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(row["sample_id"]))[:40]
                             skey = f"w7b_{sid}"
@@ -1186,17 +1196,16 @@ def build_worker_blueprints(
     n_ph0 = max(1, int(round(n_tot * 0.11)))
     n_art = max(0, int(round(n_tot * 0.05))) if n_tot >= 20 else 0
 
-    # 40% Tier B high-utility already-Lucia-9B captioned bases (train split ONLY!)
+    # 40% Tier B high-utility already-Lucia-9B captioned bases (train split ONLY; strictly modern color!)
     n_b = max(1, n_tot - (n_pd12m + n_oe + n_ph0 + n_art))
     tier_b_quotas = {
-        "pd12m_modern_w2": max(1, int(round(n_b * 0.24))),
-        "pd12m_highres": max(0, int(round(n_b * 0.10))),
-        "flickr2k_apache": max(0, int(round(n_b * 0.08))),
-        "qwen_deepfashion_fused": max(1, int(round(n_b * 0.16))),
-        "qwen_synth_characters_fused": max(1, int(round(n_b * 0.12))),
+        "pd12m_modern_w2": max(1, int(round(n_b * 0.28))),
+        "flickr2k_apache": max(0, int(round(n_b * 0.10))),
+        "qwen_deepfashion_fused": max(1, int(round(n_b * 0.19))),
+        "qwen_synth_characters_fused": max(1, int(round(n_b * 0.15))),
         "omniedit_humans_w3": max(0, int(round(n_b * 0.08))),
         "omniedit_3d": max(1, int(round(n_b * 0.10))),
-        "sdxl_qwen_phase0": max(1, int(round(n_b * 0.12))),
+        "sdxl_qwen_phase0": max(1, int(round(n_b * 0.10))),
     }
 
     bases_a = harvest_tier_a_unseen_bases(
