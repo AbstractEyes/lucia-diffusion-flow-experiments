@@ -258,11 +258,14 @@ class DifferentialMuonAdamOptimizer:
         self.adam_groups: List[Dict[str, Any]] = []
         self.muon_base_lrs: List[float] = []
         self.adam_base_lrs: List[float] = []
+        self.muon_group_names: List[str] = []
+        self.adam_group_names: List[str] = []
 
         for g in param_groups:
             params = [p for p in g["params"] if p.requires_grad]
             if not params:
                 continue
+            gname = str(g.get("name", ""))
             # Strict fp32 master-weight guard (prevents bf16 sub-ULP freezing!)
             for p in params:
                 if p.dtype != torch.float32:
@@ -274,6 +277,7 @@ class DifferentialMuonAdamOptimizer:
                 p_other = [p for p in params if p.ndim != 2]
                 if p2d:
                     self.muon_groups.append({
+                        "name": gname,
                         "params": p2d,
                         "lr": lr_val,
                         "weight_decay": wd_val,
@@ -283,12 +287,31 @@ class DifferentialMuonAdamOptimizer:
                         "adjust_lr_fn": adjust_lr_fn,
                     })
                     self.muon_base_lrs.append(lr_val)
+                    self.muon_group_names.append(gname)
                 if p_other:
-                    self.adam_groups.append({"params": p_other, "lr": lr_val, "weight_decay": wd_val, "betas": (0.9, 0.98), "eps": 1e-8})
-                    self.adam_base_lrs.append(lr_val)
+                    # Non-2D params cannot use Muon; never silently hand them the 3x-6x Muon LR!
+                    adam_fb_lr = float(g.get("adam_lr", lr_val / 3.0))
+                    self.adam_groups.append({
+                        "name": f"{gname}_adam_fallback" if gname else "adam_fallback",
+                        "params": p_other,
+                        "lr": adam_fb_lr,
+                        "weight_decay": 0.0,
+                        "betas": (0.9, 0.98),
+                        "eps": 1e-8,
+                    })
+                    self.adam_base_lrs.append(adam_fb_lr)
+                    self.adam_group_names.append(gname)
             else:
-                self.adam_groups.append({"params": params, "lr": lr_val, "weight_decay": wd_val, "betas": (0.9, 0.98), "eps": 1e-8})
+                self.adam_groups.append({
+                    "name": gname,
+                    "params": params,
+                    "lr": lr_val,
+                    "weight_decay": wd_val,
+                    "betas": (0.9, 0.98),
+                    "eps": 1e-8,
+                })
                 self.adam_base_lrs.append(lr_val)
+                self.adam_group_names.append(gname)
 
         self.muon_opt = torch.optim.Muon(self.muon_groups, lr=1e-4) if self.muon_groups else None
         if self.adam_groups:
@@ -311,6 +334,15 @@ class DifferentialMuonAdamOptimizer:
         if self.adam_opt is not None:
             for pg, blr in zip(self.adam_opt.param_groups, self.adam_base_lrs):
                 pg["lr"] = blr * s
+
+    def set_group_lr_scales(self, scale_fn: Any) -> None:
+        """Apply per-group LR scale `scale_fn(group_name) -> float` (supports independent organ vs trunk warmup)."""
+        if self.muon_opt is not None:
+            for pg, blr, gname in zip(self.muon_opt.param_groups, self.muon_base_lrs, self.muon_group_names):
+                pg["lr"] = blr * float(scale_fn(gname))
+        if self.adam_opt is not None:
+            for pg, blr, gname in zip(self.adam_opt.param_groups, self.adam_base_lrs, self.adam_group_names):
+                pg["lr"] = blr * float(scale_fn(gname))
 
     def step(self) -> None:
         if self.muon_opt is not None:

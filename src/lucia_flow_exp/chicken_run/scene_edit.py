@@ -262,6 +262,7 @@ class DualFrameSceneEditDiT(nn.Module):
                 scene_global=scene_global,
                 scene_scale=scene_scale,
                 cond_bridge_scale=cond_bridge_scale,
+                scene_fusion_scale=scene_fusion_scale,
                 imprint3d_undertone=imprint3d_undertone,
                 imprint3d_looseness=imprint3d_looseness,
                 imprint3d_scale=imprint3d_scale,
@@ -482,13 +483,14 @@ class DualFrameSceneEditDiT(nn.Module):
                 )
                 h = torch.cat((h_t_upd, h[:, n_tok:, :]), dim=1)
 
-        # Target-half fp32 final velocity readout
+        # Target-half fp32 final velocity readout (matches flow_dit.py pure-bf16/fp32 dtype guard)
         with fp32_guard(h.device):
-            hf = h[:, :n_tok, :].float()
-            tf = t_emb.float()
+            w_dt = dit.final_ada.weight.dtype
+            hf = h[:, :n_tok, :].to(dtype=w_dt)
+            tf = t_emb.to(dtype=w_dt)
             shift_f, scale_f = dit.final_ada(F.silu(tf)).chunk(2, dim=-1)
             hf = dit.final_norm(hf) * (1.0 + scale_f[:, None, :]) + shift_f[:, None, :]
-            v_pred = dit.patch_out(hf)
+            v_pred = dit.patch_out(hf.to(dtype=dit.patch_out.weight.dtype))
 
         pred_3d: Optional[Dict[str, torch.Tensor]] = None
         if return_imprint3d_pred and dit.imprint3d_subpredictor is not None and h_mid_for_3d is not None:
@@ -516,10 +518,10 @@ def build_scene_edit_param_groups(
 
     - All pretrained `dit` parameters route via `build_core_imprint3d_param_groups` (interior trunk
       matrices on Muon with `weight_decay`, readouts/organs on Adam `wd=0`).
-    - `edit_organ` interior 2D Linear weights (`ref_fc1`, `cam_fc1`) route to Muon (`wd=0`), while
-      ALL zero-born output projections (`ref_fc2`, `ref_time_mod`, `cam_fc2`), norms, biases, and
-      frame role embeddings (`tgt_role_emb`, `ref_role_emb`, `null_ref_emb`) stay strictly on Adam
-      with `weight_decay = 0.0`!
+    - `edit_organ` interior square matrix (`ref_fc1`) routes to Muon (`wd=0`), while ALL zero-born
+      output projections (`ref_fc2`, `ref_time_mod`, `cam_fc2`), tiny 5-scalar camera input embedder
+      (`cam_fc1`), norms, biases, and frame role embeddings (`tgt_role_emb`, `ref_role_emb`,
+      `null_ref_emb`) stay strictly on Adam with `weight_decay = 0.0`!
     """
     eff_i3d = trunk_lr if imprint3d_lr is None else float(imprint3d_lr)
     eff_sc = trunk_lr if scene_lr is None else float(scene_lr)
@@ -539,15 +541,15 @@ def build_scene_edit_param_groups(
         if not (g.get("muon", False) and str(g.get("name", "")).startswith("trunk")):
             g["weight_decay"] = 0.0
 
-    # Route edit_organ params cleanly: interior 2D matrices -> Muon (wd=0); zero-born readouts/embs -> Adam (wd=0)
+    # Route edit_organ params cleanly: interior square matrices -> Muon (wd=0); zero-born/embedder/1D -> Adam (wd=0)
     organ_muon: List[nn.Parameter] = []
     organ_adam: List[nn.Parameter] = []
-    zero_born_markers = ("ref_fc2", "ref_time_mod", "cam_fc2", "role_emb", "null_ref_emb", "norm", "bias")
+    adam_markers = ("ref_fc2", "ref_time_mod", "cam_fc1", "cam_fc2", "role_emb", "null_ref_emb", "norm", "bias")
     for n, p in model.edit_organ.named_parameters():
         if not p.requires_grad:
             continue
-        is_zero_born_or_1d = (p.ndim < 2) or any(tok in n for tok in zero_born_markers)
-        if is_zero_born_or_1d:
+        is_adam_only = (p.ndim < 2) or any(tok in n for tok in adam_markers)
+        if is_adam_only:
             organ_adam.append(p)
         else:
             organ_muon.append(p)

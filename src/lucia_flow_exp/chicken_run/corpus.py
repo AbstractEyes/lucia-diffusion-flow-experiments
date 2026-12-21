@@ -628,7 +628,15 @@ def cache_apache_corpus_ddp(
             total_mine += len(sub)
 
     pending_buckets = [b for b in my_buckets if not (shards_dir / b / f"part_r{rank}.pt").is_file()]
-    if not pending_buckets and stats_file.is_file():
+    local_need_work = bool(pending_buckets) or (not stats_file.is_file()) or (not (shards_dir / "uncond.pt").is_file())
+    if dist.is_initialized():
+        nw_t = torch.tensor([1 if local_need_work else 0], device=device, dtype=torch.int32)
+        dist.all_reduce(nw_t, op=dist.ReduceOp.MAX)
+        any_need_work = bool(nw_t.item() > 0)
+    else:
+        any_need_work = local_need_work
+
+    if not any_need_work:
         st_j = json.loads(stats_file.read_text(encoding="utf-8"))
         m32 = torch.tensor(st_j["mean_32"], dtype=torch.float32)
         s32 = torch.tensor(st_j["std_32"], dtype=torch.float32)

@@ -38,7 +38,7 @@ from PIL import Image, ImageOps
 from ..imprint_3d.blob_undertone import extract_undertone_from_real_image
 from ..imprint_3d.metrics_3d import coarsen_undertone_to_soft_blob
 from ..imprint_3d.primitive_blob_fitter import fit_primitive_blobs_from_masks_and_depth
-from geofractal.model.unified_flow_dit.lucia_scene import parse_lucia_document, render_with_section_spans
+from geofractal.model.unified_flow_dit.lucia_scene import PROVENANCE_TO_ID, parse_lucia_document, render_with_section_spans
 from .corpus import (
     ALL_CHICKEN_BUCKETS,
     MAX_CLUSTERS,
@@ -882,7 +882,7 @@ class PairedSceneEditStore:
         sec_embs = torch.zeros((B, MAX_SCENE_SECTIONS, 2048), dtype=torch.bfloat16)
         sec_roles = torch.zeros((B, MAX_SCENE_SECTIONS), dtype=torch.long)
         sec_facets = torch.zeros((B, MAX_SCENE_SECTIONS), dtype=torch.long)
-        sec_provs = torch.zeros((B, MAX_SCENE_SECTIONS), dtype=torch.long)
+        sec_provs = torch.full((B, MAX_SCENE_SECTIONS), PROVENANCE_TO_ID["unknown"], dtype=torch.long)
         sec_valid = torch.zeros((B, MAX_SCENE_SECTIONS), dtype=torch.bool)
         for bi, pi in enumerate(pair_indices):
             di = self.pairs[pi]["doc_idx"]
@@ -899,6 +899,7 @@ class PairedSceneEditStore:
         cam_vec = torch.tensor([self.pairs[pi]["camera_vec"] for pi in pair_indices], dtype=torch.float32)
         cam_act = torch.tensor([1.0 if self.pairs[pi]["is_camera_orbit"] else 0.0 for pi in pair_indices], dtype=torch.float32)
         edit_bb = torch.tensor([self.pairs[pi]["edit_bbox"] for pi in pair_indices], dtype=torch.float32)
+        is_rem = torch.tensor([self.pairs[pi]["op_type"] == "spatial_remove" for pi in pair_indices], dtype=torch.bool)
 
         u_emb_trim = self.uncond_emb[0, :max_len]
         u_msk_trim = self.uncond_mask[0, :max_len]
@@ -925,9 +926,12 @@ class PairedSceneEditStore:
 
             f_only = False
             if apply_dropout:
+                # Dual-Scale CFG alignment (strictly matching `sample_edit_midpoint_ode` branches —
+                # never trains an unused `ref_active=0 + edit_instruction` memorization path!):
+                #   8% v_uncond | 12% v_img | 28% Instruction-ONLY | 17% SceneDoc-ONLY | 35% Full Dual
                 r_cfg = rng.random()
-                if r_cfg < 0.05:
-                    # Pure unconditional (`v_uncond`): drop z_src, text, SceneDoc, camera, 3D!
+                if r_cfg < 0.08:
+                    # Pure unconditional (`v_uncond`): drop z_src, text, SceneDoc, camera, 3D, AND spatial edit boost!
                     ref_act[bi] = 0.0
                     z_src[bi].zero_()
                     cond[bi].copy_(u_emb_trim)
@@ -935,23 +939,22 @@ class PairedSceneEditStore:
                     sec_valid[bi].zero_()
                     cam_act[bi] = 0.0
                     act3 = 0.0
-                elif r_cfg < 0.15:
-                    # Image-only (`v_img` for Dual-Scale CFG): keep z_src, drop text, SceneDoc, camera, 3D!
+                    edit_bb[bi].zero_()
+                    is_rem[bi] = False
+                elif r_cfg < 0.20:
+                    # Image-only (`v_img` for Dual-Scale CFG): keep z_src, drop text, SceneDoc, camera, 3D, AND spatial edit boost!
                     cond[bi].copy_(u_emb_trim)
                     cmask[bi].copy_(u_msk_trim)
                     sec_valid[bi].zero_()
                     cam_act[bi] = 0.0
                     act3 = 0.0
-                elif r_cfg < 0.25:
-                    # Drop z_src only (pure T2I target synthesis on edit target!)
-                    ref_act[bi] = 0.0
-                    z_src[bi].zero_()
-                    cam_act[bi] = 0.0
-                elif r_cfg < 0.45:
+                    edit_bb[bi].zero_()
+                    is_rem[bi] = False
+                elif r_cfg < 0.48:
                     # Instruction / Booru Tags ONLY (no target SceneDoc required at inference!)
                     sec_valid[bi].zero_()
-                elif r_cfg < 0.60:
-                    # Target SceneDoc ONLY (pure structured SceneDoc-driven scene shift!)
+                elif r_cfg < 0.65 and bool(sec_valid[bi].any()):
+                    # Target SceneDoc ONLY (pure structured SceneDoc-driven scene shift; guarded against doc_idx < 0!)
                     cond[bi].copy_(u_emb_trim)
                     cmask[bi].copy_(u_msk_trim)
                     f_only = rng.random() < 0.30
@@ -967,7 +970,6 @@ class PairedSceneEditStore:
             actives_3d.append(act3)
             facet_only.append(f_only)
 
-        is_rem = torch.tensor([self.pairs[pi]["op_type"] == "spatial_remove" for pi in pair_indices], dtype=torch.bool)
         out: Dict[str, Any] = {
             "spec": spec,
             "is_edit": True,

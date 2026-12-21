@@ -51,8 +51,14 @@ def main() -> int:
     replay_manifest_p = cache_root / f"replay_manifest_{args.stage}.json"
     tok_hf = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
 
+    def _cache_fully_done() -> bool:
+        if not (shards_dir / "uncond.pt").is_file():
+            return False
+        return all((shards_dir / f".rank{r}_done.json").is_file() for r in range(max(1, world)))
+
+    already_done = _cache_fully_done()
     if rank == 0:
-        if (shards_dir / ".rank0_done.json").is_file():
+        if already_done:
             st_check = ApacheMmapBucketStore(shards_dir)
             print(f"[REPLAY-CACHE r0] Already built & verified: {shards_dir} ({sum(st_check.bucket_totals.values()):,} samples)", flush=True)
         else:
@@ -90,9 +96,12 @@ def main() -> int:
             )
 
     if dist.is_initialized():
+        done_t = torch.tensor([1 if already_done else 0], device=device, dtype=torch.int32)
+        dist.all_reduce(done_t, op=dist.ReduceOp.MIN)
+        already_done = bool(done_t.item() > 0)
         dist.barrier()
 
-    if not (shards_dir / ".rank0_done.json").is_file():
+    if not already_done:
         replay_rows = json.loads(replay_manifest_p.read_text(encoding="utf-8"))
         cache_apache_corpus_ddp(
             replay_rows,

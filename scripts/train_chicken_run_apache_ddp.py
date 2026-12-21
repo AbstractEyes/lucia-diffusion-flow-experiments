@@ -212,6 +212,8 @@ class FlatFp32GradSync:
 
     `sync_dtype="fp32"` (default) transfers exact fp32; `sync_dtype="bf16"` cuts wire traffic in
     half on 8-GPU PCIe hosts while preserving local fp32 gradient accumulation & fp32 master weights.
+    Strictly preserves `p.grad = None` for parameters inactive on ALL ranks so Muon/Adam never
+    step inactive organs along stale momentum or decoupled weight decay!
     """
 
     def __init__(
@@ -222,52 +224,67 @@ class FlatFp32GradSync:
         sync_dtype: str = "fp32",
     ) -> None:
         self.params = list(params)
+        self.device = device
         self.total = sum(int(p.numel()) for p in self.params)
         self.sync_dtype = str(sync_dtype).lower().strip()
         if self.sync_dtype not in ("fp32", "bf16"):
             raise ValueError(f"Unsupported sync_dtype={sync_dtype!r}; choose 'fp32' or 'bf16'")
         buf_dt = torch.bfloat16 if (self.sync_dtype == "bf16" and device.type == "cuda") else torch.float32
         self.buf = torch.empty((self.total,), device=device, dtype=buf_dt)
+        self._active_flags = torch.empty((len(self.params),), device=device, dtype=torch.int32)
 
     @torch.no_grad()
     def sync(self) -> None:
         if not dist.is_initialized() or dist.get_world_size() <= 1:
             return
         world = float(dist.get_world_size())
+        flags_cpu = [0] * len(self.params)
         off = 0
-        for p in self.params:
+        for idx, p in enumerate(self.params):
             n = int(p.numel())
             if p.grad is None:
                 self.buf[off : off + n].zero_()
             else:
+                flags_cpu[idx] = 1
                 self.buf[off : off + n].copy_(p.grad.detach().reshape(-1).to(dtype=self.buf.dtype))
             off += n
-        dist.all_reduce(self.buf, op=dist.ReduceOp.SUM)
+        self._active_flags.copy_(torch.tensor(flags_cpu, dtype=torch.int32))
+        work_buf = dist.all_reduce(self.buf, op=dist.ReduceOp.SUM, async_op=True)
+        work_flg = dist.all_reduce(self._active_flags, op=dist.ReduceOp.MAX, async_op=True)
+        work_flg.wait()
+        active_any = self._active_flags.tolist()
+        work_buf.wait()
         self.buf.div_(world)
         off = 0
-        for p in self.params:
+        for idx, p in enumerate(self.params):
             n = int(p.numel())
-            if p.grad is None:
-                p.grad = self.buf[off : off + n].view_as(p).to(dtype=p.dtype).clone()
-            else:
-                p.grad.copy_(self.buf[off : off + n].view_as(p).to(dtype=p.grad.dtype))
+            if active_any[idx] > 0:
+                if p.grad is None:
+                    p.grad = self.buf[off : off + n].view_as(p).to(dtype=p.dtype).clone()
+                else:
+                    p.grad.copy_(self.buf[off : off + n].view_as(p).to(dtype=p.grad.dtype))
             off += n
 
     def close(self) -> None:
         self.params.clear()
         self.buf = None
+        self._active_flags = None
 
 
 class AsyncBucketedGradSync:
     """Deadlock-proof overlapped bucketed NCCL gradient sync via `register_post_accumulate_grad_hook`.
 
     - Always-active trunk blocks (`dit.blocks.*`, ~82% of parameters) are grouped in reverse
-      layer order into ~4-block buckets. On the final microbatch (`ga == grad_accum - 1`),
-      calling `prepare_final_backward()` arms post-accumulate hooks that launch non-blocking
-      `dist.all_reduce(..., async_op=True)` while earlier blocks are still running backward!
-    - Conditional / organ parameters (`cond_bridge`, `scene_*`, `imprint3d_*`, `patch_*`, `edit_organ`)
-      are synced cleanly in one compact flat `all_reduce` inside `sync()` (zero deadlock risk even if
-      a modality is dropped on one rank!).
+      layer order into ~4-block buckets. Optional/conditional block params (such as
+      `find_attn.find_gain`, which never participates when `query_phases=None`) are excluded
+      from overlap buckets and routed to `tail_params` so 100% of trunk buckets reliably fire
+      non-blocking `dist.all_reduce(..., async_op=True)` while earlier blocks are still running
+      backward!
+    - Conditional / organ parameters (`cond_bridge`, `scene_*`, `imprint3d_*`, `patch_*`, `edit_organ`,
+      `find_gain`) are synced cleanly in one compact flat `all_reduce` inside `sync()` (zero deadlock
+      risk even if a modality is dropped on one rank!).
+    - Tracks per-parameter global activity (`ReduceOp.MAX`) so parameters with `p.grad is None`
+      across ALL ranks stay strictly `p.grad = None` (never materialized as zero tensors!).
     """
 
     def __init__(
@@ -278,6 +295,7 @@ class AsyncBucketedGradSync:
         *,
         sync_dtype: str = "fp32",
         blocks_per_bucket: int = 4,
+        exclude_name_substrings: Sequence[str] = ("find_gain",),
     ) -> None:
         self.all_params = list(all_params)
         self.device = device
@@ -287,8 +305,11 @@ class AsyncBucketedGradSync:
         self.buf_dt = torch.bfloat16 if (self.sync_dtype == "bf16" and device.type == "cuda") else torch.float32
         self._overlap_armed: bool = False
         self._hooks: List[Any] = []
+        self.overlap_hits: int = 0
+        self.fallback_hits: int = 0
+        excl_sub = tuple(str(s) for s in exclude_name_substrings)
 
-        # Partition always-active trunk blocks into reverse-order buckets
+        # Partition always-active trunk block parameters into reverse-order buckets
         trunk_param_ids: set[int] = set()
         self.buckets: List[Dict[str, Any]] = []
         n_blocks = len(blocks_module)
@@ -297,10 +318,13 @@ class AsyncBucketedGradSync:
             lo = max(0, start_hi - step_b)
             b_params: List[nn.Parameter] = []
             for bi in range(start_hi - 1, lo - 1, -1):
-                for p in blocks_module[bi].parameters():
-                    if p.requires_grad and id(p) not in trunk_param_ids:
-                        trunk_param_ids.add(id(p))
-                        b_params.append(p)
+                for pname, p in blocks_module[bi].named_parameters():
+                    if not p.requires_grad or id(p) in trunk_param_ids:
+                        continue
+                    if excl_sub and any(sub in pname for sub in excl_sub):
+                        continue
+                    trunk_param_ids.add(id(p))
+                    b_params.append(p)
             if not b_params:
                 continue
             b_total = sum(int(p.numel()) for p in b_params)
@@ -317,15 +341,20 @@ class AsyncBucketedGradSync:
                 "ready": 0,
                 "work": None,
                 "launched": False,
+                "overlapped": False,
             }
             self.buckets.append(bkt)
 
-        # Remaining organ / readout parameters synced via one small tail flat buffer
+        # Remaining organ / readout / optional-block parameters synced via one small tail flat buffer
         self.tail_params = [p for p in self.all_params if id(p) not in trunk_param_ids]
         self.tail_total = sum(int(p.numel()) for p in self.tail_params)
         self.tail_buf = (
             torch.empty((self.tail_total,), device=device, dtype=self.buf_dt) if self.tail_total > 0 else None
         )
+        self._flag_params: List[nn.Parameter] = [
+            p for bkt in self.buckets for p in bkt["params"]
+        ] + list(self.tail_params)
+        self._active_flags = torch.empty((len(self._flag_params),), device=device, dtype=torch.int32)
 
         # Register post-accumulate hooks only when multi-GPU distributed is active
         if dist.is_initialized() and dist.get_world_size() > 1 and hasattr(nn.Parameter, "register_post_accumulate_grad_hook"):
@@ -343,6 +372,8 @@ class AsyncBucketedGradSync:
                             _bkt["ready"] += 1
                             if _bkt["ready"] == len(_bkt["params"]) and not _bkt["launched"]:
                                 _bkt["launched"] = True
+                                _bkt["overlapped"] = True
+                                self.overlap_hits += 1
                                 _bkt["work"] = dist.all_reduce(_bkt["buf"], op=dist.ReduceOp.SUM, async_op=True)
                         return _hook
                     self._hooks.append(p.register_post_accumulate_grad_hook(_make_hook(bkt)))
@@ -355,6 +386,7 @@ class AsyncBucketedGradSync:
             bkt["ready"] = 0
             bkt["work"] = None
             bkt["launched"] = False
+            bkt["overlapped"] = False
         self._overlap_armed = True
 
     @torch.no_grad()
@@ -368,6 +400,7 @@ class AsyncBucketedGradSync:
         # Launch any trunk bucket that didn't auto-fire (safety guard -> deadlock impossible!)
         for bkt in self.buckets:
             if not bkt["launched"]:
+                self.fallback_hits += 1
                 for p in bkt["params"]:
                     off, n = bkt["offsets"][id(p)]
                     if p.grad is None:
@@ -377,7 +410,7 @@ class AsyncBucketedGradSync:
                 bkt["launched"] = True
                 bkt["work"] = dist.all_reduce(bkt["buf"], op=dist.ReduceOp.SUM, async_op=True)
 
-        # Launch tail organ/readout all-reduce concurrently while trunk buckets finish!
+        # Launch tail organ/readout all-reduce + global activity mask concurrently while trunk buckets finish!
         tail_work = None
         if self.tail_buf is not None and self.tail_params:
             off = 0
@@ -390,31 +423,42 @@ class AsyncBucketedGradSync:
                 off += n
             tail_work = dist.all_reduce(self.tail_buf, op=dist.ReduceOp.SUM, async_op=True)
 
-        # Unpack trunk buckets as they complete
+        flags_cpu = [1 if p.grad is not None else 0 for p in self._flag_params]
+        self._active_flags.copy_(torch.tensor(flags_cpu, dtype=torch.int32))
+        flags_work = dist.all_reduce(self._active_flags, op=dist.ReduceOp.MAX, async_op=True)
+        flags_work.wait()
+        active_any = self._active_flags.tolist()
+
+        # Unpack trunk buckets as they complete (preserving p.grad = None if inactive across all ranks!)
+        f_idx = 0
         for bkt in self.buckets:
             if bkt["work"] is not None:
                 bkt["work"].wait()
                 bkt["work"] = None
             bkt["buf"].div_(world)
             for p in bkt["params"]:
-                off, n = bkt["offsets"][id(p)]
-                if p.grad is None:
-                    p.grad = bkt["buf"][off : off + n].view_as(p).to(dtype=p.dtype).clone()
-                else:
-                    p.grad.copy_(bkt["buf"][off : off + n].view_as(p).to(dtype=p.grad.dtype))
+                if active_any[f_idx] > 0:
+                    off, n = bkt["offsets"][id(p)]
+                    if p.grad is None:
+                        p.grad = bkt["buf"][off : off + n].view_as(p).to(dtype=p.dtype).clone()
+                    else:
+                        p.grad.copy_(bkt["buf"][off : off + n].view_as(p).to(dtype=p.grad.dtype))
+                f_idx += 1
 
-        # Unpack tail buffer
+        # Unpack tail buffer (preserving p.grad = None for inactive organs like edit_organ on T2I / find_gain!)
         if tail_work is not None and self.tail_buf is not None:
             tail_work.wait()
             self.tail_buf.div_(world)
             off = 0
             for p in self.tail_params:
                 n = int(p.numel())
-                if p.grad is None:
-                    p.grad = self.tail_buf[off : off + n].view_as(p).to(dtype=p.dtype).clone()
-                else:
-                    p.grad.copy_(self.tail_buf[off : off + n].view_as(p).to(dtype=p.grad.dtype))
+                if active_any[f_idx] > 0:
+                    if p.grad is None:
+                        p.grad = self.tail_buf[off : off + n].view_as(p).to(dtype=p.dtype).clone()
+                    else:
+                        p.grad.copy_(self.tail_buf[off : off + n].view_as(p).to(dtype=p.grad.dtype))
                 off += n
+                f_idx += 1
 
     def close(self) -> None:
         """Remove C++ `post_accumulate_grad` hooks and release bucket buffers so Python GC can reclaim VRAM."""
@@ -434,6 +478,8 @@ class AsyncBucketedGradSync:
         self.all_params.clear()
         self.tail_params.clear()
         self.tail_buf = None
+        self._flag_params.clear()
+        self._active_flags = None
 
 
 def compile_dit_modules(dit: UnifiedFlowDiT, *, dynamic: bool = True, mode: str = "default") -> int:
@@ -559,21 +605,32 @@ def build_edit_spatial_weight_map(
     *,
     boost: float = 1.75,
 ) -> torch.Tensor:
-    """Return mean-normalized `[B, gh*gw, 1]` spatial loss weights boosting localized edit foreground regions."""
-    B = edit_bbox.shape[0]
+    """Return mean-normalized `[B, gh*gw, 1]` spatial loss weights boosting localized edit foreground regions (zero CPU sync)."""
+    B = int(edit_bbox.shape[0])
     dev = edit_bbox.device
-    w_map = torch.ones((B, gh, gw), device=dev, dtype=torch.float32)
-    if boost <= 1.0:
-        return w_map.reshape(B, gh * gw, 1)
-    bb_cpu = edit_bbox.detach().cpu().tolist()
-    for bi, (x0, y0, x1, y1) in enumerate(bb_cpu):
-        if x1 > x0 and y1 > y0:
-            ix0 = max(0, min(gw - 1, int(math.floor(x0 * gw))))
-            ix1 = max(ix0 + 1, min(gw, int(math.ceil(x1 * gw))))
-            iy0 = max(0, min(gh - 1, int(math.floor(y0 * gh))))
-            iy1 = max(iy0 + 1, min(gh, int(math.ceil(y1 * gh))))
-            w_map[bi, iy0:iy1, ix0:ix1] = float(boost)
-            w_map[bi] = w_map[bi] / w_map[bi].mean().clamp_min(1e-4)
+    if float(boost) <= 1.0:
+        return torch.ones((B, gh * gw, 1), device=dev, dtype=torch.float32)
+    bb = edit_bbox.detach().to(device=dev, dtype=torch.float32)
+    x0, y0, x1, y1 = bb[:, 0], bb[:, 1], bb[:, 2], bb[:, 3]
+    valid = (x1 > x0) & (y1 > y0)
+    ix0 = torch.floor(x0 * float(gw)).long().clamp(0, gw - 1)
+    ix1 = torch.maximum(ix0 + 1, torch.ceil(x1 * float(gw)).long().clamp(0, gw))
+    iy0 = torch.floor(y0 * float(gh)).long().clamp(0, gh - 1)
+    iy1 = torch.maximum(iy0 + 1, torch.ceil(y1 * float(gh)).long().clamp(0, gh))
+
+    gx = torch.arange(gw, device=dev, dtype=torch.long).view(1, 1, gw)
+    gy = torch.arange(gh, device=dev, dtype=torch.long).view(1, gh, 1)
+    in_box = (
+        valid[:, None, None]
+        & (gx >= ix0[:, None, None])
+        & (gx < ix1[:, None, None])
+        & (gy >= iy0[:, None, None])
+        & (gy < iy1[:, None, None])
+    )
+    ones = torch.ones((B, gh, gw), device=dev, dtype=torch.float32)
+    w_map = torch.where(in_box, torch.full_like(ones, float(boost)), ones)
+    mean_w = w_map.mean(dim=(1, 2), keepdim=True).clamp_min(1e-4)
+    w_map = torch.where(valid[:, None, None], w_map / mean_w, w_map)
     return w_map.reshape(B, gh * gw, 1)
 
 
@@ -647,7 +704,7 @@ def prepare_chicken_microbatch_cpu(
     u_l0 = raw["u_l0"]
     u_l2 = raw["u_l2"]
     cm_l2 = raw["cm_l2"]
-    edit_bb = raw["edit_bbox"]
+    edit_bb = raw["edit_bbox"].clone()
     cond = raw["cond"].clone()
     cmask = raw["cmask"].clone()
     sec_embs = raw["sec_embs"].clone()
@@ -689,17 +746,18 @@ def prepare_chicken_microbatch_cpu(
 
         rtxt = rng.random()
         if rtxt < 0.10:
-            # Pure unconditional CFG step (zero text, zero SceneDoc, zero 3D!)
+            # Pure unconditional CFG step (zero text, zero SceneDoc, zero 3D, uniform spatial weight!)
             cond[i].copy_(u_emb_trim)
             cmask[i].copy_(u_msk_trim)
             sec_valid[i].zero_()
+            edit_bb[i].zero_()
             act = 0.0
             f_only = False
         elif rtxt < t_eng_end:
             # Plain English ONLY (exact 0.0 SceneDoc skip so raw English works effortlessly!)
             sec_valid[i].zero_()
             f_only = False
-        elif rtxt < t_sdoc_end:
+        elif rtxt < t_sdoc_end and bool(sec_valid[i].any()):
             # SceneDoc ONLY (primary English dropped -> forces ZeroBorn scene blocks & solidifier wide open!)
             cond[i].copy_(u_emb_trim)
             cmask[i].copy_(u_msk_trim)
@@ -1609,7 +1667,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
 
     fp8_count = 0
     if str(args.fp8_interior).lower().strip() != "none":
-        fp8_count = configure_fp8_interior_blocks(dit, recipe=str(args.fp8_interior).lower().strip())
+        fp8_rec = configure_fp8_interior_blocks(dit, recipe=str(args.fp8_interior).lower().strip())
+        fp8_count = int(fp8_rec.get("converted", 0)) if isinstance(fp8_rec, dict) else int(fp8_rec)
         if rank == 0:
             print(f"[FP8] Converted {fp8_count} interior FlowDiTBlock Linear layers ({args.fp8_interior})", flush=True)
 
@@ -1705,6 +1764,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             print(f"  [COMPILE] In-place compiled {compiled_mods} DiT submodules (dynamic=True, mode={args.compile_mode})", flush=True)
 
     rng_local = random.Random(args.seed + rank * 10007)
+    rng_prefetch = random.Random(args.seed + rank * 10007 + 555)
     g_t = torch.Generator(device=device).manual_seed(args.seed + rank * 31337 + 19)
     use_ac = device.type == "cuda"
     t_sampling = str(args.t_sampling).lower().strip()
@@ -1722,7 +1782,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         store,
         micro_plan,
         micro_batch,
-        rng_local,
+        rng_prefetch,
         device,
         enabled=(not args.no_prefetch),
         lookahead=2,
@@ -1838,8 +1898,11 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             s_vel, s_grad, s_l3d, gnorm, fin_v = torch.stack(
                 [acc_vel, acc_grad, acc_l3d, gnorm_t.detach().float(), step_finite]
             ).tolist()
-            if fin_v < 0.5:
-                raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({last_bkt}/{last_src})")
+            if fin_v < 0.5 or (not math.isfinite(gnorm)):
+                raise RuntimeError(
+                    f"Non-finite loss/grad BEFORE opt.step() rank={rank} step={step} "
+                    f"({last_bkt}/{last_src}): fin={fin_v} gnorm={gnorm}"
+                )
             opt.step()
             if phema is not None:
                 phema.update(dit)
@@ -1891,6 +1954,12 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     finally:
         prefetcher.close()
 
+    overlap_hits = int(getattr(grad_sync, "overlap_hits", 0))
+    fallback_hits = int(getattr(grad_sync, "fallback_hits", 0))
+    # Free C++ grad-hook memory on ALL ranks before final eval & barrier!
+    if hasattr(grad_sync, "close"):
+        grad_sync.close()
+
     dit.set_gradient_checkpointing(False, every=1)
     wall_s = time.monotonic() - t0
     train_rec = {
@@ -1918,9 +1987,12 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         "grad_ckpt_every": int(args.grad_ckpt_every),
         "grad_sync_mode": str(args.grad_sync_mode),
         "grad_sync_dtype": args.grad_sync_dtype,
+        "grad_sync_overlap_hits": overlap_hits,
+        "grad_sync_fallback_hits": fallback_hits,
         "compile": bool(args.compile),
         "compile_mode": str(args.compile_mode),
         "fp8_interior": str(args.fp8_interior),
+        "fp8_converted": fp8_count,
         "t_sampling": t_sampling,
         "patch_mask_ratio": patch_mask_ratio,
         "patch_mask_unmasked_prob": patch_unmasked_prob,
@@ -1977,9 +2049,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             )
             print(f"[HF] Banked final {final_st.name} + receipt -> {args.hf_upload_repo}", flush=True)
 
-        # Free optimizer & C++ grad-hook memory before raw visual eval + HF AutoModel export
-        if hasattr(grad_sync, "close"):
-            grad_sync.close()
+        # Free optimizer memory before raw visual eval + HF AutoModel export
         del opt, grad_sync, phema
         gc.collect()
         if device.type == "cuda":

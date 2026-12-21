@@ -74,6 +74,27 @@ STAGE_EDIT_DEFAULTS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def compute_edit_group_lr_scales(
+    step: int,
+    total_steps: int,
+    *,
+    warmup_steps: int = 150,
+    organ_warmup_steps: int = 150,
+    min_ratio: float = 0.10,
+) -> Tuple[float, float]:
+    """Return `(organ_lr_mult, dit_lr_mult)` so freshly unfrozen `model.dit` gets its own smooth LR warmup."""
+    organ_scale = ab._cosine_lr_scale(step, total_steps, warmup_steps=warmup_steps, min_ratio=min_ratio)
+    ow = max(0, int(organ_warmup_steps))
+    if ow <= 0:
+        return organ_scale, organ_scale
+    if step < ow:
+        return organ_scale, 0.0
+    dit_total = max(1, int(total_steps) - ow)
+    dit_warm = min(max(1, int(warmup_steps)), max(1, dit_total // 10))
+    dit_scale = ab._cosine_lr_scale(step - ow, dit_total, warmup_steps=dit_warm, min_ratio=min_ratio)
+    return organ_scale, dit_scale
+
+
 def build_per_sample_edit_spatial_weight_map(
     edit_bbox: torch.Tensor,
     gh: int,
@@ -83,23 +104,39 @@ def build_per_sample_edit_spatial_weight_map(
     is_remove: Optional[torch.Tensor] = None,
     remove_boost: float = 3.5,
 ) -> torch.Tensor:
-    """Mean-normalized `[B, gh*gw, 1]` spatial loss weights with extra inside-bbox boost on `spatial_remove`."""
+    """Mean-normalized `[B, gh*gw, 1]` spatial loss weights with extra inside-bbox boost on `spatial_remove` (zero CPU sync)."""
     B = int(edit_bbox.shape[0])
     dev = edit_bbox.device
-    w_map = torch.ones((B, gh, gw), device=dev, dtype=torch.float32)
-    rem_flags = is_remove.detach().cpu().tolist() if is_remove is not None else [False] * B
-    bb_cpu = edit_bbox.detach().cpu().tolist()
-    for bi, (x0, y0, x1, y1) in enumerate(bb_cpu):
-        eff_boost = float(remove_boost) if bool(rem_flags[bi]) else float(boost)
-        if eff_boost <= 1.0:
-            continue
-        if x1 > x0 and y1 > y0:
-            ix0 = max(0, min(gw - 1, int(math.floor(x0 * gw))))
-            ix1 = max(ix0 + 1, min(gw, int(math.ceil(x1 * gw))))
-            iy0 = max(0, min(gh - 1, int(math.floor(y0 * gh))))
-            iy1 = max(iy0 + 1, min(gh, int(math.ceil(y1 * gh))))
-            w_map[bi, iy0:iy1, ix0:ix1] = eff_boost
-            w_map[bi] = w_map[bi] / w_map[bi].mean().clamp_min(1e-4)
+    bb = edit_bbox.detach().to(device=dev, dtype=torch.float32)
+    x0, y0, x1, y1 = bb[:, 0], bb[:, 1], bb[:, 2], bb[:, 3]
+    if is_remove is not None:
+        rem = is_remove.detach().to(device=dev, dtype=torch.bool).reshape(B)
+        eff_boost = torch.where(
+            rem,
+            torch.full((B,), float(remove_boost), device=dev, dtype=torch.float32),
+            torch.full((B,), float(boost), device=dev, dtype=torch.float32),
+        )
+    else:
+        eff_boost = torch.full((B,), float(boost), device=dev, dtype=torch.float32)
+
+    valid = (x1 > x0) & (y1 > y0) & (eff_boost > 1.0)
+    ix0 = torch.floor(x0 * float(gw)).long().clamp(0, gw - 1)
+    ix1 = torch.maximum(ix0 + 1, torch.ceil(x1 * float(gw)).long().clamp(0, gw))
+    iy0 = torch.floor(y0 * float(gh)).long().clamp(0, gh - 1)
+    iy1 = torch.maximum(iy0 + 1, torch.ceil(y1 * float(gh)).long().clamp(0, gh))
+
+    gx = torch.arange(gw, device=dev, dtype=torch.long).view(1, 1, gw)
+    gy = torch.arange(gh, device=dev, dtype=torch.long).view(1, gh, 1)
+    in_box = (
+        valid[:, None, None]
+        & (gx >= ix0[:, None, None])
+        & (gx < ix1[:, None, None])
+        & (gy >= iy0[:, None, None])
+        & (gy < iy1[:, None, None])
+    )
+    w_map = torch.where(in_box, eff_boost[:, None, None], torch.ones((B, gh, gw), device=dev, dtype=torch.float32))
+    mean_w = w_map.mean(dim=(1, 2), keepdim=True).clamp_min(1e-4)
+    w_map = torch.where(valid[:, None, None], w_map / mean_w, w_map)
     return w_map.reshape(B, gh * gw, 1)
 
 
@@ -682,8 +719,18 @@ def main() -> int:
     t0 = time.monotonic()
 
     for step in range(steps):
-        lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=int(args.warmup_steps), min_ratio=0.10)
-        opt.set_lr_scale(lr_mult)
+        organ_warm = max(0, int(args.organ_warmup_steps))
+        in_organ_warmup = organ_warm > 0 and step < organ_warm
+        organ_lr_mult, dit_lr_mult = compute_edit_group_lr_scales(
+            step,
+            steps,
+            warmup_steps=int(args.warmup_steps),
+            organ_warmup_steps=organ_warm,
+            min_ratio=0.10,
+        )
+        opt.set_group_lr_scales(
+            lambda gname, _o=organ_lr_mult, _d=dit_lr_mult: _o if str(gname).startswith("edit_organ") else _d
+        )
         opt.zero_grad(set_to_none=True)
 
         # Accumulate per-microbatch scalars strictly on GPU (zero CUDA stream syncs during grad_accum!)
@@ -692,13 +739,14 @@ def main() -> int:
         acc_anc = torch.zeros((), device=device, dtype=torch.float32)
         acc_l3k = torch.zeros((), device=device, dtype=torch.float32)
         acc_l3d = torch.zeros((), device=device, dtype=torch.float32)
-        acc_loss_check = torch.zeros((), device=device, dtype=torch.float32)
+        step_finite = torch.ones((), device=device, dtype=torch.float32)
         n_vel_e = n_vel_t = n_anc = 0
         last_tag = ""
 
         for ga in range(grad_accum):
             rng_plan = random.Random(args.seed * 197 + step * 31 + ga)
-            do_t2i = (t2i_store is not None) and (rng_plan.random() < float(args.t2i_replay_prob))
+            # During organ_warmup, model.dit grads are discarded so skip T2I replay (which never invokes edit_organ!)
+            do_t2i = (not in_organ_warmup) and (t2i_store is not None) and (rng_plan.random() < float(args.t2i_replay_prob))
 
             if do_t2i and t2i_store is not None:
                 src_name, bkt_name = rng_plan.choices(t2i_pairs, weights=t2i_weights, k=1)[0]
@@ -812,11 +860,11 @@ def main() -> int:
                 n_anc += 1
 
             loss_micro = loss_total / float(grad_accum)
+            step_finite = step_finite * torch.isfinite(loss_micro).float()
             if ga == grad_accum - 1 and hasattr(grad_sync, "prepare_final_backward"):
                 grad_sync.prepare_final_backward()
             loss_micro.backward()
 
-            acc_loss_check = acc_loss_check + loss_micro.detach()
             if batch["is_edit"]:
                 acc_vel_e = acc_vel_e + l_vel.detach()
                 n_vel_e += 1
@@ -826,32 +874,40 @@ def main() -> int:
             acc_l3d = acc_l3d + l3.detach() / float(grad_accum)
 
         grad_sync.sync()
-        if int(args.organ_warmup_steps) > 0 and step < int(args.organ_warmup_steps):
-            # Keep pristine v1.1 trunk & 3D organs strictly untouched while edit_organ aligns to v1.1's hidden basis!
+        if in_organ_warmup:
+            # STRICTLY detach trunk & 3D organs via `p.grad = None` (NEVER `zero_()`!) so Muon
+            # decoupled weight decay & Adam `state['step']` bias-correction counters stay bit-untouched!
             for p in model.dit.parameters():
-                if p.grad is not None:
-                    p.grad.zero_()
+                p.grad = None
         gnorm_t = torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
+
+        # Single fused pre-step telemetry + finiteness guard (checks BOTH loss AND grad norm BEFORE opt.step()!)
+        s_ve, s_vt, s_anc, s_l3k, s_l3d, gnorm, fin_v = torch.stack([
+            acc_vel_e / float(max(1, n_vel_e)),
+            acc_vel_t / float(max(1, n_vel_t)),
+            acc_anc / float(max(1, n_anc)),
+            acc_l3k / float(max(1, n_anc)),
+            acc_l3d,
+            gnorm_t.detach().float(),
+            step_finite,
+        ]).tolist()
+        if fin_v < 0.5 or (not math.isfinite(gnorm)):
+            raise RuntimeError(
+                f"Non-finite loss/grad BEFORE opt.step() rank={rank} step={step} ({last_tag}): "
+                f"fin={fin_v} gnorm={gnorm}"
+            )
         opt.step()
         if phema is not None:
             phema.update(model)
 
-        # Single non-blocking step telemetry sync (only 1 CPU read per optimizer step instead of 4*grad_accum!)
-        is_log_step = ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0)
-        if is_log_step or (step < 5):
-            if not bool(torch.isfinite(acc_loss_check).item()):
-                raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({last_tag}): {acc_loss_check.item()}")
-            gnorm = float(gnorm_t.item())
-            if n_vel_e > 0:
-                hist_vel_edit.append(float((acc_vel_e / n_vel_e).item()))
-            if n_vel_t > 0:
-                hist_vel_t2i.append(float((acc_vel_t / n_vel_t).item()))
-            if n_anc > 0:
-                hist_anc.append(float((acc_anc / n_anc).item()))
-                hist_l3k.append(float((acc_l3k / n_anc).item()))
-            hist_l3d.append(float(acc_l3d.item()))
-        else:
-            gnorm = 0.0
+        if n_vel_e > 0:
+            hist_vel_edit.append(float(s_ve))
+        if n_vel_t > 0:
+            hist_vel_t2i.append(float(s_vt))
+        if n_anc > 0:
+            hist_anc.append(float(s_anc))
+            hist_l3k.append(float(s_l3k))
+        hist_l3d.append(float(s_l3d))
 
         if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
             elapsed = time.monotonic() - t0
@@ -863,11 +919,11 @@ def main() -> int:
             l3km = float(np.mean(hist_l3k[-40:])) if hist_l3k else 0.0
             vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
             eta_min = ((steps - (step + 1)) / max(sps, 1e-6)) / 60.0
-            wtag = " [ORGAN-WARMUP]" if (int(args.organ_warmup_steps) > 0 and step < int(args.organ_warmup_steps)) else ""
+            wtag = " [ORGAN-WARMUP]" if in_organ_warmup else ""
             print(
                 f"  [edit-{stage} | step {step+1:5d}/{steps} | {last_tag:14s}]{wtag} "
                 f"vel_edit={ve:.4f} vel_t2i={vt:.4f} l3d={l3m:.4f} anc={ancm:.4f} l3k={l3km:.4f} | "
-                f"gn={gnorm:.2f} lr={lr_mult:.3f} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_min:.1f}m",
+                f"gn={gnorm:.2f} lr=({organ_lr_mult:.3f}/{dit_lr_mult:.3f}) | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_min:.1f}m",
                 flush=True,
             )
 
@@ -929,7 +985,9 @@ def main() -> int:
             if dist.is_initialized():
                 dist.barrier()
 
-    # Release frozen reference teacher & C++ grad hooks cleanly before VAE eval!
+    overlap_hits = int(getattr(grad_sync, "overlap_hits", 0))
+    fallback_hits = int(getattr(grad_sync, "fallback_hits", 0))
+    # Release frozen reference teacher & C++ grad hooks cleanly on ALL ranks before VAE eval!
     if hasattr(grad_sync, "close"):
         grad_sync.close()
     if teacher_dit is not None:
@@ -939,7 +997,7 @@ def main() -> int:
             torch.cuda.empty_cache()
 
     # 3. Save final pHEMA g=8 checkpoint + run held-out edit proof sheet & quantitative metrics!
-    model.gradient_checkpointing = False
+    model.dit.set_gradient_checkpointing(False, every=1)
     wall_s = time.monotonic() - t0
     if rank == 0:
         final_p = out_dir / f"chicken_run_edit_{args.arch}_{args.upload_stage_tag}_phema_g8.safetensors"
@@ -967,6 +1025,8 @@ def main() -> int:
             "load_mode": load_mode,
             "steps": steps,
             "effective_batch": eff_batch,
+            "grad_sync_overlap_hits": overlap_hits,
+            "grad_sync_fallback_hits": fallback_hits,
             "t2i_replay_active": t2i_store is not None,
             "t2i_replay_prob": float(args.t2i_replay_prob) if t2i_store is not None else 0.0,
             "preservation": {
