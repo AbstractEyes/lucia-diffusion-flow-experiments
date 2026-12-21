@@ -447,7 +447,8 @@ def _bench_train_config(
             syncer: Any = td.AsyncBucketedGradSync(all_params, core_dit.blocks, device=device, sync_dtype="fp32", blocks_per_bucket=4)
         else:
             syncer = td.FlatFp32GradSync(all_params, device=device, sync_dtype="fp32")
-        phema = PostHocEMA(model, gammas=(8.0, 16.0)) if rank == 0 else None
+        # Keep pHEMA symmetric across all ranks during benchmarks so Rank 0 can never hit an asymmetric OOM!
+        phema = PostHocEMA(model, gammas=(8.0, 16.0))
 
         model.train()
         core_dit.set_gradient_checkpointing(bool(grad_ckpt), every=max(1, int(grad_ckpt_every)))
@@ -619,19 +620,19 @@ def run_phase_a_benchmarks(
         dict(label="1024_M0_legacy", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=True, grad_ckpt=True, grad_ckpt_every=1, grad_sync_mode="flat", do_compile=False),
         dict(label="1024_M2_selckpt2_overlap", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=False),
         dict(label="1024_M3_compiled_selckpt2", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True),
-        dict(label="1024_M5_compiled_patchmask30", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=False, grad_ckpt=False, grad_ckpt_every=1, grad_sync_mode="overlap", do_compile=True, patch_mask_ratio=0.30),
-        # --- 768x768 Dual-Frame Scene Edit (B_eff=32 on 4 GPUs: MB=4, GA=2) ---
-        dict(label="edit768_M0_legacy", lat_h=96, lat_w=96, micro_batch=4, grad_accum=2, is_edit=True, legacy_mode=True, grad_ckpt=True, grad_ckpt_every=1, grad_sync_mode="flat", do_compile=False),
-        dict(label="edit768_M2_selckpt2_overlap", lat_h=96, lat_w=96, micro_batch=4, grad_accum=2, is_edit=True, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=False),
-        dict(label="edit768_M3_compiled_selckpt2", lat_h=96, lat_w=96, micro_batch=4, grad_accum=2, is_edit=True, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True),
+        dict(label="1024_M5_compiled_patchmask30", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True, patch_mask_ratio=0.30),
+        # --- 768x768 Dual-Frame Scene Edit (B_eff=32 on 4 GPUs: MB=2, GA=4 — matches edit_v2_768px VRAM envelope!) ---
+        dict(label="edit768_M0_legacy", lat_h=96, lat_w=96, micro_batch=2, grad_accum=4, is_edit=True, legacy_mode=True, grad_ckpt=True, grad_ckpt_every=1, grad_sync_mode="flat", do_compile=False),
+        dict(label="edit768_M2_selckpt2_overlap", lat_h=96, lat_w=96, micro_batch=2, grad_accum=4, is_edit=True, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=False),
+        dict(label="edit768_M3_compiled_selckpt2", lat_h=96, lat_w=96, micro_batch=2, grad_accum=4, is_edit=True, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True),
     ]
     if has_torchao:
         train_specs.extend([
             dict(label="256_M4_compiled_fp8", lat_h=32, lat_w=32, micro_batch=32, grad_accum=1, legacy_mode=False, grad_ckpt=False, grad_ckpt_every=1, grad_sync_mode="overlap", do_compile=True, fp8_recipe="tensorwise"),
             dict(label="768_M4_compiled_fp8", lat_h=96, lat_w=96, micro_batch=8, grad_accum=2, legacy_mode=False, grad_ckpt=False, grad_ckpt_every=1, grad_sync_mode="overlap", do_compile=True, fp8_recipe="tensorwise"),
             dict(label="1024_M4_compiled_fp8", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True, fp8_recipe="tensorwise"),
-            dict(label="1024_M5b_compiled_fp8_pm30", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=False, grad_ckpt=False, grad_ckpt_every=1, grad_sync_mode="overlap", do_compile=True, fp8_recipe="tensorwise", patch_mask_ratio=0.30),
-            dict(label="edit768_M4_compiled_fp8", lat_h=96, lat_w=96, micro_batch=4, grad_accum=2, is_edit=True, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True, fp8_recipe="tensorwise"),
+            dict(label="1024_M5b_compiled_fp8_pm30", lat_h=128, lat_w=128, micro_batch=4, grad_accum=2, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True, fp8_recipe="tensorwise", patch_mask_ratio=0.30),
+            dict(label="edit768_M4_compiled_fp8", lat_h=96, lat_w=96, micro_batch=2, grad_accum=4, is_edit=True, legacy_mode=False, grad_ckpt=True, grad_ckpt_every=2, grad_sync_mode="overlap", do_compile=True, fp8_recipe="tensorwise"),
         ])
 
     train_results: List[Dict[str, Any]] = []
