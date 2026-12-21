@@ -1768,7 +1768,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                     rng_m = random.Random(args.seed * 997 + step * 31 + ga)
                     if rng_m.random() >= patch_unmasked_prob:
                         full_n = int(gh * gw)
-                        n_keep = max(16, int(round(full_n * (1.0 - patch_mask_ratio))))
+                        n_keep = max(16, (int(round(full_n * (1.0 - patch_mask_ratio))) // 16) * 16)
                         if n_keep < full_n:
                             token_indices = torch.randperm(full_n, generator=g_t, device=device)[:n_keep].sort().values
                             x_tok = x_tok[:, token_indices]

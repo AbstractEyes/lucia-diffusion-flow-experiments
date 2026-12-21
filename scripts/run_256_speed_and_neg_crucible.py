@@ -293,7 +293,7 @@ def _image_stats(im: Image.Image) -> Dict[str, float]:
     border_px = np.concatenate([arr[:b].reshape(-1, 3), arr[-b:].reshape(-1, 3), arr[:, :b].reshape(-1, 3), arr[:, -b:].reshape(-1, 3)], axis=0)
     border_std = float(border_px.std())
     return {
-        "sharp": round(sharp, 2),
+        "sharp": round(sharp, 5),
         "sat_mean": round(float(sat.mean()), 4),
         "clip_frac": round(clip_hi + clip_lo, 4),
         "warm_cool": round(warm_cool, 4),
@@ -459,7 +459,7 @@ def _bench_train_config(
         batch = _make_synth_train_inputs(micro_batch, lat_h, lat_w, device, seed=2026 + rank, is_edit=is_edit)
         gh, gw = batch["gh"], batch["gw"]
         full_n = gh * gw
-        n_keep = max(16, int(round(full_n * (1.0 - patch_mask_ratio)))) if patch_mask_ratio > 0.0 else full_n
+        n_keep = max(16, (int(round(full_n * (1.0 - patch_mask_ratio))) // 16) * 16) if patch_mask_ratio > 0.0 else full_n
         tok_idx = torch.arange(n_keep, device=device, dtype=torch.long) if n_keep < full_n else None
 
         def _one_step(step_i: int) -> None:
@@ -903,6 +903,7 @@ def build_or_load_crucible_cache_ddp(
     world: int,
     device: torch.device,
     seed: int,
+    hf_token: str = "",
 ) -> Tuple[Path, List[Dict[str, Any]], torch.Tensor, torch.Tensor]:
     """Build a fast balanced multi-domain 256x256 cache with clean + avoid + strictly-isolated defect tensors."""
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -916,17 +917,22 @@ def build_or_load_crucible_cache_ddp(
     std_32 = torch.tensor(stats["std_32"], dtype=torch.float32)
 
     if rank == 0 and not (train_manifest_p.is_file() and eval_manifest_p.is_file()):
-        full_train, full_eval = stage_apache_base_manifest(
+        meta_dir = cache_root / "stage_meta"
+        msum = stage_apache_base_manifest(
             volume_dir=volume_dir,
-            extraction_repo=extraction_repo,
-            cache_root=cache_root / "stage_meta",
+            out_dir=meta_dir,
             stage="256",
             allow_cc_by=False,
             exclude_datasets=("nhr_edit", "nhr_edit_w2"),
+            dataset_repo=extraction_repo,
             include_partial_chunks=True,
-            eval_count=120,
+            hf_token=hf_token or None,
+            max_val_eval=120,
             seed=seed,
         )
+        print(f"[CRUCIBLE-STAGE-META] {json.dumps(msum)}", flush=True)
+        full_train = json.loads((meta_dir / "train_manifest_256.json").read_text(encoding="utf-8"))
+        full_eval = json.loads((meta_dir / "eval_manifest_256.json").read_text(encoding="utf-8"))
         # Stratify balanced subset across ALL active datasets up to max_train_rows!
         by_ds: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
         for row in full_train:
@@ -964,7 +970,11 @@ def build_or_load_crucible_cache_ddp(
         return shards_dir, eval_rows, mean_32, std_32
 
     shards_dir.mkdir(parents=True, exist_ok=True)
-    my_items = train_rows[rank::world]
+    # Sort by (pq, col, row) and slice CONTIGUOUS blocks per rank so each GPU reads each Parquet AT MOST ONCE!
+    rows_sorted = sorted(train_rows, key=lambda r: (r["pq"], r["col"], r["row"]))
+    c0 = (len(rows_sorted) * rank) // max(world, 1)
+    c1 = (len(rows_sorted) * (rank + 1)) // max(world, 1)
+    my_items = rows_sorted[c0:c1]
     N = len(my_items)
     spec_sq = STAGE_BUCKETS["256"][0]  # uniform 256x256 square for ultra-clean matched-speed 3-arm crucible!
     W, H, lat_h, lat_w = spec_sq.width, spec_sq.height, spec_sq.lat_h, spec_sq.lat_w
@@ -972,7 +982,8 @@ def build_or_load_crucible_cache_ddp(
 
     # Deterministic 8% defect-anchor subset (used ONLY by Arm 2!)
     rng_m = random.Random(seed + rank * 919)
-    defect_indices = sorted(rng_m.sample(range(N), k=max(32, int(round(0.08 * N)))))
+    n_def = min(N, max(1, min(N, max(32, int(round(0.08 * N))))))
+    defect_indices = sorted(rng_m.sample(range(N), k=n_def)) if N > 0 else []
     defect_set = set(defect_indices)
 
     from diffusers import AutoencoderKLFlux2
@@ -985,6 +996,25 @@ def build_or_load_crucible_cache_ddp(
         AutoTokenizer,
     )
 
+    # Pre-fetch teachers on Rank 0 ONCE so all 4 ranks never race on HF cache locks
+    if rank == 0:
+        print("[CRUCIBLE-CACHE r0] Pre-fetching Apache-2.0 teachers (FLUX.2 VAE, Depth-Anything-V2-Small, Lucia 2B)...", flush=True)
+        _v = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32)
+        del _v
+        _dp = AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        _dm = AutoModelForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        del _dp, _dm
+        _t = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B")
+        try:
+            _b = AutoModelForImageTextToText.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+        except Exception:
+            _b = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+        _b = PeftModel.from_pretrained(_b, "AbstractPhil/qwen3.5-2b-think-symbolic-image")
+        del _b, _t
+        gc.collect()
+    if dist.is_initialized():
+        dist.barrier()
+
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
     da_proc = AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
     da_mod = AutoModelForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf").to(device).eval().requires_grad_(False)
@@ -992,7 +1022,7 @@ def build_or_load_crucible_cache_ddp(
     lats = torch.empty((N, 32, lat_h, lat_w), dtype=torch.float16)
     u_l0 = torch.empty((N, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16)
     u_l2 = torch.empty((N, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16)
-    cm_l2 = torch.empty((N, spec_sq.gh * spec_sq.gw), dtype=torch.uint8)
+    cm_l2 = torch.empty((N, spec_sq.gh, spec_sq.gw), dtype=torch.uint8)
     defect_lats = torch.empty((len(defect_indices), 32, lat_h, lat_w), dtype=torch.float16)
     defect_texts: List[str] = [""] * len(defect_indices)
     defect_pos_map = {gi: di for di, gi in enumerate(defect_indices)}
@@ -1281,19 +1311,20 @@ class CrucibleStore:
                         u_in[bi].copy_(u_l0[bi])
                         loose[bi] = rng.uniform(0.0, 0.14)
 
+        cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
         max_l = max(1, max(int(cr.shape[0]) for cr in c_rows))
         pad_l = min(MAX_SEQ_LEN, ((max_l + 7) // 8) * 8)
-        cond = torch.zeros((batch_size, pad_l, 2048), dtype=torch.bfloat16)
+        cond = torch.zeros((batch_size, pad_l, 2048), dtype=cond_dt)
         cmask = torch.zeros((batch_size, pad_l), dtype=torch.bool)
         for bi, cr in enumerate(c_rows):
             L_i = min(pad_l, int(cr.shape[0]))
             if L_i > 0:
-                cond[bi, :L_i].copy_(cr[:L_i])
+                cond[bi, :L_i].copy_(cr[:L_i].to(dtype=cond_dt))
                 cmask[bi, :L_i] = True
 
         max_s = max(1, max((int(sr[0].shape[0]) if sr is not None else 0) for sr in s_rows))
         pad_s = min(MAX_SCENE_SECTIONS, max_s)
-        sec_embs = torch.zeros((batch_size, pad_s, 2048), dtype=torch.bfloat16)
+        sec_embs = torch.zeros((batch_size, pad_s, 2048), dtype=cond_dt)
         sec_roles = torch.zeros((batch_size, pad_s), dtype=torch.long)
         sec_facets = torch.zeros((batch_size, pad_s), dtype=torch.long)
         sec_provs = torch.full((batch_size, pad_s), PROVENANCE_TO_ID["unknown"], dtype=torch.long)
@@ -1303,14 +1334,20 @@ class CrucibleStore:
                 continue
             S_i = min(pad_s, int(sr[0].shape[0]))
             if S_i > 0:
-                sec_embs[bi, :S_i].copy_(sr[0][:S_i])
+                sec_embs[bi, :S_i].copy_(sr[0][:S_i].to(dtype=cond_dt))
                 sec_roles[bi, :S_i].copy_(sr[1][:S_i].long())
                 sec_facets[bi, :S_i].copy_(sr[2][:S_i].long())
                 sec_provs[bi, :S_i].copy_(sr[3][:S_i].long())
                 sec_valid[bi, :S_i] = True
 
-        # Only supervise 3D spine on non-defect clean rows!
-        spine_mask = torch.tensor([0.0 if d else 1.0 for d in is_defect], dtype=torch.float32)
+        # Only supervise 3D spine on non-defect clean rows (built on CPU -> zero GPU->CPU sync!)
+        clean_rows = [bi for bi, d in enumerate(is_defect) if not d]
+        all_clean = len(clean_rows) == batch_size
+        clean_idx = (
+            None
+            if all_clean
+            else torch.tensor(clean_rows, dtype=torch.long, device=device)
+        )
 
         return {
             "x0": lats.to(device, non_blocking=True),
@@ -1319,7 +1356,8 @@ class CrucibleStore:
             "cm_l2": cm_l2.to(device, non_blocking=True),
             "loose": loose.to(device, non_blocking=True),
             "active": active.to(device, non_blocking=True),
-            "spine_mask": spine_mask.to(device, non_blocking=True),
+            "all_clean": all_clean,
+            "clean_idx": clean_idx,
             "cond": cond.to(device, non_blocking=True),
             "cmask": cmask.to(device, non_blocking=True),
             "sec_embs": sec_embs.to(device, non_blocking=True),
@@ -1349,6 +1387,7 @@ def train_crucible_arm_ddp(
     world: int,
     device: torch.device,
     seed: int,
+    arch: str = "706m",
 ) -> Tuple[Path, Dict[str, Any]]:
     """Train one matched-seed 256px arm from stage_256px weights and save its pHEMA g=8 checkpoint."""
     _reset_dynamo()
@@ -1359,8 +1398,9 @@ def train_crucible_arm_ddp(
     if dist.is_initialized():
         dist.barrier()
 
-    dit = td.build_chicken_run_dit("706m", flow_shift=1.5, fast_sdpa=True, device=device)
-    td.load_resume_weights(dit, init_ckpt, hf_token=hf_token or None)
+    dit = td.build_chicken_run_dit(arch, flow_shift=1.5, fast_sdpa=True, device=device)
+    if init_ckpt:
+        td.load_resume_weights(dit, init_ckpt, hf_token=hf_token or None)
     for p in dit.parameters():
         p.requires_grad_(True)
     if dist.is_initialized():
@@ -1394,7 +1434,7 @@ def train_crucible_arm_ddp(
         print(f"\n=== [CRUCIBLE {arm_name}] steps={steps} B_eff={eff_b} lr={lr:.1e} avoid_p={avoid_prob} defect_p={defect_prob} compile={use_compile} ===", flush=True)
 
     for step in range(steps):
-        lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=min(100, steps // 10), min_ratio=0.10)
+        lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=min(100, max(1, steps // 10)), min_ratio=0.10)
         opt.set_lr_scale(lr_mult)
         opt.zero_grad(set_to_none=True)
         acc_vel = torch.zeros((), device=device, dtype=torch.float32)
@@ -1429,7 +1469,14 @@ def train_crucible_arm_ddp(
             l_flow, l_vel, _ = td.compute_weighted_highres_flow_loss(
                 v_pred_tok, v_tgt_tok, t, gh, gw, x0_weight=0.15, grad_weight=0.05
             )
-            l3_val = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])["loss_3d"] * batch["spine_mask"].mean()
+            if batch["all_clean"]:
+                l3_val = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])["loss_3d"]
+            elif batch["clean_idx"] is not None and int(batch["clean_idx"].numel()) > 0:
+                cidx = batch["clean_idx"]
+                pred_3d_clean = {k: v[cidx] for k, v in pred_3d.items()}
+                l3_val = compute_subpredictor_3d_loss(pred_3d_clean, batch["u_gt"][cidx])["loss_3d"]
+            else:
+                l3_val = l_vel.new_zeros(())
             loss_micro = (l_flow + 0.08 * l3_val) / float(grad_accum)
             step_fin = step_fin * torch.isfinite(loss_micro).float()
             if ga == grad_accum - 1:
@@ -1460,10 +1507,11 @@ def train_crucible_arm_ddp(
     wall_s = time.monotonic() - t0
     ckpt_p = out_dir / f"crucible_256_{arm_name}_phema_g8.safetensors"
     if rank == 0:
-        sd_save = {
-            ("model." + k): (phema.shadows[8.0][k].detach().cpu().contiguous() if (phema is not None and k in phema.shadows[8.0]) else v.detach().cpu().contiguous())
-            for k, v in dit.state_dict().items()
-        }
+        sd_save: Dict[str, torch.Tensor] = {}
+        for raw_k, v in dit.state_dict().items():
+            ck = raw_k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+            src_t = phema.shadows[8.0][ck] if (phema is not None and ck in phema.shadows[8.0]) else v
+            sd_save["model." + ck] = src_t.detach().cpu().contiguous()
         st.save_file(sd_save, str(ckpt_p), metadata={"format": "pt", "arm": arm_name, "steps": str(steps)})
         print(f"  [SAVED] {ckpt_p.name} in {wall_s:.1f}s ({wall_s/max(1,steps):.3f}s/st)", flush=True)
 
@@ -1774,21 +1822,30 @@ def evaluate_n1_to_n6_battery(
         c_out["n5_sweep"] = n5_imgs
 
         # N6: Zero-Regression Gate (Bare T2I + Dual Eng+SceneDoc + Blind 3D Spine r_detrend!)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             sc_n6 = dit.scene_encoder(n6_se.to(device), n6_sr.to(device), n6_sf.to(device), n6_sp.to(device), n6_sv.to(device))
         n6_p = [it["prompt"] for it in N6_SHOWCASE]
         c_out["n6_bare"] = _gen(n6_p, None, seed=6600, cfg=4.8)
         c_out["n6_dual"] = _gen(n6_p, None, seed=6600, cfg=3.8, sc_tuple=(sc_n6.scene_tokens, sc_n6.scene_mask, sc_n6.scene_global))
 
-        # Blind 3D Spine quantitative check at t=0.05 on clean held-out val images
-        t_b = torch.full((gt_xtok.shape[0],), 0.05, device=device, dtype=torch.float32)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        # Blind 3D Spine quantitative check at t=0.02 on clean held-out val images (zero 3D input!)
+        n_ev_3d = int(gt_xtok.shape[0])
+        t_b = torch.full((n_ev_3d,), 0.02, device=device, dtype=torch.float32)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             _, p3d_blind, _ = dit.forward_with_imprint3d(
-                gt_xtok, t_b, 16, 16, cond=ev_c, cond_valid_mask=ev_m,
+                gt_xtok, t_b, 16, 16,
+                cond=unc_e.expand(n_ev_3d, -1, -1), cond_valid_mask=unc_m.expand(n_ev_3d, -1),
                 imprint3d_undertone=None, imprint3d_scale=0.0, scene_blob_coop_scale=0.0,
                 return_imprint3d_pred=True,
             )
-        dg = compute_depth_gauges(p3d_blind["depth"].float().cpu(), gt_u0[:, 0:1].float().cpu())
+        dg_list: List[Dict[str, float]] = []
+        if p3d_blind is not None and ("depth_inv" in p3d_blind or "depth" in p3d_blind):
+            pd_map = (p3d_blind["depth_inv"] if "depth_inv" in p3d_blind else p3d_blind["depth"]).float().squeeze(1)
+            gd_map = gt_u0[:, 0].float()
+            for bi in range(n_ev_3d):
+                dg_list.append(compute_depth_gauges(pd_map[bi], gd_map[bi]))
+        r_detrend_mean = float(np.mean([m["r_detrend"] for m in dg_list])) if dg_list else 0.0
+        r_raw_mean = float(np.mean([m["r_raw"] for m in dg_list])) if dg_list else 0.0
 
         # Quantitative stats summary for this config
         n3_warm_delta = float(np.mean([_image_stats(im)["warm_cool"] for im in c_out["n3_neg_cool"]]) - np.mean([_image_stats(im)["warm_cool"] for im in c_out["n3_neg_warm"]]))
@@ -1802,35 +1859,37 @@ def evaluate_n1_to_n6_battery(
             "mode": mode,
             "n3_warm_minus_cool_shift": round(n3_warm_delta, 4),
             "n3_clip_frac_mean": round(float(np.mean([_image_stats(im)["clip_frac"] for im in (c_out["n3_neg_cool"] + c_out["n3_neg_warm"])])), 4),
-            "n4_bare_sharp": round(float(np.mean([s["sharp"] for s in n4_bare_st])), 2),
-            "n4_neg_sharp": round(float(np.mean([s["sharp"] for s in n4_neg_st])), 2),
-            "n4_sharp_delta": round(float(np.mean([s["sharp"] for s in n4_neg_st]) - np.mean([s["sharp"] for s in n4_bare_st])), 2),
+            "n4_bare_sharp": round(float(np.mean([s["sharp"] for s in n4_bare_st])), 5),
+            "n4_neg_sharp": round(float(np.mean([s["sharp"] for s in n4_neg_st])), 5),
+            "n4_sharp_delta": round(float(np.mean([s["sharp"] for s in n4_neg_st]) - np.mean([s["sharp"] for s in n4_bare_st])), 5),
             "n4_neg_clip_frac": round(float(np.mean([s["clip_frac"] for s in n4_neg_st])), 4),
             "n4_neg_sat": round(float(np.mean([s["sat_mean"] for s in n4_neg_st])), 4),
             "n5_sat_by_scale": [s["sat_mean"] for s in n5_st],
             "n5_clip_by_scale": [s["clip_frac"] for s in n5_st],
             "n5_sharp_by_scale": [s["sharp"] for s in n5_st],
-            "n6_bare_sharp": round(float(np.mean([s["sharp"] for s in n6_bare_st])), 2),
-            "n6_dual_sharp": round(float(np.mean([s["sharp"] for s in n6_dual_st])), 2),
+            "n6_bare_sharp": round(float(np.mean([s["sharp"] for s in n6_bare_st])), 5),
+            "n6_dual_sharp": round(float(np.mean([s["sharp"] for s in n6_dual_st])), 5),
             "n6_bare_sat": round(float(np.mean([s["sat_mean"] for s in n6_bare_st])), 4),
-            "n6_blind_3d_r_detrend": round(float(dg["r_detrend"]), 4),
-            "n6_blind_3d_r_full": round(float(dg["r_full"]), 4),
+            "n6_blind_3d_r_detrend": round(r_detrend_mean, 4),
+            "n6_blind_3d_r_raw": round(r_raw_mean, 4),
         }
         imgs[cname] = c_out
         print(f"  [METRICS {cname}] {json.dumps(metrics['configs'][cname])}", flush=True)
         del dit
         gc.collect()
-        torch.cuda.empty_cache()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     del vae
     gc.collect()
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     # 3. Assemble ALL 6 Contact Sheets (`N1`-`N6`)!
     sheet_paths: Dict[str, Path] = {}
     cnames = [c[0] for c in eval_configs]
 
-    # Sheet N1: Domain/Style Repulsion (rows = 4 prompts; cols = Bare(0b) | 0a->Photo | 0b->Photo | 1->Photo | 2->Photo | 1->Illust | 2->Illust | 1 InlineAvoid)
+    # Sheet N1: Domain/Style Repulsion (rows = 4 prompts; cols = Bare(0b) | 0a->Photo | 0b->Photo | 1->Photo | 2->Photo | 0b->Illust | 1->Illust | 2->Illust | 1 InlineAvoid)
     rows_n1 = []
     for i, (tag, _) in enumerate(N1_CASES):
         rows_n1.append([
@@ -1839,6 +1898,7 @@ def evaluate_n1_to_n6_battery(
             (imgs["Arm0b_APG"]["n1_to_photo"][i], "Arm0b APG-Only\nneg=anime->Photo"),
             (imgs["Arm1_Avoid"]["n1_to_photo"][i], "Arm1 CleanAvoid\nneg=anime->Photo"),
             (imgs["Arm2_Anchor"]["n1_to_photo"][i], "Arm2 FullAnchor\nneg=anime->Photo"),
+            (imgs["Arm0b_APG"]["n1_to_illust"][i], "Arm0b APG-Only\nneg=photo->Illust"),
             (imgs["Arm1_Avoid"]["n1_to_illust"][i], "Arm1 CleanAvoid\nneg=photo->Illust"),
             (imgs["Arm2_Anchor"]["n1_to_illust"][i], "Arm2 FullAnchor\nneg=photo->Illust"),
             (imgs["Arm1_Avoid"]["n1_inline_photo"][i], "Arm1 Inline avoid:\n(1-NFE zero cost!)"),
@@ -1998,6 +2058,7 @@ def main() -> int:
             world=world,
             device=device,
             seed=int(args.seed),
+            hf_token=hf_tok,
         )
         store = CrucibleStore(shards_dir)
         arm_specs = [
