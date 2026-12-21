@@ -65,7 +65,6 @@ CORE_V2_WAVE_B_DATASETS: Tuple[str, ...] = (
     "pxhere_cc0_v2",
     "omniedit_general_v2",
     "megalith_cc0_v2",
-    "anime_emi2_cc0_v2",
     "omniedit_style_cartoon_v2",
     "sdxl_qwen_phase0_v2",
     "arb_objaverse_cc0_v2",

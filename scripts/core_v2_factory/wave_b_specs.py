@@ -130,16 +130,8 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
         "val_fraction": 0.03,
         "is_edit_pair": False,
     },
-    "anime_emi2_cc0_v2": {
-        "repo": "alfredplpl/anime-with-caption-cc0",
-        "license_tier": "cc0_cdla",
-        "license": "CC0-1.0",
-        "pillar": "anime",
-        "target_rows": 8000,
-        "pack_quota": 8500,
-        "val_fraction": 0.03,
-        "is_edit_pair": False,
-    },
+    # QUARANTINED ON VISUAL AUDIT: `alfredplpl/anime-with-caption-cc0` (Emi-2) rejected for pervasive
+    # extra limbs (3 legs), mangled hands, broken weapons, and overlapping fused bodies even post-filter.
     "omniedit_style_cartoon_v2": {
         "repo": "TIGER-Lab/OmniEdit-Filtered-1.2M",
         "license_tier": "mit",

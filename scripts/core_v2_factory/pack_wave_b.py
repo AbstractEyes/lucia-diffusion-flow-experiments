@@ -68,7 +68,6 @@ DEFAULT_WAVE_B_ORDER: Tuple[str, ...] = (
     "koala_stock_cc0_v2",
     "flux2_klein_stock_cc0_v2",
     "bw_lineart_apache_v2",
-    "anime_emi2_cc0_v2",
     "infinigen_3d_v2",
     "sdxl_qwen_phase0_v2",
     "arb_objaverse_cc0_v2",

@@ -56,6 +56,10 @@ def test_core_v2_license_firewall_and_zero_v1_overlap():
         assert ds in APACHE_BASE_DATASETS and ds in SOURCE_TO_INT
     assert "bsd_3_clause" in APACHE_BASE_TIERS
 
+    # Quarantined Emi-2 dataset MUST NOT be in active Wave B or Core v2 training registries!
+    assert "anime_emi2_cc0_v2" not in wb.WAVE_B_SPECS
+    assert "anime_emi2_cc0_v2" not in CORE_V2_WAVE_B_DATASETS
+
     # Hard zero-overlap against v1 OmniEdit pinned shards
     assert not (set(wb.WAVE_B_OMNIEDIT_GENERAL_INDICES) & wb.V1_USED_OMNIEDIT_INDICES)
     assert not (set(wb.WAVE_B_OMNIEDIT_STYLE_INDICES) & wb.V1_USED_OMNIEDIT_INDICES)
