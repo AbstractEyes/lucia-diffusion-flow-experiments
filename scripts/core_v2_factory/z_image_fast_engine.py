@@ -129,7 +129,11 @@ def get_sage_attn_fn() -> Optional[Callable]:
         try:
             from sageattention import sageattn  # type: ignore
 
-            _SAGE_ATTN_FN = sageattn
+            @torch.compiler.disable
+            def _sage_disabled(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+                return sageattn(q, k, v, **kwargs)
+
+            _SAGE_ATTN_FN = _sage_disabled
         except Exception:
             _SAGE_ATTN_FN = None
     return _SAGE_ATTN_FN
@@ -954,7 +958,7 @@ class EngineTiming:
 
 
 class ZImageFastRunner:
-    """High-throughput batched runner pairing ZImageFastTransformer + compiled FLUX.1 VAE."""
+    """High-throughput batched runner pairing ZImageFastTransformer + compiled contiguous FLUX.1 VAE."""
 
     def __init__(
         self,
@@ -965,12 +969,13 @@ class ZImageFastRunner:
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
         compile_mode: Optional[str] = None,
-        compile_dynamic: bool = True,
+        compile_dynamic: bool = False,
         compile_vae: bool = False,
         vae_batch_size: int = 4,
     ):
         self.transformer = fast_transformer.to(device=device, dtype=dtype).eval()
-        self.vae = vae.to(device=device, dtype=dtype, memory_format=torch.channels_last).eval()
+        # Keep FLUX.1 16ch VAE in contiguous NCHW format (measured 83 ms/img vs 165 ms/img channels_last on SM120!)
+        self.vae = vae.to(device=device, dtype=dtype).eval()
         self.scheduler = scheduler
         self.device = device
         self.dtype = dtype
@@ -981,19 +986,15 @@ class ZImageFastRunner:
         self._vae_decode_fn: Callable = self._decode_latents_chunk
 
         if compile_mode:
-            self._step_fn = torch.compile(
-                self.transformer.forward_denoise_step,
-                mode=compile_mode,
-                fullgraph=True,
-                dynamic=bool(compile_dynamic),
-            )
+            # Per-block compilation: compiles 1 shared block graph (~5.5s) instead of unrolling 30 layers (>240s)!
+            for blk in list(self.transformer.noise_refiner) + list(self.transformer.layers):
+                blk.compile(mode=compile_mode, dynamic=bool(compile_dynamic))
         if compile_vae and not hasattr(self.vae.decoder, "_orig_mod"):
             self.vae.decoder = torch.compile(self.vae.decoder, mode="default")
 
     def _decode_latents_chunk(self, latents: torch.Tensor) -> torch.Tensor:
         z = (latents.to(self.dtype) / float(self.vae.config.scaling_factor)) + float(self.vae.config.shift_factor)
-        z = z.to(memory_format=torch.channels_last)
-        imgs = self.vae.decode(z, return_dict=False)[0]
+        imgs = self.vae.decode(z.contiguous(), return_dict=False)[0]
         # On-GPU [-1, 1] -> uint8 NHWC conversion (avoids slow CPU float32 VaeImageProcessor!)
         return (
             ((imgs.float().clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0)
