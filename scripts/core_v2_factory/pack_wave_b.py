@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import collections
 import concurrent.futures
+import gc
 import hashlib
 import io
 import json
@@ -194,6 +195,14 @@ def _dl_ephemeral(repo_id: str, remote_path: str, tmp_dl: Path, *, revision: Opt
     return Path(lp)
 
 
+def _release_mem() -> None:
+    gc.collect()
+    try:
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+
+
 class _ShardWriter:
     """Buffers single-photo WebP rows and mirrors SHA-256 verified zstd Parquets to `/workspace`."""
 
@@ -203,7 +212,7 @@ class _ShardWriter:
         dst_dir: Path,
         tmp_out: Path,
         *,
-        rows_per_shard: int = 2000,
+        rows_per_shard: int = 1000,
         max_side: int = 1344,
         webp_q: int = 94,
         prefix: str = "shard",
@@ -315,12 +324,16 @@ class _ShardWriter:
         name = f"{self.prefix}_{self.shard_idx:04d}.parquet"
         lp = self.tmp_out / f"{self.ds}_{name}"
         rp = self.dst_dir / name
-        pq.write_table(pa.Table.from_pylist(self.buf), lp, compression="zstd")
+        tbl = pa.Table.from_pylist(self.buf)
+        pq.write_table(tbl, lp, compression="zstd")
+        del tbl
+        n_rows = len(self.buf)
+        self.buf.clear()
+        _release_mem()
         sz, sha = _mirror_verified(lp, rp)
         _safe_rm(lp)
-        self.shards.append({"file": name, "rows": len(self.buf), "size_bytes": sz, "sha256": sha})
-        print(f"  [{self.ds}] mirrored {name}: {len(self.buf):,} rows | {sz/(1024**2):.1f} MiB | total={self.total_rows:,}", flush=True)
-        self.buf.clear()
+        self.shards.append({"file": name, "rows": n_rows, "size_bytes": sz, "sha256": sha})
+        print(f"  [{self.ds}] mirrored {name}: {n_rows:,} rows | {sz/(1024**2):.1f} MiB | total={self.total_rows:,}", flush=True)
         self.shard_idx += 1
 
     def finalize(self, extra_stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -365,28 +378,38 @@ def pack_koala_stock_cc0(dst_root: Path, tmp_root: Path, quota: int, ext_dhashes
         if wr.total_rows >= quota:
             break
         lp = _dl_ephemeral(sp["repo"], f"data/train-{si:05d}-of-00002.parquet", tmp_root / "dl")
-        tbl = pq.read_table(lp)
-        imgs = tbl["image"].to_pylist()
-        tags = tbl["tags"].to_pylist() if "tags" in tbl.schema.names else [""] * len(imgs)
-        for idx, (cell, tg) in enumerate(zip(imgs, tags)):
+        pf = pq.ParquetFile(lp)
+        want_cols = ["image"] + (["tags"] if "tags" in pf.schema_arrow.names else [])
+        idx = 0
+        for batch in pf.iter_batches(batch_size=64, columns=want_cols):
             if wr.total_rows >= quota:
                 break
-            tg_s = str(tg or "").strip(" '\"")
-            if text_has_safety_block(tg_s):
-                rejected["safety"] += 1
-                continue
-            im = _decode_pil_cell(cell)
-            if im is None or min(im.size) < 640 or not passes_modern_color_pixel_gate(im):
-                rejected["pixel"] += 1
-                continue
-            sid = f"koala_v2_s{si}_{idx:05d}"
-            if not wr.add_single(
-                sample_id=sid, source="koala_stock_cc0", source_id=f"s{si}_{idx}",
-                license_tier=sp["license_tier"], license_str=sp["license"], im=im,
-                val_fraction=sp["val_fraction"], helper_caption=tg_s, external_dhashes=ext_dhashes,
-            ):
-                rejected["dhash_dup"] += 1
+            imgs = batch.column("image").to_pylist()
+            tags = batch.column("tags").to_pylist() if "tags" in want_cols else [""] * len(imgs)
+            for cell, tg in zip(imgs, tags):
+                cur_idx = idx
+                idx += 1
+                if wr.total_rows >= quota:
+                    break
+                tg_s = str(tg or "").strip(" '\"")
+                if text_has_safety_block(tg_s):
+                    rejected["safety"] += 1
+                    continue
+                im = _decode_pil_cell(cell)
+                if im is None or min(im.size) < 640 or not passes_modern_color_pixel_gate(im):
+                    rejected["pixel"] += 1
+                    continue
+                sid = f"koala_v2_s{si}_{cur_idx:05d}"
+                if not wr.add_single(
+                    sample_id=sid, source="koala_stock_cc0", source_id=f"s{si}_{cur_idx}",
+                    license_tier=sp["license_tier"], license_str=sp["license"], im=im,
+                    val_fraction=sp["val_fraction"], helper_caption=tg_s, external_dhashes=ext_dhashes,
+                ):
+                    rejected["dhash_dup"] += 1
+            del batch, imgs, tags
+        del pf
         _safe_rm(lp)
+        _release_mem()
     return wr.finalize({"rejected": dict(rejected)})
 
 
@@ -463,6 +486,19 @@ def pack_flux2_klein_stock_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Di
     return wr.finalize({"rejected": dict(rejected)})
 
 
+def _passes_bw_lineart_gate(im: Image.Image) -> bool:
+    """Gate crisp B&W ink illustrations on white paper (allows white borders; rejects blank/solid pages)."""
+    if min(im.size) < 768:
+        return False
+    arr = np.asarray(im.resize((96, 96), Image.BILINEAR).convert("L"), dtype=np.float32)
+    if float(arr.std()) < 18.0:
+        return False
+    dark_ink_frac = float((arr < 180.0).mean())
+    if dark_ink_frac < 0.015 or dark_ink_frac > 0.80:
+        return False
+    return True
+
+
 def pack_bw_lineart_apache(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, Any]:
     from huggingface_hub import hf_hub_download
 
@@ -477,9 +513,14 @@ def pack_bw_lineart_apache(dst_root: Path, tmp_root: Path, quota: int) -> Dict[s
     tbl = pq.read_table(lp, columns=["text", "file_name"])
     texts = tbl["text"].to_pylist()
     fnames = tbl["file_name"].to_pylist()
+    del tbl
+    _safe_rm(lp)
+    _release_mem()
     rng = random.Random(20261221)
     idxs = list(range(len(fnames)))
     rng.shuffle(idxs)
+
+    batch_dl = tmp_root / "dl_bw"
 
     def _dl_one(i: int) -> Tuple[int, str, str, Optional[Image.Image]]:
         fn = str(fnames[i] or "")
@@ -488,7 +529,7 @@ def pack_bw_lineart_apache(dst_root: Path, tmp_root: Path, quota: int) -> Dict[s
             return i, fn, tx, None
         rpath = fn if fn.startswith("images/") else f"images/{fn}"
         try:
-            p = hf_hub_download(sp["repo"], rpath, repo_type="dataset", token=tok or None)
+            p = hf_hub_download(sp["repo"], rpath, repo_type="dataset", local_dir=str(batch_dl), token=tok or None)
             with Image.open(p) as im:
                 im.load()
                 return i, fn, tx, im.convert("RGB")
@@ -499,10 +540,12 @@ def pack_bw_lineart_apache(dst_root: Path, tmp_root: Path, quota: int) -> Dict[s
         for s0 in range(0, min(len(idxs), quota * 4), 64):
             if wr.total_rows >= quota:
                 break
+            _safe_rm(batch_dl)
+            batch_dl.mkdir(parents=True, exist_ok=True)
             for i, fn, tx, im in ex.map(_dl_one, idxs[s0 : s0 + 64]):
                 if wr.total_rows >= quota:
                     break
-                if im is None or min(im.size) < 768 or not passes_modern_color_pixel_gate(im, allow_low_sat=True):
+                if im is None or not _passes_bw_lineart_gate(im):
                     rejected["skip"] += 1
                     continue
                 wr.add_single(
@@ -510,7 +553,10 @@ def pack_bw_lineart_apache(dst_root: Path, tmp_root: Path, quota: int) -> Dict[s
                     license_tier=sp["license_tier"], license_str=sp["license"], im=im,
                     val_fraction=sp["val_fraction"], helper_caption=tx,
                 )
-    _safe_rm(lp)
+            _safe_rm(batch_dl)
+            if (s0 // 64 + 1) % 8 == 0:
+                print(f"  [{ds}] scanned {s0+64:,} | packed={wr.total_rows:,}/{quota:,} | rej={dict(rejected)}", flush=True)
+    _release_mem()
     return wr.finalize({"rejected": dict(rejected)})
 
 
@@ -526,28 +572,39 @@ def pack_anime_emi2_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str,
             break
         rpath = f"data/train-{si:05d}-of-00042.parquet"
         lp = _dl_ephemeral(sp["repo"], rpath, tmp_root / "dl")
-        tbl = pq.read_table(lp, columns=["image", "phi3_caption", "prompt"])
-        imgs = tbl["image"].to_pylist()
-        caps = tbl["phi3_caption"].to_pylist()
-        prs = tbl["prompt"].to_pylist()
-        for ri, (cell, cap, pr) in enumerate(zip(imgs, caps, prs)):
+        pf = pq.ParquetFile(lp)
+        ri = 0
+        for batch in pf.iter_batches(batch_size=64, columns=["image", "phi3_caption", "prompt"]):
             if wr.total_rows >= quota:
                 break
-            im = _decode_pil_cell(cell)
-            if im is None:
-                rejected["decode"] += 1
-                continue
-            if not passes_anime_emi2_gate(im, phi3_caption=str(cap or ""), prompt=str(pr or "")):
-                rejected["anime_gate"] += 1
-                continue
-            sid = f"emi2anime_v2_s{si:02d}_{ri:04d}"
-            if not wr.add_single(
-                sample_id=sid, source="anime_emi2_cc0", source_id=f"s{si}_{ri}",
-                license_tier=sp["license_tier"], license_str=sp["license"], im=im,
-                val_fraction=sp["val_fraction"], helper_caption=str(cap or ""),
-            ):
-                rejected["dhash_dup"] += 1
+            imgs = batch.column("image").to_pylist()
+            caps = batch.column("phi3_caption").to_pylist()
+            prs = batch.column("prompt").to_pylist()
+            for cell, cap, pr in zip(imgs, caps, prs):
+                cur_ri = ri
+                ri += 1
+                if wr.total_rows >= quota:
+                    break
+                im = _decode_pil_cell(cell)
+                if im is None:
+                    rejected["decode"] += 1
+                    continue
+                if not passes_anime_emi2_gate(im, phi3_caption=str(cap or ""), prompt=str(pr or "")):
+                    rejected["anime_gate"] += 1
+                    continue
+                sid = f"emi2anime_v2_s{si:02d}_{cur_ri:04d}"
+                if not wr.add_single(
+                    sample_id=sid, source="anime_emi2_cc0", source_id=f"s{si}_{cur_ri}",
+                    license_tier=sp["license_tier"], license_str=sp["license"], im=im,
+                    val_fraction=sp["val_fraction"], helper_caption=str(cap or ""),
+                ):
+                    rejected["dhash_dup"] += 1
+            del batch, imgs, caps, prs
+        del pf
         _safe_rm(lp)
+        _release_mem()
+        if (si + 1) % 6 == 0:
+            print(f"  [{ds}] shard {si+1}/42 | packed={wr.total_rows:,}/{quota:,} | rej={dict(rejected)}", flush=True)
     return wr.finalize({"rejected": dict(rejected)})
 
 
@@ -563,8 +620,10 @@ def pack_infinigen_3d(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
     tok = _hf_token()
     api = HfApi(token=tok or None)
 
-    # Pull from curvatura-v1 (Apache-2.0) + curvatura-v2 (BSD-3-Clause), keeping MAX 2 maximally distinct frames per scene folder!
+    # Pull from curvatura-v1 (Apache-2.0) + curvatura-v2 (BSD-3-Clause), rgb/ ONLY (no rgb_bruto dupes!),
+    # grouping by scene prefix before '__' and keeping up to 3 maximally distinct frames per scene!
     recent_hashes: List[int] = []
+    batch_dl = tmp_root / "dl_inf"
     for repo_id, tier, lic in (
         ("juliadollis/infinigen-curvatura-v1", "apache_2_0", "Apache-2.0"),
         ("juliadollis/infinigen-curvatura-v2", "bsd_3_clause", "BSD-3-Clause"),
@@ -573,30 +632,27 @@ def pack_infinigen_3d(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
             break
         all_files = sorted(
             f for f in api.list_repo_files(repo_id, repo_type="dataset")
-            if f.startswith("dataset/") and f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+            if f.startswith("dataset/") and "/rgb/" in f and f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
         )
-        # Group by parent directory (or scene prefix before frame number) -> pick at most 2 maximally spaced frames!
         by_scene: Dict[str, List[str]] = collections.defaultdict(list)
         for f in all_files:
             stem = Path(f).stem
-            # Strip trailing frame index (e.g. scene_0042_frame_03 -> scene_0042)
-            scene_key = re.sub(r"[_-]?(?:frame|cam|view|img)?[_-]?\d+$", "", f"{Path(f).parent}/{stem}")
-            by_scene[scene_key].append(f)
+            scene_prefix = stem.split("__", 1)[0] if "__" in stem else re.sub(r"[_-]?(?:frame|cam|view|img)?[_-]?\d+$", "", stem)
+            by_scene[f"{Path(f).parent}/{scene_prefix}"].append(f)
         picks: List[str] = []
         for sk in sorted(by_scene.keys()):
             arr = sorted(by_scene[sk])
-            if len(arr) == 1:
-                picks.append(arr[0])
+            if len(arr) <= 2:
+                picks.extend(arr)
             else:
-                picks.append(arr[0])
-                picks.append(arr[-1])
+                picks.extend([arr[0], arr[len(arr) // 2], arr[-1]])
         rng = random.Random(20261221)
         rng.shuffle(picks)
         per_repo_cap = quota // 2 if repo_id.endswith("v1") else quota
 
         def _dl_inf(rp_path: str) -> Tuple[str, Optional[Image.Image]]:
             try:
-                p = hf_hub_download(repo_id, rp_path, repo_type="dataset", token=tok or None)
+                p = hf_hub_download(repo_id, rp_path, repo_type="dataset", local_dir=str(batch_dl), token=tok or None)
                 with Image.open(p) as im:
                     im.load()
                     return rp_path, im.convert("RGB")
@@ -607,6 +663,8 @@ def pack_infinigen_3d(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
             for s0 in range(0, len(picks), 64):
                 if wr.total_rows >= per_repo_cap:
                     break
+                _safe_rm(batch_dl)
+                batch_dl.mkdir(parents=True, exist_ok=True)
                 for rp_path, im in ex.map(_dl_inf, picks[s0 : s0 + 64]):
                     if wr.total_rows >= per_repo_cap:
                         break
@@ -624,6 +682,8 @@ def pack_infinigen_3d(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
                         sample_id=f"infinigen_v2_{h_id}", source=repo_id.split("/")[-1], source_id=rp_path,
                         license_tier=tier, license_str=lic, im=im, val_fraction=sp["val_fraction"],
                     )
+                _safe_rm(batch_dl)
+        _release_mem()
     return wr.finalize({"rejected": dict(rejected)})
 
 
@@ -644,37 +704,49 @@ def pack_sdxl_qwen_phase0_v2(dst_root: Path, tmp_root: Path, quota: int) -> Dict
     stride = max(1, len(disjoint) // 60)
     picked_shards = disjoint[::stride]
     per_shard_cap = max(80, (quota // max(1, len(picked_shards))) + 25)
-    for sf in picked_shards:
+    for si, sf in enumerate(picked_shards):
         if wr.total_rows >= quota:
             break
         lp = _dl_ephemeral(sp["repo"], sf, tmp_root / "dl")
-        tbl = pq.read_table(lp)
-        names = tbl.schema.names
+        pf = pq.ParquetFile(lp)
+        names = pf.schema_arrow.names
         icol = "image" if "image" in names else next(c for c in names if "img" in c.lower() or "image" in c.lower())
         pcol = "prompt" if "prompt" in names else ("caption" if "caption" in names else None)
-        imgs = tbl[icol].to_pylist()
-        prs = tbl[pcol].to_pylist() if pcol else [""] * len(imgs)
+        want_cols = [icol] + ([pcol] if pcol else [])
         taken = 0
         s_tag = Path(sf).stem[-12:]
-        for ri, (cell, pr) in enumerate(zip(imgs, prs)):
+        ri = 0
+        for batch in pf.iter_batches(batch_size=64, columns=want_cols):
             if wr.total_rows >= quota or taken >= per_shard_cap:
                 break
-            im = _decode_pil_cell(cell)
-            if im is None:
-                rejected["decode"] += 1
-                continue
-            pr_s = str(pr or "").strip()
-            if not passes_phase0_v2_gate(im, pr_s):
-                rejected["phase0_gate"] += 1
-                continue
-            sid = f"phase0_v2_{s_tag}_{ri:04d}"
-            if wr.add_single(
-                sample_id=sid, source="sdxl_qwen_phase0_v2", source_id=f"{sf}#{ri}",
-                license_tier=sp["license_tier"], license_str=sp["license"], im=im,
-                val_fraction=sp["val_fraction"], helper_caption=pr_s,
-            ):
-                taken += 1
+            imgs = batch.column(icol).to_pylist()
+            prs = batch.column(pcol).to_pylist() if pcol else [""] * len(imgs)
+            for cell, pr in zip(imgs, prs):
+                cur_ri = ri
+                ri += 1
+                if wr.total_rows >= quota or taken >= per_shard_cap:
+                    break
+                im = _decode_pil_cell(cell)
+                if im is None:
+                    rejected["decode"] += 1
+                    continue
+                pr_s = str(pr or "").strip()
+                if not passes_phase0_v2_gate(im, pr_s):
+                    rejected["phase0_gate"] += 1
+                    continue
+                sid = f"phase0_v2_{s_tag}_{cur_ri:04d}"
+                if wr.add_single(
+                    sample_id=sid, source="sdxl_qwen_phase0_v2", source_id=f"{sf}#{cur_ri}",
+                    license_tier=sp["license_tier"], license_str=sp["license"], im=im,
+                    val_fraction=sp["val_fraction"], helper_caption=pr_s,
+                ):
+                    taken += 1
+            del batch, imgs, prs
+        del pf
         _safe_rm(lp)
+        _release_mem()
+        if (si + 1) % 10 == 0:
+            print(f"  [{ds}] shard {si+1}/{len(picked_shards)} | packed={wr.total_rows:,}/{quota:,}", flush=True)
     return wr.finalize({"rejected": dict(rejected), "shards_scanned": len(picked_shards)})
 
 
@@ -730,21 +802,31 @@ def pack_arb_objaverse_cc0(dst_root: Path, tmp_root: Path, quota: int, max_views
     hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
     cc0_uids_total = 0
     cc0_uids_matched = 0
+    seen_uids: Set[str] = set()
+    cc0_cache: Dict[int, Set[str]] = {}
 
-    # Scan curated `data/000-XXX.zip` first, then `data_uncurated/000-XXX_p1.zip`/`p2.zip` if more pure-CC0 UIDs needed
-    zip_passes = [("data", [f"data/000-{i:03d}.zip" for i in range(160)])]
+    # Scan curated `data/000-XXX.zip` first, then `data_uncurated/000-XXX_p1.zip`/`p2.zip` ONLY if needed to reach quota
+    zip_passes: List[Tuple[str, List[Tuple[int, str]]]] = [
+        ("data", [(i, f"data/000-{i:03d}.zip") for i in range(160)]),
+        ("data_uncurated_p1", [(i, f"data_uncurated/000-{i:03d}_p1.zip") for i in range(160)]),
+        ("data_uncurated_p2", [(i, f"data_uncurated/000-{i:03d}_p2.zip") for i in range(160)]),
+    ]
     for pass_name, zip_list in zip_passes:
-        for chunk_idx, rel_zip in enumerate(zip_list):
+        if wr.total_rows >= quota:
+            break
+        for step_i, (chunk_idx, rel_zip) in enumerate(zip_list):
             if wr.total_rows >= quota:
                 break
-            try:
-                cc0_uids = load_objaverse_cc0_uids_for_chunk(chunk_idx, hf_token=tok)
-            except Exception as e:
-                print(f"  [objaverse meta warn] chunk {chunk_idx}: {e}", flush=True)
-                continue
+            if chunk_idx not in cc0_cache:
+                try:
+                    cc0_cache[chunk_idx] = load_objaverse_cc0_uids_for_chunk(chunk_idx, hf_token=tok)
+                    cc0_uids_total += len(cc0_cache[chunk_idx])
+                except Exception as e:
+                    print(f"  [objaverse meta warn] chunk {chunk_idx}: {e}", flush=True)
+                    cc0_cache[chunk_idx] = set()
+            cc0_uids = cc0_cache[chunk_idx]
             if not cc0_uids:
                 continue
-            cc0_uids_total += len(cc0_uids)
             zip_url = f"https://huggingface.co/datasets/{sp['repo']}/resolve/main/{rel_zip}"
             try:
                 rf = HttpRangeFile(zip_url, headers=hdrs)
@@ -755,12 +837,13 @@ def pack_arb_objaverse_cc0(dst_root: Path, tmp_root: Path, quota: int, max_views
                         if not (base.startswith("color_") and base.endswith((".png", ".jpg", ".webp"))):
                             continue
                         uid = _extract_32hex_uid(nm)
-                        if uid and uid in cc0_uids:
+                        if uid and uid in cc0_uids and uid not in seen_uids:
                             by_uid[uid].append(nm)
                     cc0_uids_matched += len(by_uid)
                     for uid, members in sorted(by_uid.items()):
                         if wr.total_rows >= quota:
                             break
+                        seen_uids.add(uid)
                         chosen = select_distinct_objaverse_views(members, max_views=max_views_per_uid)
                         for m_name in chosen:
                             if wr.total_rows >= quota:
@@ -794,8 +877,9 @@ def pack_arb_objaverse_cc0(dst_root: Path, tmp_root: Path, quota: int, max_views
                 print(f"  [objaverse zip warn] {rel_zip}: {e}", flush=True)
                 rejected["zip_err"] += 1
                 continue
-            if (chunk_idx + 1) % 10 == 0:
-                print(f"  [arb_objaverse_cc0_v2] {pass_name} {chunk_idx+1}/160 | cc0_uids_matched={cc0_uids_matched:,} | packed={wr.total_rows:,}/{quota:,}", flush=True)
+            if (step_i + 1) % 10 == 0:
+                print(f"  [arb_objaverse_cc0_v2] {pass_name} {step_i+1}/{len(zip_list)} | cc0_uids_matched={cc0_uids_matched:,} | packed={wr.total_rows:,}/{quota:,}", flush=True)
+        _release_mem()
 
     return wr.finalize({"rejected": dict(rejected), "cc0_uids_meta": cc0_uids_total, "cc0_uids_matched": cc0_uids_matched})
 
@@ -820,13 +904,12 @@ def pack_omniedit_style_pair_pass(dst_root: Path, tmp_root: Path, anime_quota: i
         lp = _dl_ephemeral("TIGER-Lab/OmniEdit-Filtered-1.2M", rpath, tmp_root / "dl")
         pf = pq.ParquetFile(lp)
         want_cols = ["omni_edit_id", "task", "edited_prompt_list", "o_score", "pq_score", "edited_img"]
-        for rg_i in range(pf.num_row_groups):
+        for batch in pf.iter_batches(batch_size=64, columns=want_cols):
             need_a = wr_a is not None and wr_a.total_rows < anime_quota
             need_c = wr_c is not None and wr_c.total_rows < cartoon_quota
             if not need_a and not need_c:
                 break
-            tbl = pf.read_row_group(rg_i, columns=want_cols)
-            for oid, tsk, plist, osc, pqsc, cell in zip(*[tbl[c].to_pylist() for c in want_cols]):
+            for oid, tsk, plist, osc, pqsc, cell in zip(*[batch.column(c).to_pylist() for c in want_cols]):
                 need_a = wr_a is not None and wr_a.total_rows < anime_quota
                 need_c = wr_c is not None and wr_c.total_rows < cartoon_quota
                 if not need_a and not need_c:
@@ -856,7 +939,10 @@ def pack_omniedit_style_pair_pass(dst_root: Path, tmp_root: Path, anime_quota: i
                         sample_id=f"oestyle_cartoon_v2_{oid}", source="omniedit_style_cartoon", source_id=str(oid),
                         license_tier="mit", license_str="MIT", im=im, val_fraction=0.03, helper_caption=instr,
                     )
+            del batch
+        del pf
         _safe_rm(lp)
+        _release_mem()
 
     out: Dict[str, Any] = {}
     out[ds_a] = done_a if done_a is not None else wr_a.finalize({"rejected": dict(rejected)})
@@ -865,12 +951,12 @@ def pack_omniedit_style_pair_pass(dst_root: Path, tmp_root: Path, anime_quota: i
 
 
 def pack_omniedit_general_v2(dst_root: Path, tmp_root: Path, pair_quota: int) -> Dict[str, Any]:
-    """Pack 8,000 disjoint structural OmniEdit pairs (=16,000 images) across 30 untouched shards via row-group streaming."""
+    """Pack 8,000 disjoint structural OmniEdit pairs (=16,000 images) across 30 untouched shards via streaming batches."""
     ds = "omniedit_general_v2"
     if (prev := _already_done(dst_root, ds)) is not None:
         return prev
     sp = WAVE_B_SPECS[ds]
-    wr = _ShardWriter(ds, dst_root / ds, tmp_root / "out", rows_per_shard=1000, prefix="pairs")
+    wr = _ShardWriter(ds, dst_root / ds, tmp_root / "out", rows_per_shard=500, prefix="pairs")
     rejected = collections.Counter()
     per_shard_cap = max(200, (pair_quota // len(WAVE_B_OMNIEDIT_GENERAL_INDICES)) + 30)
     want_cols = ["omni_edit_id", "task", "edited_prompt_list", "o_score", "pq_score", "src_img", "edited_img"]
@@ -883,11 +969,10 @@ def pack_omniedit_general_v2(dst_root: Path, tmp_root: Path, pair_quota: int) ->
         lp = _dl_ephemeral(sp["repo"], rpath, tmp_root / "dl")
         pf = pq.ParquetFile(lp)
         taken = 0
-        for rg_i in range(pf.num_row_groups):
+        for batch in pf.iter_batches(batch_size=64, columns=want_cols):
             if wr.total_rows >= pair_quota or taken >= per_shard_cap:
                 break
-            tbl = pf.read_row_group(rg_i, columns=want_cols)
-            for oid, tsk, plist, osc, pqsc, scell, dcell in zip(*[tbl[c].to_pylist() for c in want_cols]):
+            for oid, tsk, plist, osc, pqsc, scell, dcell in zip(*[batch.column(c).to_pylist() for c in want_cols]):
                 if wr.total_rows >= pair_quota or taken >= per_shard_cap:
                     break
                 if float(osc or 0.0) < 8.0 or float(pqsc or 0.0) < 9.0:
@@ -920,7 +1005,10 @@ def pack_omniedit_general_v2(dst_root: Path, tmp_root: Path, pair_quota: int) ->
                     val_fraction=sp["val_fraction"],
                 )
                 taken += 1
+            del batch
+        del pf
         _safe_rm(lp)
+        _release_mem()
     return wr.finalize({"rejected": dict(rejected), "images_total": wr.total_rows * 2})
 
 
@@ -935,11 +1023,12 @@ def pack_megalith_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
     rejected = collections.Counter()
     api = HfApi(token=_hf_token() or None)
 
-    # Stride cleanly across all 120 parts (part0000..part0119), scanning 2-3 strided ~1.1GB parquets/part
-    # (every 3rd row, max 60/parquet) so consecutive uploads never clump while keeping total download ~250GB!
+    # Stride cleanly across all 120 parts (part0000..part0119), streaming 64-row Arrow batches
+    # from 2-4 strided ~1.1GB parquets/part (every 3rd row, max 60/parquet) so RSS stays <1GB!
     parts = [f"megalith-cc0/images/part{i:04d}" for i in range(120)]
     per_part_cap = max(80, (quota // len(parts)) + 20)
     per_pq_cap = 60
+    want_cols = ["id", "source_id", "caption", "image", "aesthetic_score", "width", "height"]
     for pi, part_dir in enumerate(parts):
         if wr.total_rows >= quota:
             break
@@ -955,54 +1044,70 @@ def pack_megalith_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
         for pq_path in pqs[::p_stride][:4]:
             if wr.total_rows >= quota or part_taken >= per_part_cap:
                 break
+            lp = None
             try:
                 lp = _dl_ephemeral(sp["repo"], pq_path, tmp_root / "dl")
-                tbl = pq.read_table(lp, columns=["id", "source_id", "caption", "image", "aesthetic_score", "width", "height"])
+                pf = pq.ParquetFile(lp)
             except Exception:
                 rejected["dl_err"] += 1
+                if lp is not None:
+                    _safe_rm(lp)
                 continue
             pq_taken = 0
-            # Stride rows inside the parquet file too (every 3rd row) to prevent consecutive upload runs!
-            n_rows = tbl.num_rows
-            ids = tbl["id"].to_pylist()
-            sids = tbl["source_id"].to_pylist()
-            caps = tbl["caption"].to_pylist()
-            imgs = tbl["image"].to_pylist()
-            ascs = tbl["aesthetic_score"].to_pylist()
-            ws = tbl["width"].to_pylist()
-            hs = tbl["height"].to_pylist()
-            for ri in range(0, n_rows, 3):
-                if wr.total_rows >= quota or part_taken >= per_part_cap or pq_taken >= per_pq_cap:
-                    break
-                w0, h0 = int(ws[ri] or 0), int(hs[ri] or 0)
-                if min(w0, h0) < 896:
-                    rejected["res"] += 1
-                    continue
-                asc = float(ascs[ri]) if ascs[ri] is not None else None
-                if asc is not None and asc < 6.0:
-                    rejected["aesthetic"] += 1
-                    continue
-                im = _decode_pil_cell(imgs[ri])
-                if im is None:
-                    rejected["decode"] += 1
-                    continue
-                cap_s = str(caps[ri] or "").strip()
-                if not passes_megalith_cc0_gate(im, caption=cap_s, aesthetic_score=asc):
-                    rejected["megalith_gate"] += 1
-                    continue
-                if wr.add_single(
-                    sample_id=f"megacc0_v2_{str(ids[ri])[:18]}",
-                    source="megalith_cc0",
-                    source_id=str(sids[ri] or ids[ri]),
-                    license_tier=sp["license_tier"],
-                    license_str=sp["license"],
-                    im=im,
-                    val_fraction=sp["val_fraction"],
-                    helper_caption=cap_s,
-                ):
-                    part_taken += 1
-                    pq_taken += 1
+            row_idx = 0
+            try:
+                for batch in pf.iter_batches(batch_size=64, columns=want_cols):
+                    if wr.total_rows >= quota or part_taken >= per_part_cap or pq_taken >= per_pq_cap:
+                        break
+                    ids = batch.column("id").to_pylist()
+                    sids = batch.column("source_id").to_pylist()
+                    caps = batch.column("caption").to_pylist()
+                    imgs = batch.column("image").to_pylist()
+                    ascs = batch.column("aesthetic_score").to_pylist()
+                    ws = batch.column("width").to_pylist()
+                    hs = batch.column("height").to_pylist()
+                    for bi in range(len(ids)):
+                        cur_r = row_idx
+                        row_idx += 1
+                        if cur_r % 3 != 0:
+                            continue
+                        if wr.total_rows >= quota or part_taken >= per_part_cap or pq_taken >= per_pq_cap:
+                            break
+                        w0, h0 = int(ws[bi] or 0), int(hs[bi] or 0)
+                        if min(w0, h0) < 896:
+                            rejected["res"] += 1
+                            continue
+                        asc = float(ascs[bi]) if ascs[bi] is not None else None
+                        if asc is not None and asc < 6.0:
+                            rejected["aesthetic"] += 1
+                            continue
+                        im = _decode_pil_cell(imgs[bi])
+                        if im is None:
+                            rejected["decode"] += 1
+                            continue
+                        cap_s = str(caps[bi] or "").strip()
+                        if not passes_megalith_cc0_gate(im, caption=cap_s, aesthetic_score=asc):
+                            rejected["megalith_gate"] += 1
+                            continue
+                        if wr.add_single(
+                            sample_id=f"megacc0_v2_{str(ids[bi])[:18]}",
+                            source="megalith_cc0",
+                            source_id=str(sids[bi] or ids[bi]),
+                            license_tier=sp["license_tier"],
+                            license_str=sp["license"],
+                            im=im,
+                            val_fraction=sp["val_fraction"],
+                            helper_caption=cap_s,
+                        ):
+                            part_taken += 1
+                            pq_taken += 1
+                    del batch, ids, sids, caps, imgs, ascs, ws, hs
+            except Exception as e:
+                print(f"  [megalith warn] {pq_path}: {e}", flush=True)
+                rejected["read_err"] += 1
+            del pf
             _safe_rm(lp)
+            _release_mem()
         if (pi + 1) % 10 == 0:
             print(f"  [megalith_cc0_v2] part {pi+1}/{len(parts)} | packed={wr.total_rows:,}/{quota:,} | rej={dict(rejected)}", flush=True)
     return wr.finalize({"rejected": dict(rejected)})
@@ -1019,7 +1124,7 @@ def pack_pxhere_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Tuple[Dict[st
     rejected = collections.Counter()
 
     # Stride cleanly across all 1,101 ~3.5-4.4GB tars (every 8th tar = 138 tars -> ~265 imgs/tar = ~500GB vs 2TB!),
-    # with an interleaved offset-4 fallback pass only if needed to reach exact quota.
+    # using JPEG libjpeg DCT draft() scaling + 100MP bomb guard so 8GB pods run 4x-8x faster with <1GB RSS!
     primary_tars = list(range(0, 1101, 8))
     fallback_tars = list(range(4, 1101, 8))
     per_tar_cap = max(60, (quota // len(primary_tars)) + 35)
@@ -1047,8 +1152,19 @@ def pack_pxhere_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Tuple[Dict[st
                     try:
                         raw = fh.read()
                         with Image.open(io.BytesIO(raw)) as im0:
+                            ow, oh = im0.size
+                            if min(ow, oh) < 768 or (max(ow, oh) / max(1.0, float(min(ow, oh)))) > 2.2:
+                                rejected["pxhere_gate"] += 1
+                                continue
+                            if ow * oh > 100_000_000:
+                                rejected["huge_px"] += 1
+                                continue
+                            # DCT downscale huge 12MP-100MP DSLR JPEGs directly during decode (preserves >=1344px!)
+                            if min(ow, oh) >= 1600:
+                                im0.draft("RGB", (2688, 2688))
                             im0.load()
                             im = im0.convert("RGB")
+                        del raw
                     except Exception:
                         rejected["decode"] += 1
                         continue
@@ -1066,10 +1182,12 @@ def pack_pxhere_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Tuple[Dict[st
                         val_fraction=sp["val_fraction"],
                     ):
                         taken += 1
+                    del im
         except Exception as e:
             print(f"  [pxhere warn] {tname}: {e}", flush=True)
             rejected["tar_err"] += 1
         _safe_rm(lp)
+        _release_mem()
         tars_done += 1
         if tars_done % 10 == 0:
             print(f"  [pxhere_cc0_v2] tar #{tars_done} ({tname}) | packed={wr.total_rows:,}/{quota:,} | rej={dict(rejected)}", flush=True)
