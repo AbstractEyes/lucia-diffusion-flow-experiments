@@ -335,18 +335,62 @@ def main() -> int:
 
     metrics: Dict[str, Any] = {"gpu": gpu_name, "size": args.size, "arms": {}}
 
-    # ---- ARM 1: SeeSee21/Z-Anime Base (diffusers/, 30 steps, CFG 4.0, shift=6.0, negative prompt) ----
-    t0 = time.monotonic()
-    print("\n[ARM 1/4] Loading SeeSee21/Z-Anime (Base diffusers/)...", flush=True)
-    pipe = ZImagePipeline.from_pretrained(
-        "SeeSee21/Z-Anime",
-        subfolder="diffusers",
-        torch_dtype=torch.bfloat16,
-    ).to(device)
+    # ---- Load shared Tongyi-MAI/Z-Image-Turbo base ONCE (Qwen3-4B text encoder + FLUX.1 16ch VAE) ----
+    t_init = time.monotonic()
+    print("\n[INIT] Loading shared Tongyi-MAI/Z-Image-Turbo pipeline (bf16)...", flush=True)
+    pipe = ZImagePipeline.from_pretrained("Tongyi-MAI/Z-Image-Turbo", dtype=torch.bfloat16).to(device)
     pipe.set_progress_bar_config(disable=True)
+    init_sec = time.monotonic() - t_init
+    print(f"  Loaded Tongyi-MAI/Z-Image-Turbo in {init_sec:.1f}s", flush=True)
+
+    # ---- ARM 4 (Run First while Z-Image-Turbo transformer is live!): Saturday-Morning Cartoon LoRA ----
+    print("\n[ARM 1/4 RUN -> CARTOON] Loading renderartist/Saturday-Morning-Z-Image-Turbo LoRA (8 NFEs, CFG 0.0, shift 3.0)...", flush=True)
+    t4 = time.monotonic()
+    set_scheduler(pipe, shift=3.0, use_beta_sigmas=False)
+    pipe.load_lora_weights(
+        "renderartist/Saturday-Morning-Z-Image-Turbo",
+        weight_name="Saturday_Morning_Z_Image_Turbo_v1_renderartist_1500.safetensors",
+    )
+    load4 = time.monotonic() - t4
+
+    cart_tiles: List[Tuple[str, Image.Image]] = []
+    c_times: List[float] = []
+    for i, spec in enumerate(CARTOON_PROMPTS):
+        seed = args.seed_base + 500 + i * 17
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        t0 = time.monotonic()
+        with torch.inference_mode():
+            im = pipe(
+                prompt=spec["prompt"],
+                height=args.size,
+                width=args.size,
+                num_inference_steps=9,
+                guidance_scale=0.0,
+                generator=gen,
+            ).images[0].convert("RGB")
+        dt = time.monotonic() - t0
+        c_times.append(dt)
+        cart_tiles.append((f"{spec['label']} ({dt:.2f}s)", im))
+        print(f"  [Z-Turbo+SatMorning] {spec['id']} seed={seed} -> {dt:.2f}s", flush=True)
+
+    m4 = {
+        "steps": 9,
+        "cfg": 0.0,
+        "mean_sec_per_img": round(sum(c_times) / max(1, len(c_times)), 3),
+        "total_sec": round(sum(c_times), 2),
+        "n_images": len(c_times),
+        "load_sec": round(init_sec + load4, 2),
+    }
+    metrics["arms"]["z_turbo_saturday_morning_cartoon"] = m4
+    pipe.unload_lora_weights()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # ---- ARM 1: SeeSee21/Z-Anime Base (BF16, 30 steps, CFG 4.0, shift=6.0, negative prompt) ----
+    print("\n[ARM 2/4 RUN -> Z-ANIME BASE] Hot-swapping transformer -> SeeSee21/Z-Anime Base BF16...", flush=True)
+    load1 = swap_comfy_transformer(pipe, "SeeSee21/Z-Anime", "diffusion_models/z-anime-base-bf16.safetensors", device)
     set_scheduler(pipe, shift=6.0, use_beta_sigmas=True)
-    load1 = time.monotonic() - t0
-    print(f"  Loaded Base pipeline in {load1:.1f}s", flush=True)
+    print(f"  Swapped in {load1:.1f}s (521/521 strict match)", flush=True)
 
     base_plain, base_booru, m1 = run_arm_ab(
         pipe, "Z-Anime-Base", steps=30, cfg=4.0, neg_prompt=ANIME_NEG_PROMPT, seed_base=args.seed_base, size=args.size
@@ -363,7 +407,7 @@ def main() -> int:
     )
 
     # ---- ARM 2: SeeSee21/Z-Anime Distill-8-Step (BF16, 9 steps = 8 NFEs, CFG 0.0, shift=3.0) ----
-    print("\n[ARM 2/4] Hot-swapping transformer -> SeeSee21/Z-Anime Distill-8-Step BF16...", flush=True)
+    print("\n[ARM 3/4 RUN -> Z-ANIME 8-STEP] Hot-swapping transformer -> SeeSee21/Z-Anime Distill-8-Step BF16...", flush=True)
     load2 = swap_comfy_transformer(pipe, "SeeSee21/Z-Anime", "diffusion_models/z-anime-distill-8step-bf16.safetensors", device)
     set_scheduler(pipe, shift=3.0, use_beta_sigmas=True)
     print(f"  Swapped in {load2:.1f}s (521/521 strict match)", flush=True)
@@ -383,7 +427,7 @@ def main() -> int:
     )
 
     # ---- ARM 3: easygoing0114/Z-Image_clear_anime (BF16, 13 steps = 12 NFEs, CFG 0.0, shift=6.0, beta sigmas) ----
-    print("\n[ARM 3/4] Hot-swapping transformer -> easygoing0114/Z-Image_clear_anime BF16...", flush=True)
+    print("\n[ARM 4/4 RUN -> Z-CLEAR-ANIME] Hot-swapping transformer -> easygoing0114/Z-Image_clear_anime BF16...", flush=True)
     load3 = swap_comfy_transformer(pipe, "easygoing0114/Z-Image_clear_anime", "Z-Image_clear_anime_BF16.safetensors", device)
     set_scheduler(pipe, shift=6.0, use_beta_sigmas=True)
     print(f"  Swapped in {load3:.1f}s (521/521 strict match)", flush=True)
@@ -402,61 +446,14 @@ def main() -> int:
         out_dir / "z_audit_sheet3_clear_anime_ab.png",
     )
 
-    # ---- ARM 4: Tongyi-MAI/Z-Image-Turbo + Saturday-Morning-Z-Image-Turbo LoRA (9 steps = 8 NFEs, CFG 0.0, shift=3.0) ----
-    print("\n[ARM 4/4] Loading Tongyi-MAI/Z-Image-Turbo + renderartist/Saturday-Morning-Z-Image-Turbo LoRA...", flush=True)
-    del pipe
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    t4 = time.monotonic()
-    pipe_c = ZImagePipeline.from_pretrained("Tongyi-MAI/Z-Image-Turbo", torch_dtype=torch.bfloat16).to(device)
-    pipe_c.set_progress_bar_config(disable=True)
-    set_scheduler(pipe_c, shift=3.0, use_beta_sigmas=False)
-    pipe_c.load_lora_weights(
-        "renderartist/Saturday-Morning-Z-Image-Turbo",
-        weight_name="Saturday_Morning_Z_Image_Turbo_v1_renderartist_1500.safetensors",
-    )
-    load4 = time.monotonic() - t4
-    print(f"  Loaded Z-Image-Turbo + Saturday-Morning LoRA in {load4:.1f}s", flush=True)
-
-    cart_tiles: List[Tuple[str, Image.Image]] = []
-    c_times: List[float] = []
-    for i, spec in enumerate(CARTOON_PROMPTS):
-        seed = args.seed_base + 500 + i * 17
-        gen = torch.Generator(device="cuda").manual_seed(seed)
-        t0 = time.monotonic()
-        with torch.inference_mode():
-            im = pipe_c(
-                prompt=spec["prompt"],
-                height=args.size,
-                width=args.size,
-                num_inference_steps=9,
-                guidance_scale=0.0,
-                generator=gen,
-            ).images[0].convert("RGB")
-        dt = time.monotonic() - t0
-        c_times.append(dt)
-        cart_tiles.append((f"{spec['label']} ({dt:.2f}s)", im))
-        print(f"  [Z-Turbo+SatMorning] {spec['id']} seed={seed} -> {dt:.2f}s", flush=True)
-
-    m4 = {
-        "steps": 9,
-        "cfg": 0.0,
-        "mean_sec_per_img": round(sum(c_times) / max(1, len(c_times)), 3),
-        "total_sec": round(sum(c_times), 2),
-        "n_images": len(c_times),
-        "load_sec": round(load4, 2),
-    }
-    metrics["arms"]["z_turbo_saturday_morning_cartoon"] = m4
-
     # ---- SHEET 4: 4-Way Master Comparison (Booru-First Anime x 3 + Saturday Morning Cartoon x 1) ----
     render_sheet(
         f"MASTER 4-WAY APACHE-2.0 Z-IMAGE COMPARISON (1024x1024 on {gpu_name})",
         [
             (f"Row 1 — SeeSee21/Z-Anime Base (30s, CFG 4.0, Booru+Eng | {m1['mean_sec_per_img']:.2f}s/img)", base_booru),
-            (f"Row 2 — SeeSee21/Z-Anime Distill-8 (8s, CFG 1.0, Booru+Eng | {m2['mean_sec_per_img']:.2f}s/img)", d8_booru),
-            (f"Row 3 — easygoing0114/Z-Image_clear_anime (12s, CFG 1.0, Booru+Eng | {m3['mean_sec_per_img']:.2f}s/img)", clr_booru),
-            (f"Row 4 — Tongyi-MAI/Z-Image-Turbo + Saturday-Morning LoRA (8s, CFG 1.0 | {m4['mean_sec_per_img']:.2f}s/img)", cart_tiles),
+            (f"Row 2 — SeeSee21/Z-Anime Distill-8 (8 NFEs, CFG 0.0, Booru+Eng | {m2['mean_sec_per_img']:.2f}s/img)", d8_booru),
+            (f"Row 3 — easygoing0114/Z-Image_clear_anime (12 NFEs, CFG 0.0, Booru+Eng | {m3['mean_sec_per_img']:.2f}s/img)", clr_booru),
+            (f"Row 4 — Tongyi-MAI/Z-Image-Turbo + Saturday-Morning LoRA (8 NFEs, CFG 0.0 | {m4['mean_sec_per_img']:.2f}s/img)", cart_tiles),
         ],
         out_dir / "z_audit_sheet4_master_4way.png",
         tile_sz=340,
