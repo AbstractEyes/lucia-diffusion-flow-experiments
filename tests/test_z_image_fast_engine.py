@@ -211,3 +211,55 @@ def test_fp8_module_dtype_protection() -> None:
     fp8.to(dtype=torch.bfloat16)
     assert fp8.w_fp8.dtype == torch.float8_e4m3fn
     assert fp8.scale_b.dtype == torch.float32
+
+
+def test_runner_resets_scheduler_step_index_across_batches() -> None:
+    from types import SimpleNamespace
+    from scripts.core_v2_factory.z_image_fast_engine import ZImageFastRunner
+
+    class _MockFlowScheduler:
+        def __init__(self):
+            self.config = {"base_image_seq_len": 256, "max_image_seq_len": 4096, "base_shift": 0.5, "max_shift": 1.15}
+            self._step_index = None
+            self._begin_index = 0
+            self.timesteps = None
+            self.sigmas = None
+
+        def set_timesteps(self, sigmas, device=None, mu=None):
+            s = list(sigmas) + [0.0]
+            self.sigmas = torch.tensor(s, dtype=torch.float32, device=device)
+            self.timesteps = torch.tensor(list(sigmas), dtype=torch.float32, device=device) * 1000.0
+            self._step_index = None
+
+        def set_begin_index(self, begin_index=0):
+            self._begin_index = begin_index
+
+        def step(self, model_output, timestep, sample, return_dict=False):
+            if self._step_index is None:
+                self._step_index = self._begin_index
+            sigma = self.sigmas[self._step_index]
+            sigma_next = self.sigmas[self._step_index + 1]
+            self._step_index += 1
+            return (sample + (sigma_next - sigma) * model_output,)
+
+    class _MockVAE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(block_out_channels=[8, 8], scaling_factor=1.0, shift_factor=0.0)
+            self.decoder = torch.nn.Identity()
+
+        def decode(self, z, return_dict=False):
+            # Map (B, 4, H, W) -> (B, 3, H*2, W*2)
+            out = F.interpolate(z[:, :3], scale_factor=2, mode="nearest")
+            return (out,)
+
+    m = ZImageFastTransformer(
+        in_channels=4, patch_size=2, dim=96, n_layers=1, n_refiner_layers=1,
+        n_heads=3, cap_feat_dim=64, axes_dims=(8, 12, 12), axes_lens=(128, 64, 64),
+    ).eval()
+    runner = ZImageFastRunner(m, _MockVAE(), _MockFlowScheduler(), device=torch.device("cpu"), dtype=torch.float32)
+    embs = [torch.randn(10, 64), torch.randn(12, 64), torch.randn(15, 64)]
+    imgs, timing = runner.generate_from_embeds(embs, [1, 2, 3], height=16, width=16, num_inference_steps=3, batch_size=1)
+    assert len(imgs) == 3
+    assert timing.n_images == 3
+

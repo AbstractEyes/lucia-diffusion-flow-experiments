@@ -1088,6 +1088,8 @@ class ZImageFastRunner:
                 )
 
                 # Phase 2B: Pure-tensor compiled denoising loop
+                if hasattr(self.scheduler, "_step_index"):
+                    self.scheduler._step_index = None
                 self.scheduler.set_begin_index(0)
                 for t in timesteps:
                     t_norm = ((1000.0 - t.float()) / 1000.0).expand(B)
