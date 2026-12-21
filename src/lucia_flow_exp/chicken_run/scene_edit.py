@@ -61,6 +61,20 @@ class DualFrameAxialRoPE(nn.Module):
         super().__init__()
         self.base_rope = base_rope
 
+    def cos_sin_dual(self, height: int, width: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Precompute tiled `[1, 1, 2*H*W, P]` `(cos, sin)` tables once per forward pass."""
+        c1, s1 = self.base_rope.cos_sin_2d(height, width, device)
+        return torch.cat((c1, c1), dim=2), torch.cat((s1, s1), dim=2)
+
+    @staticmethod
+    def apply_with_cs(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        c: torch.Tensor,
+        s: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return Axial2DRotaryEmbedding.apply_with_cs(q, k, c, s)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -77,18 +91,8 @@ class DualFrameAxialRoPE(nn.Module):
                 f"DualFrameAxialRoPE expected seq_len={n_single} or {2 * n_single} "
                 f"(for {height}x{width}), got {seq_len}"
             )
-        c1, s1 = self.base_rope._cos_sin_2d(height, width, q.device)
-        c = torch.cat((c1, c1), dim=2)
-        s = torch.cat((s1, s1), dim=2)
-        if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
-            return _rotate_half_with_cs(q, c, s), _rotate_half_with_cs(k, c, s)
-        with fp32_guard(q.device):
-            p = q.shape[-1] // 2
-            qa, qb = q[..., :p].float(), q[..., p:].float()
-            ka, kb = k[..., :p].float(), k[..., p:].float()
-            qo = torch.cat((qa * c - qb * s, qa * s + qb * c), dim=-1).to(q.dtype)
-            ko = torch.cat((ka * c - kb * s, ka * s + kb * c), dim=-1).to(k.dtype)
-            return qo, ko
+        c, s = self.cos_sin_dual(height, width, q.device)
+        return self.apply_with_cs(q, k, c, s)
 
 
 class RefContextEditOrgan(nn.Module):
@@ -380,14 +384,16 @@ class DualFrameSceneEditDiT(nn.Module):
 
         # Dual-frame sequence `[h_tgt (0..N-1); h_ref (N..2N-1)]`
         h = torch.cat((h_tgt, h_ref), dim=1)
+        dual_rope_cs = self.dual_rope.cos_sin_dual(height, width, x_t.device)
         use_scene = (scene_cond is not None) and (eff_scene_scale != 0.0) and (len(dit.scene_conditioners) > 0)
         use_ckpt = self.training and dit.gradient_checkpointing
+        ckpt_every = max(1, int(getattr(dit, "gradient_checkpointing_every", 1)))
 
         h_mid_for_3d: Optional[torch.Tensor] = None
         for idx, blk in enumerate(dit.blocks):
             sidx = str(idx)
             sc_mod = dit.scene_conditioners[sidx] if (use_scene and sidx in dit.scene_conditioners) else None
-            if use_ckpt:
+            if use_ckpt and (idx % ckpt_every == 0):
                 def _run_blk(
                     h_in: torch.Tensor,
                     t_in: torch.Tensor,
@@ -396,6 +402,8 @@ class DualFrameSceneEditDiT(nn.Module):
                     sc_in: Optional[torch.Tensor],
                     svm_in: Optional[torch.Tensor],
                     sg_in: Optional[torch.Tensor],
+                    rc_in: torch.Tensor,
+                    rs_in: torch.Tensor,
                     _blk: nn.Module = blk,
                     _sc_mod: Optional[nn.Module] = sc_mod,
                 ) -> torch.Tensor:
@@ -409,6 +417,7 @@ class DualFrameSceneEditDiT(nn.Module):
                         cond_valid_mask=cvm_in,
                         find_enabled=find_enabled,
                         return_find_attn=False,
+                        rope_cs=(rc_in, rs_in),
                     )
                     if _sc_mod is not None and sc_in is not None:
                         out_h = _sc_mod(
@@ -430,6 +439,8 @@ class DualFrameSceneEditDiT(nn.Module):
                     scene_cond,
                     scene_valid_mask,
                     scene_global,
+                    dual_rope_cs[0],
+                    dual_rope_cs[1],
                     use_reentrant=False,
                 )
             else:
@@ -443,6 +454,7 @@ class DualFrameSceneEditDiT(nn.Module):
                     cond_valid_mask=cond_valid_mask,
                     find_enabled=find_enabled,
                     return_find_attn=False,
+                    rope_cs=dual_rope_cs,
                 )
                 if sc_mod is not None:
                     h = sc_mod(

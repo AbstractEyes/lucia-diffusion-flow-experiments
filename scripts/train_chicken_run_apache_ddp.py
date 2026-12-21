@@ -61,6 +61,7 @@ from geofractal.model.unified_flow_dit import (  # noqa: E402
     UnifiedFlowDiTConfig,
     build_core_imprint3d_param_groups,
     compute_subpredictor_3d_loss,
+    configure_fp8_interior_blocks,
     export_hf_automodel,
     upload_hf_automodel,
 )
@@ -253,6 +254,186 @@ class FlatFp32GradSync:
             off += n
 
 
+class AsyncBucketedGradSync:
+    """Deadlock-proof overlapped bucketed NCCL gradient sync via `register_post_accumulate_grad_hook`.
+
+    - Always-active trunk blocks (`dit.blocks.*`, ~82% of parameters) are grouped in reverse
+      layer order into ~4-block buckets. On the final microbatch (`ga == grad_accum - 1`),
+      calling `prepare_final_backward()` arms post-accumulate hooks that launch non-blocking
+      `dist.all_reduce(..., async_op=True)` while earlier blocks are still running backward!
+    - Conditional / organ parameters (`cond_bridge`, `scene_*`, `imprint3d_*`, `patch_*`, `edit_organ`)
+      are synced cleanly in one compact flat `all_reduce` inside `sync()` (zero deadlock risk even if
+      a modality is dropped on one rank!).
+    """
+
+    def __init__(
+        self,
+        all_params: Sequence[nn.Parameter],
+        blocks_module: nn.ModuleList,
+        device: torch.device,
+        *,
+        sync_dtype: str = "fp32",
+        blocks_per_bucket: int = 4,
+    ) -> None:
+        self.all_params = list(all_params)
+        self.device = device
+        self.sync_dtype = str(sync_dtype).lower().strip()
+        if self.sync_dtype not in ("fp32", "bf16"):
+            raise ValueError(f"Unsupported sync_dtype={sync_dtype!r}")
+        self.buf_dt = torch.bfloat16 if (self.sync_dtype == "bf16" and device.type == "cuda") else torch.float32
+        self._overlap_armed: bool = False
+        self._hooks: List[Any] = []
+
+        # Partition always-active trunk blocks into reverse-order buckets
+        trunk_param_ids: set[int] = set()
+        self.buckets: List[Dict[str, Any]] = []
+        n_blocks = len(blocks_module)
+        step_b = max(1, int(blocks_per_bucket))
+        for start_hi in range(n_blocks, 0, -step_b):
+            lo = max(0, start_hi - step_b)
+            b_params: List[nn.Parameter] = []
+            for bi in range(start_hi - 1, lo - 1, -1):
+                for p in blocks_module[bi].parameters():
+                    if p.requires_grad and id(p) not in trunk_param_ids:
+                        trunk_param_ids.add(id(p))
+                        b_params.append(p)
+            if not b_params:
+                continue
+            b_total = sum(int(p.numel()) for p in b_params)
+            offsets: Dict[int, Tuple[int, int]] = {}
+            off = 0
+            for p in b_params:
+                n = int(p.numel())
+                offsets[id(p)] = (off, n)
+                off += n
+            bkt = {
+                "params": b_params,
+                "offsets": offsets,
+                "buf": torch.empty((b_total,), device=device, dtype=self.buf_dt),
+                "ready": 0,
+                "work": None,
+                "launched": False,
+            }
+            self.buckets.append(bkt)
+
+        # Remaining organ / readout parameters synced via one small tail flat buffer
+        self.tail_params = [p for p in self.all_params if id(p) not in trunk_param_ids]
+        self.tail_total = sum(int(p.numel()) for p in self.tail_params)
+        self.tail_buf = (
+            torch.empty((self.tail_total,), device=device, dtype=self.buf_dt) if self.tail_total > 0 else None
+        )
+
+        # Register post-accumulate hooks only when multi-GPU distributed is active
+        if dist.is_initialized() and dist.get_world_size() > 1 and hasattr(nn.Parameter, "register_post_accumulate_grad_hook"):
+            for bkt in self.buckets:
+                for p in bkt["params"]:
+                    def _make_hook(_bkt: Dict[str, Any]):
+                        def _hook(param: torch.Tensor) -> None:
+                            if not self._overlap_armed:
+                                return
+                            off, n = _bkt["offsets"][id(param)]
+                            if param.grad is not None:
+                                _bkt["buf"][off : off + n].copy_(param.grad.detach().reshape(-1).to(dtype=self.buf_dt))
+                            else:
+                                _bkt["buf"][off : off + n].zero_()
+                            _bkt["ready"] += 1
+                            if _bkt["ready"] == len(_bkt["params"]) and not _bkt["launched"]:
+                                _bkt["launched"] = True
+                                _bkt["work"] = dist.all_reduce(_bkt["buf"], op=dist.ReduceOp.SUM, async_op=True)
+                        return _hook
+                    self._hooks.append(p.register_post_accumulate_grad_hook(_make_hook(bkt)))
+
+    def prepare_final_backward(self) -> None:
+        """Arm overlapped async bucket all-reduces right before the final `loss_micro.backward()`."""
+        if not dist.is_initialized() or dist.get_world_size() <= 1:
+            return
+        for bkt in self.buckets:
+            bkt["ready"] = 0
+            bkt["work"] = None
+            bkt["launched"] = False
+        self._overlap_armed = True
+
+    @torch.no_grad()
+    def sync(self) -> None:
+        """Finish any in-flight trunk bucket all-reduces, sync tail organ params, and divide by world_size."""
+        self._overlap_armed = False
+        if not dist.is_initialized() or dist.get_world_size() <= 1:
+            return
+        world = float(dist.get_world_size())
+
+        # Launch any trunk bucket that didn't auto-fire (safety guard -> deadlock impossible!)
+        for bkt in self.buckets:
+            if not bkt["launched"]:
+                for p in bkt["params"]:
+                    off, n = bkt["offsets"][id(p)]
+                    if p.grad is None:
+                        bkt["buf"][off : off + n].zero_()
+                    else:
+                        bkt["buf"][off : off + n].copy_(p.grad.detach().reshape(-1).to(dtype=self.buf_dt))
+                bkt["launched"] = True
+                bkt["work"] = dist.all_reduce(bkt["buf"], op=dist.ReduceOp.SUM, async_op=True)
+
+        # Launch tail organ/readout all-reduce concurrently while trunk buckets finish!
+        tail_work = None
+        if self.tail_buf is not None and self.tail_params:
+            off = 0
+            for p in self.tail_params:
+                n = int(p.numel())
+                if p.grad is None:
+                    self.tail_buf[off : off + n].zero_()
+                else:
+                    self.tail_buf[off : off + n].copy_(p.grad.detach().reshape(-1).to(dtype=self.buf_dt))
+                off += n
+            tail_work = dist.all_reduce(self.tail_buf, op=dist.ReduceOp.SUM, async_op=True)
+
+        # Unpack trunk buckets as they complete
+        for bkt in self.buckets:
+            if bkt["work"] is not None:
+                bkt["work"].wait()
+                bkt["work"] = None
+            bkt["buf"].div_(world)
+            for p in bkt["params"]:
+                off, n = bkt["offsets"][id(p)]
+                if p.grad is None:
+                    p.grad = bkt["buf"][off : off + n].view_as(p).to(dtype=p.dtype).clone()
+                else:
+                    p.grad.copy_(bkt["buf"][off : off + n].view_as(p).to(dtype=p.grad.dtype))
+
+        # Unpack tail buffer
+        if tail_work is not None and self.tail_buf is not None:
+            tail_work.wait()
+            self.tail_buf.div_(world)
+            off = 0
+            for p in self.tail_params:
+                n = int(p.numel())
+                if p.grad is None:
+                    p.grad = self.tail_buf[off : off + n].view_as(p).to(dtype=p.dtype).clone()
+                else:
+                    p.grad.copy_(self.tail_buf[off : off + n].view_as(p).to(dtype=p.grad.dtype))
+                off += n
+
+
+def compile_dit_modules(dit: UnifiedFlowDiT, *, dynamic: bool = True, mode: str = "default") -> int:
+    """In-place `module.compile(dynamic=True)` on DiT blocks, scene conditioners, and bridges.
+
+    Preserves exact `state_dict()` keys (zero `_orig_mod.` prefix pollution!) and parameter identities.
+    """
+    compiled = 0
+    for blk in dit.blocks:
+        blk.compile(dynamic=dynamic, mode=mode)
+        compiled += 1
+    for sc in dit.scene_conditioners.values():
+        sc.compile(dynamic=dynamic, mode=mode)
+        compiled += 1
+    if dit.cond_bridge is not None:
+        dit.cond_bridge.compile(dynamic=dynamic, mode=mode)
+        compiled += 1
+    if dit.scene_encoder is not None:
+        dit.scene_encoder.compile(dynamic=dynamic, mode=mode)
+        compiled += 1
+    return compiled
+
+
 # --------------------------------------------------------------------------- Clean-Room Whole-Piece Model Builder
 
 def build_chicken_run_dit(
@@ -329,6 +510,7 @@ def build_chicken_run_dit(
         dtype=torch.float32,
     )
 
+    dit.set_fast_sdpa(bool(fast_sdpa))
     return dit.to(device=device, dtype=torch.float32)
 
 
@@ -393,7 +575,7 @@ def compute_weighted_highres_flow_loss(
         w_t = w_t * spatial_weight.float()
     l_vel = ((vp - vt).pow(2) * w_t).mean()
 
-    if grad_weight > 0.0:
+    if grad_weight > 0.0 and int(vp.shape[1]) == int(gh * gw):
         vp_4d = _unpatchify_4d(vp, gh, gw, channels=channels, patch_size=patch_size)
         vt_4d = _unpatchify_4d(vt, gh, gw, channels=channels, patch_size=patch_size)
         dx = ((vp_4d[:, :, :, 1:] - vp_4d[:, :, :, :-1]) - (vt_4d[:, :, :, 1:] - vt_4d[:, :, :, :-1])).pow(2).mean()
@@ -657,8 +839,8 @@ def sample_chicken_ode(
     dit: UnifiedFlowDiT,
     cond: torch.Tensor,
     cond_mask: torch.Tensor,
-    uncond: torch.Tensor,
-    uncond_mask: torch.Tensor,
+    uncond: Optional[torch.Tensor],
+    uncond_mask: Optional[torch.Tensor],
     *,
     scene_cond: Optional[torch.Tensor] = None,
     scene_mask: Optional[torch.Tensor] = None,
@@ -674,73 +856,100 @@ def sample_chicken_ode(
     shift: float = 1.5,
     seed: int = 7700,
     batch_size: int = 4,
+    method: str = "midpoint",
+    use_static_cache: bool = True,
+    batch_cfg: bool = True,
+    neg_cond: Optional[torch.Tensor] = None,
+    neg_valid_mask: Optional[torch.Tensor] = None,
+    neg_scene_cond: Optional[torch.Tensor] = None,
+    neg_scene_valid_mask: Optional[torch.Tensor] = None,
+    neg_scene_global: Optional[torch.Tensor] = None,
+    neg_scale: Optional[float] = None,
+    guidance_mode: str = "standard",
+    apg_eta: float = 0.0,
+    apg_norm_cap: float = 15.0,
+    apg_momentum: float = 0.0,
+    cfg_zero_star: bool = False,
+    cfg_zero_init_t: float = 0.95,
+    cfg_interval: Optional[Tuple[float, float]] = None,
 ) -> torch.Tensor:
     device = cond.device
-    N, L_c = cond.shape[0], cond.shape[1]
-    u_lin = torch.linspace(0.0, 1.0, int(steps) + 1, device=device, dtype=torch.float32)
-    ts = 1.0 - u_lin
-    ts = (float(shift) * ts) / (1.0 + (float(shift) - 1.0) * ts)
-
-    uc_trim = uncond[:, :L_c]
-    um_trim = uncond_mask[:, :L_c]
-    if uc_trim.shape[1] < L_c:
-        pad = L_c - uc_trim.shape[1]
-        uc_trim = F.pad(uc_trim, (0, 0, 0, pad))
-        um_trim = F.pad(um_trim, (0, pad), value=False)
-
+    N = cond.shape[0]
     outs: List[torch.Tensor] = []
     use_ac = device.type == "cuda"
+
+    def _slice_or_expand(t: Optional[torch.Tensor], s: int, e: int, B: int) -> Optional[torch.Tensor]:
+        if t is None:
+            return None
+        if t.shape[0] == 1:
+            return t.expand((B,) + t.shape[1:])
+        return t[s:e]
+
     for start in range(0, N, batch_size):
         end = min(N, start + batch_size)
         B = end - start
         cb, cm = cond[start:end], cond_mask[start:end]
-        sc_b = scene_cond[start:end] if scene_cond is not None else None
-        sm_b = scene_mask[start:end] if scene_mask is not None else None
-        sg_b = scene_global[start:end] if scene_global is not None else None
-        ub = undertone[start:end] if (undertone is not None and float(imprint3d_scale) != 0.0) else None
-        clb = cluster_map[start:end] if (cluster_map is not None and ub is not None) else None
-        uc, um = uc_trim.expand(B, -1, -1), um_trim.expand(B, -1)
+        sc_b = _slice_or_expand(scene_cond, start, end, B)
+        sm_b = _slice_or_expand(scene_mask, start, end, B)
+        sg_b = _slice_or_expand(scene_global, start, end, B)
+        ub = _slice_or_expand(undertone, start, end, B) if (undertone is not None and float(imprint3d_scale) != 0.0) else None
+        clb = _slice_or_expand(cluster_map, start, end, B) if (cluster_map is not None and ub is not None) else None
+        uc = _slice_or_expand(uncond, start, end, B)
+        um = _slice_or_expand(uncond_mask, start, end, B)
+        nc = _slice_or_expand(neg_cond, start, end, B)
+        nm = _slice_or_expand(neg_valid_mask, start, end, B)
+        nsc = _slice_or_expand(neg_scene_cond, start, end, B)
+        nsm = _slice_or_expand(neg_scene_valid_mask, start, end, B)
+        nsg = _slice_or_expand(neg_scene_global, start, end, B)
 
         x_list = []
         for bi in range(B):
             g = torch.Generator(device=device).manual_seed(int(seed) + start + bi)
             x_list.append(torch.randn((1, 32, lat_h, lat_w), generator=g, device=device, dtype=torch.float32))
-        x = torch.cat(x_list, dim=0)
+        x0_noise = torch.cat(x_list, dim=0)
+        x_tok, gh, gw = _patchify_4d(x0_noise, 2)
 
-        def _vel(x_in: torch.Tensor, t_val: float) -> torch.Tensor:
-            tb = torch.full((B,), float(t_val), device=device, dtype=torch.float32)
-            x_tok, gh, gw = _patchify_4d(x_in, 2)
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
-                vc_tok, _, _ = dit.forward_with_imprint3d(
-                    x_tok, tb, gh, gw,
-                    cond=cb, cond_valid_mask=cm,
-                    scene_cond=sc_b, scene_valid_mask=sm_b, scene_global=sg_b,
-                    scene_scale=(1.0 if sc_b is not None else 0.0),
-                    imprint3d_undertone=ub,
-                    imprint3d_looseness=float(looseness),
-                    imprint3d_scale=float(imprint3d_scale),
-                    imprint3d_token_cluster_map=clb,
-                    scene_blob_coop_scale=(1.0 if ub is not None else 0.0),
-                    return_imprint3d_pred=False,
-                )
-                vc = _unpatchify_4d(vc_tok.float(), gh, gw, channels=32, patch_size=2)
-                vu_tok, _, _ = dit.forward_with_imprint3d(
-                    x_tok, tb, gh, gw,
-                    cond=uc, cond_valid_mask=um,
-                    scene_cond=None, scene_scale=0.0,
-                    imprint3d_undertone=None, imprint3d_scale=0.0, scene_blob_coop_scale=0.0,
-                    return_imprint3d_pred=False,
-                )
-                vu = _unpatchify_4d(vu_tok.float(), gh, gw, channels=32, patch_size=2)
-            return vu + float(cfg) * (vc - vu)
-
-        for k in range(int(steps)):
-            t0, t1 = float(ts[k]), float(ts[k + 1])
-            dt = t1 - t0
-            v0 = _vel(x, t0)
-            v_mid = _vel(x + (0.5 * dt) * v0, t0 + 0.5 * dt)
-            x = x + dt * v_mid
-        outs.append(x.cpu())
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+            z_tok = dit.cfg_sample(
+                noise=x_tok,
+                height=gh,
+                width=gw,
+                steps=int(steps),
+                power=1.0,
+                method=str(method),
+                cfg_scale=float(cfg),
+                flow_shift=float(shift),
+                cond=cb,
+                cond_valid_mask=cm,
+                uncond=uc,
+                uncond_valid_mask=um,
+                scene_cond=sc_b,
+                scene_valid_mask=sm_b,
+                scene_global=sg_b,
+                scene_scale=(1.0 if sc_b is not None else 0.0),
+                imprint3d_undertone=ub,
+                imprint3d_looseness=float(looseness),
+                imprint3d_scale=(float(imprint3d_scale) if ub is not None else 0.0),
+                imprint3d_token_cluster_map=clb,
+                scene_blob_coop_scale=(1.0 if ub is not None else 0.0),
+                neg_cond=nc,
+                neg_valid_mask=nm,
+                neg_scene_cond=nsc,
+                neg_scene_valid_mask=nsm,
+                neg_scene_global=nsg,
+                neg_scale=neg_scale,
+                guidance_mode=str(guidance_mode),
+                apg_eta=float(apg_eta),
+                apg_norm_cap=float(apg_norm_cap),
+                apg_momentum=float(apg_momentum),
+                cfg_zero_star=bool(cfg_zero_star),
+                cfg_zero_init_t=float(cfg_zero_init_t),
+                cfg_interval=cfg_interval,
+                batch_cfg=bool(batch_cfg),
+                use_static_cache=bool(use_static_cache),
+            )
+        x_out = _unpatchify_4d(z_tok.float(), gh, gw, channels=32, patch_size=2)
+        outs.append(x_out.cpu())
     return torch.cat(outs, dim=0)
 
 
@@ -1373,6 +1582,12 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             print(f"[RESUME] Loading weights strictly from {args.resume_ckpt}", flush=True)
         load_resume_weights(dit, args.resume_ckpt, hf_token=tok_hf or None)
 
+    fp8_count = 0
+    if str(args.fp8_interior).lower().strip() != "none":
+        fp8_count = configure_fp8_interior_blocks(dit, recipe=str(args.fp8_interior).lower().strip())
+        if rank == 0:
+            print(f"[FP8] Converted {fp8_count} interior FlowDiTBlock Linear layers ({args.fp8_interior})", flush=True)
+
     # Ensure 100% of parameters are trainable (ZERO frozen/dormant organs!)
     for p in dit.parameters():
         p.requires_grad_(True)
@@ -1401,7 +1616,12 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     missing_params = [n for n, p in dit.named_parameters() if id(p) not in routed_ids]
     assert not missing_params, f"Unrouted parameters in optimizer: {missing_params[:10]}"
 
-    grad_sync = FlatFp32GradSync(all_params, device=device, sync_dtype=args.grad_sync_dtype)
+    if str(args.grad_sync_mode).lower().strip() == "overlap":
+        grad_sync: Any = AsyncBucketedGradSync(
+            all_params, dit.blocks, device=device, sync_dtype=args.grad_sync_dtype, blocks_per_bucket=4
+        )
+    else:
+        grad_sync = FlatFp32GradSync(all_params, device=device, sync_dtype=args.grad_sync_dtype)
     opt = ab.DifferentialMuonAdamOptimizer(groups)
     store = ApacheMmapBucketStore(shards_dir)
     sched_pairs, sched_weights = build_step_schedule_weights(store, weights_preset=args.weights_preset)
@@ -1416,14 +1636,15 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             f"  params={sum(p.numel() for p in all_params):,} ({sum(p.numel() for p in all_params)*2/(1024**3):.2f} GB bf16)\n"
             f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
             f"  steps={steps} ({steps * eff_batch:,} views) | lr={lr:.1e} (muon {lr*args.muon_lr_ratio:.1e})\n"
-            f"  grad_ckpt={bool(args.grad_checkpointing)} | grad_sync={args.grad_sync_dtype} | prefetch={not args.no_prefetch}\n"
+            f"  grad_ckpt={bool(args.grad_checkpointing)} (every={int(args.grad_ckpt_every)}) | grad_sync={args.grad_sync_mode}/{args.grad_sync_dtype} | compile={bool(args.compile)} | fp8={args.fp8_interior} ({fp8_count})\n"
+            f"  t_sampling={args.t_sampling} | patch_mask={float(args.patch_mask_ratio):.2f} (unmasked_p={float(args.patch_mask_unmasked_prob):.2f}) | prefetch={not args.no_prefetch}\n"
             f"  x0_w={x0_w} | grad_w={grad_w} | edit_boost={args.edit_boost}\n"
             f"  param_groups={p_stats}\n"
             f"  buckets={store.bucket_totals}",
             flush=True,
         )
 
-    # Step-1 balanced w_3d on rank 0 & broadcast
+    # Step-1 balanced w_3d on rank 0 & broadcast (runs eager BEFORE optional torch.compile to avoid extra shape compile)
     w_3d_t = torch.tensor([0.08], device=device, dtype=torch.float32)
     if rank == 0:
         p_src, p_bkt = sched_pairs[0]
@@ -1451,10 +1672,19 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
 
     phema = PostHocEMA(dit, gammas=(8.0, 16.0)) if (rank == 0 and not args.no_phema) else None
     dit.train()
-    dit.gradient_checkpointing = bool(args.grad_checkpointing)
+    dit.set_gradient_checkpointing(bool(args.grad_checkpointing), every=max(1, int(args.grad_ckpt_every)))
+    compiled_mods = 0
+    if bool(args.compile):
+        compiled_mods = compile_dit_modules(dit, dynamic=True, mode=str(args.compile_mode))
+        if rank == 0:
+            print(f"  [COMPILE] In-place compiled {compiled_mods} DiT submodules (dynamic=True, mode={args.compile_mode})", flush=True)
+
     rng_local = random.Random(args.seed + rank * 10007)
     g_t = torch.Generator(device=device).manual_seed(args.seed + rank * 31337 + 19)
     use_ac = device.type == "cuda"
+    t_sampling = str(args.t_sampling).lower().strip()
+    patch_mask_ratio = max(0.0, min(0.75, float(args.patch_mask_ratio)))
+    patch_unmasked_prob = max(0.0, min(1.0, float(args.patch_mask_unmasked_prob)))
 
     # Pre-build deterministic (src, bucket) schedule across all ranks so all GPUs run identical shapes
     micro_plan: List[Tuple[str, str]] = []
@@ -1483,9 +1713,10 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             opt.set_lr_scale(lr_mult)
             opt.zero_grad(set_to_none=True)
 
-            step_vel = 0.0
-            step_grad = 0.0
-            step_l3d = 0.0
+            acc_vel = torch.zeros((), device=device, dtype=torch.float32)
+            acc_grad = torch.zeros((), device=device, dtype=torch.float32)
+            acc_l3d = torch.zeros((), device=device, dtype=torch.float32)
+            step_finite = torch.ones((), device=device, dtype=torch.float32)
             last_bkt, last_src = "", ""
 
             for ga in range(grad_accum):
@@ -1494,7 +1725,11 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 spec = batch["spec"]
 
                 x0 = batch["x0"]
-                u_t = torch.rand((micro_batch,), generator=g_t, device=device, dtype=torch.float32).clamp(0.015, 0.985)
+                if t_sampling == "logit_normal":
+                    z_t = torch.randn((micro_batch,), generator=g_t, device=device, dtype=torch.float32)
+                    u_t = torch.sigmoid(z_t).clamp(0.015, 0.985)
+                else:
+                    u_t = torch.rand((micro_batch,), generator=g_t, device=device, dtype=torch.float32).clamp(0.015, 0.985)
                 sh = float(spec.flow_shift)
                 t = (sh * u_t) / (1.0 + (sh - 1.0) * u_t)
                 eps = torch.randn(x0.shape, generator=g_t, device=device, dtype=torch.float32)
@@ -1503,6 +1738,19 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 x_tok, gh, gw = _patchify_4d(xt, 2)
                 v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
                 sp_w = build_edit_spatial_weight_map(batch["edit_bbox"], gh, gw, boost=float(args.edit_boost))
+
+                # Rank-synchronized optional spatial patch masking (MicroDiT / MaskDiT ramp for 768/1024px)
+                token_indices: Optional[torch.Tensor] = None
+                if patch_mask_ratio > 0.0:
+                    rng_m = random.Random(args.seed * 997 + step * 31 + ga)
+                    if rng_m.random() >= patch_unmasked_prob:
+                        full_n = int(gh * gw)
+                        n_keep = max(16, int(round(full_n * (1.0 - patch_mask_ratio))))
+                        if n_keep < full_n:
+                            token_indices = torch.randperm(full_n, generator=g_t, device=device)[:n_keep].sort().values
+                            x_tok = x_tok[:, token_indices]
+                            v_tgt_tok = v_tgt_tok[:, token_indices]
+                            sp_w = sp_w[:, token_indices]
 
                 # Gentle scene_scale calibration jitter in v11_polish prevents Dual Eng+SceneDoc contrast over-shooting
                 sc_scale = (
@@ -1533,8 +1781,9 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                         imprint3d_active_mask=batch["active"],
                         imprint3d_token_cluster_map=batch["cm_l2"],
                         scene_blob_coop_scale=1.0,
-                        return_imprint3d_pred=True,
+                        return_imprint3d_pred=(token_indices is None),
                         return_imprint3d_writes=False,
+                        token_indices=token_indices,
                     )
 
                 l_flow, l_vel, l_grad = compute_weighted_highres_flow_loss(
@@ -1542,25 +1791,37 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                     spatial_weight=sp_w, channels=32, patch_size=2,
                     x0_weight=x0_w, grad_weight=grad_w,
                 )
-                l3_dict = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])
-                loss_micro = (l_flow + w_3d * l3_dict["loss_3d"]) / float(grad_accum)
-                if not torch.isfinite(loss_micro):
-                    raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({bkt_name}/{src_name}): {loss_micro.item()}")
+                if pred_3d is not None:
+                    l3_dict = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])
+                    l3_val = l3_dict["loss_3d"]
+                    loss_micro = (l_flow + w_3d * l3_val) / float(grad_accum)
+                else:
+                    l3_val = l_vel.new_zeros(())
+                    loss_micro = l_flow / float(grad_accum)
+
+                step_finite = step_finite * torch.isfinite(loss_micro).float()
+                if ga == grad_accum - 1 and isinstance(grad_sync, AsyncBucketedGradSync):
+                    grad_sync.prepare_final_backward()
                 loss_micro.backward()
 
-                step_vel += float(l_vel.item()) / float(grad_accum)
-                step_grad += float(l_grad.item()) / float(grad_accum)
-                step_l3d += float(l3_dict["loss_3d"].item()) / float(grad_accum)
+                acc_vel = acc_vel + l_vel.detach() / float(grad_accum)
+                acc_grad = acc_grad + l_grad.detach() / float(grad_accum)
+                acc_l3d = acc_l3d + l3_val.detach() / float(grad_accum)
 
             grad_sync.sync()
-            gnorm = float(torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0).item())
+            gnorm_t = torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
+            s_vel, s_grad, s_l3d, gnorm, fin_v = torch.stack(
+                [acc_vel, acc_grad, acc_l3d, gnorm_t.detach().float(), step_finite]
+            ).tolist()
+            if fin_v < 0.5:
+                raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({last_bkt}/{last_src})")
             opt.step()
             if phema is not None:
                 phema.update(dit)
 
-            hist_vel.append(step_vel)
-            hist_grad.append(step_grad)
-            hist_l3d.append(step_l3d)
+            hist_vel.append(float(s_vel))
+            hist_grad.append(float(s_grad))
+            hist_l3d.append(float(s_l3d))
 
             if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
                 elapsed = time.monotonic() - t0
@@ -1605,7 +1866,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     finally:
         prefetcher.close()
 
-    dit.gradient_checkpointing = False
+    dit.set_gradient_checkpointing(False, every=1)
     wall_s = time.monotonic() - t0
     train_rec = {
         "codename": "chicken-run-apache",
@@ -1629,7 +1890,15 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         "effective_batch": eff_batch,
         "total_views": steps * eff_batch,
         "grad_checkpointing": bool(args.grad_checkpointing),
+        "grad_ckpt_every": int(args.grad_ckpt_every),
+        "grad_sync_mode": str(args.grad_sync_mode),
         "grad_sync_dtype": args.grad_sync_dtype,
+        "compile": bool(args.compile),
+        "compile_mode": str(args.compile_mode),
+        "fp8_interior": str(args.fp8_interior),
+        "t_sampling": t_sampling,
+        "patch_mask_ratio": patch_mask_ratio,
+        "patch_mask_unmasked_prob": patch_unmasked_prob,
         "wall_sec": round(wall_s, 1),
         "sec_per_step": round(wall_s / max(1, steps), 3),
         "w_3d": round(w_3d, 4),
@@ -1802,7 +2071,15 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--grad-checkpointing", action="store_true", default=True)
     ap.add_argument("--no-grad-checkpointing", dest="grad_checkpointing", action="store_false")
-    ap.add_argument("--grad-sync-dtype", default="fp32", choices=["fp32", "bf16"], help="Wire dtype for flat gradient all-reduce (local accum stays fp32)")
+    ap.add_argument("--grad-ckpt-every", type=int, default=1, help="Selective activation checkpointing stride (1=every block, 2=every 2nd block)")
+    ap.add_argument("--grad-sync-mode", default="overlap", choices=["flat", "overlap"], help="DDP grad sync mode ('overlap' uses AsyncBucketedGradSync on trunk blocks)")
+    ap.add_argument("--grad-sync-dtype", default="fp32", choices=["fp32", "bf16"], help="Wire dtype for gradient all-reduce (local accum stays fp32)")
+    ap.add_argument("--compile", action="store_true", help="In-place torch.compile(dynamic=True) on DiT blocks & conditioning modules")
+    ap.add_argument("--compile-mode", default="default", choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"])
+    ap.add_argument("--fp8-interior", default="none", choices=["none", "tensorwise", "rowwise"], help="Optional torchao FP8 dynamic training on interior FlowDiTBlock Linears")
+    ap.add_argument("--t-sampling", default="uniform", choices=["uniform", "logit_normal"], help="Timestep u sampling distribution before resolution shift")
+    ap.add_argument("--patch-mask-ratio", type=float, default=0.0, help="Optional MicroDiT/MaskDiT spatial patch drop ratio (e.g. 0.30 for 1024px ramp)")
+    ap.add_argument("--patch-mask-unmasked-prob", type=float, default=0.30, help="Fraction of microbatches kept unmasked for 2D grad + blind 3D spine supervision")
     ap.add_argument("--no-prefetch", action="store_true", help="Disable background CPU microbatch prefetcher")
     ap.add_argument("--no-phema", action="store_true")
     ap.add_argument("--eval-only", action="store_true", help="Skip caching & training; run raw visual eval + HF export on --resume-ckpt")

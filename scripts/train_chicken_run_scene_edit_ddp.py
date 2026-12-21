@@ -454,7 +454,12 @@ def main() -> int:
     ap.add_argument("--x0-weight", type=float, default=-1.0)
     ap.add_argument("--w-3d", type=float, default=0.04)
     ap.add_argument("--grad-checkpointing", action="store_true")
+    ap.add_argument("--grad-ckpt-every", type=int, default=1, help="Selective checkpointing stride (0=off, 1=all blocks, 2=every 2nd block)")
     ap.add_argument("--grad-sync-dtype", choices=["fp32", "bf16"], default="fp32")
+    ap.add_argument("--grad-sync-mode", choices=["flat", "overlap"], default="flat", help="flat=1-shot all_reduce; overlap=AsyncBucketedGradSync overlapped with backward")
+    ap.add_argument("--t-sampling", choices=["uniform", "logit_normal"], default="uniform", help="Flow timestep sampling prior before flow_shift")
+    ap.add_argument("--compile", action="store_true", help="In-place torch.compile(dynamic=True) on DiT blocks, scene conditioners, and bridges")
+    ap.add_argument("--fp8-interior", choices=["none", "tensorwise", "rowwise"], default="none", help="Optional torchao.float8 dynamic training strictly on interior FlowDiTBlock GEMMs")
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--eval-cfg-text", type=float, default=4.2)
@@ -477,6 +482,7 @@ def main() -> int:
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     stage = str(args.stage)
     sdef = STAGE_EDIT_DEFAULTS[stage]
@@ -591,25 +597,31 @@ def main() -> int:
             dist.broadcast(p.data, src=0)
         dist.barrier()
 
-    # Optional frozen reference teacher (pristine v1.1 trunk, ~1.42 GB VRAM in bf16) for L_vel_anchor + L_3D_lock!
+    # Optional frozen reference teacher (pristine v1.1 trunk) BEFORE optional FP8/compile conversion on student!
     use_teacher = (t2i_store is not None) and (
         float(args.teacher_anchor_weight) > 0.0 or float(args.teacher_3d_lock_weight) > 0.0
     )
     teacher_dit: Optional[nn.Module] = None
     if use_teacher:
-        # Keep teacher weights in fp32 (2.84 GB VRAM, zero grad/opt/activation overhead):
-        # autocast runs the 24 trunk blocks at full bf16 speed while fp32_guard readouts stay exact fp32!
         teacher_dit = cr_train.build_chicken_run_dit(args.arch, flow_shift=float(sdef["shift"]), fast_sdpa=True, device=device)
         teacher_dit.load_state_dict(model.dit.state_dict(), strict=True)
         teacher_dit = teacher_dit.to(device=device, dtype=torch.float32).eval()
         for tp in teacher_dit.parameters():
             tp.requires_grad_(False)
+        if args.compile:
+            cr_train.compile_dit_modules(teacher_dit, dynamic=True)
         if rank == 0:
             print(
                 f"[TEACHER] Frozen v1.1 reference teacher active (fp32 weights / bf16 autocast) | "
                 f"w_anchor={args.teacher_anchor_weight} | w_3d_lock={args.teacher_3d_lock_weight}",
                 flush=True,
             )
+
+    fp8_rec: Dict[str, Any] = {"enabled": False, "converted": 0}
+    if str(args.fp8_interior) != "none":
+        fp8_rec = cr_train.configure_fp8_interior_blocks(model.dit, recipe=str(args.fp8_interior))
+        if rank == 0:
+            print(f"[FP8-INTERIOR] {json.dumps({k: v for k, v in fp8_rec.items() if k != 'layers'})}", flush=True)
 
     imprint3d_lr = lr * float(args.imprint3d_lr_mult)
     coop_lr = lr * float(args.coop_lr_mult)
@@ -625,11 +637,23 @@ def main() -> int:
         weight_decay=float(args.weight_decay),
     )
     all_params = list(model.parameters())
-    grad_sync = cr_train.FlatFp32GradSync(all_params, device=device, sync_dtype=args.grad_sync_dtype)
+    if str(args.grad_sync_mode) == "overlap":
+        grad_sync: Any = cr_train.AsyncBucketedGradSync(
+            all_params, model.dit.blocks, device=device, sync_dtype=args.grad_sync_dtype, blocks_per_bucket=4
+        )
+    else:
+        grad_sync = cr_train.FlatFp32GradSync(all_params, device=device, sync_dtype=args.grad_sync_dtype)
     opt = ab.DifferentialMuonAdamOptimizer(groups)
+
+    if args.compile:
+        n_cmp = cr_train.compile_dit_modules(model.dit, dynamic=True)
+        if rank == 0:
+            print(f"[COMPILE] In-place compiled {n_cmp} modules (dynamic=True)", flush=True)
 
     edit_store = PairedSceneEditStore(edit_cache_dir, split="train")
     eff_batch = micro_batch * grad_accum * world
+    ckpt_every = int(args.grad_ckpt_every)
+    eff_ckpt = bool(args.grad_checkpointing) and (ckpt_every > 0)
     if rank == 0:
         print(
             f"\n=== CHICKEN-RUN SCENE EDIT ({args.arch.upper()} | STAGE {stage}px [{args.upload_stage_tag}] | {world} GPUs) ===\n"
@@ -639,7 +663,7 @@ def main() -> int:
             f"  teacher_anchor={'ON (w_vel=' + str(args.teacher_anchor_weight) + ', w_3d=' + str(args.teacher_3d_lock_weight) + ')' if teacher_dit is not None else 'OFF'}\n"
             f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
             f"  steps={steps} ({steps * eff_batch:,} views) | trunk_lr={lr:.1e} | organ_lr={organ_lr:.1e} | scene={scene_lr:.1e} | i3d={imprint3d_lr:.1e} | coop={coop_lr:.1e}\n"
-            f"  edit_boost={args.edit_boost} | remove_edit_boost={args.remove_edit_boost} | grad_ckpt={bool(args.grad_checkpointing)} | grad_sync={args.grad_sync_dtype} | w_3d={args.w_3d}\n"
+            f"  edit_boost={args.edit_boost} | remove_edit_boost={args.remove_edit_boost} | grad_ckpt={eff_ckpt}(every={ckpt_every}) | grad_sync={args.grad_sync_mode}/{args.grad_sync_dtype} | t={args.t_sampling} | compile={bool(args.compile)} | fp8={args.fp8_interior} | w_3d={args.w_3d}\n"
             f"  edit_buckets={edit_store.bucket_totals}\n"
             f"  sampling_dirs={edit_store.effective_dir_pct}\n"
             f"  sampling_subbuckets={edit_store.effective_subbucket_pct}",
@@ -648,7 +672,7 @@ def main() -> int:
 
     phema = PostHocEMA(model, gammas=(8.0, 16.0)) if (rank == 0 and not args.no_phema) else None
     model.train()
-    model.gradient_checkpointing = bool(args.grad_checkpointing)
+    model.dit.set_gradient_checkpointing(eff_ckpt, every=max(1, ckpt_every))
     rng_local = random.Random(args.seed + rank * 10007)
     g_t = torch.Generator(device=device).manual_seed(args.seed + rank * 31337 + 19)
     use_ac = device.type == "cuda"
@@ -662,8 +686,14 @@ def main() -> int:
         opt.set_lr_scale(lr_mult)
         opt.zero_grad(set_to_none=True)
 
-        step_vel_e, step_vel_t, step_anc, step_l3k = [], [], [], []
-        step_l3d = 0.0
+        # Accumulate per-microbatch scalars strictly on GPU (zero CUDA stream syncs during grad_accum!)
+        acc_vel_e = torch.zeros((), device=device, dtype=torch.float32)
+        acc_vel_t = torch.zeros((), device=device, dtype=torch.float32)
+        acc_anc = torch.zeros((), device=device, dtype=torch.float32)
+        acc_l3k = torch.zeros((), device=device, dtype=torch.float32)
+        acc_l3d = torch.zeros((), device=device, dtype=torch.float32)
+        acc_loss_check = torch.zeros((), device=device, dtype=torch.float32)
+        n_vel_e = n_vel_t = n_anc = 0
         last_tag = ""
 
         for ga in range(grad_accum):
@@ -689,7 +719,10 @@ def main() -> int:
 
             spec = batch["spec"]
             x0 = batch["x0"]
-            u_t = torch.rand((micro_batch,), generator=g_t, device=device, dtype=torch.float32).clamp(0.015, 0.985)
+            if str(args.t_sampling) == "logit_normal":
+                u_t = torch.sigmoid(torch.randn((micro_batch,), generator=g_t, device=device, dtype=torch.float32)).clamp(0.015, 0.985)
+            else:
+                u_t = torch.rand((micro_batch,), generator=g_t, device=device, dtype=torch.float32).clamp(0.015, 0.985)
             sh = float(spec.flow_shift)
             t = (sh * u_t) / (1.0 + (sh - 1.0) * u_t)
             eps = torch.randn(x0.shape, generator=g_t, device=device, dtype=torch.float32)
@@ -774,19 +807,23 @@ def main() -> int:
                     )
                 l_anc, l_3dk = compute_teacher_preservation_losses(v_pred_tok, v_ref_tok, t, pred_3d, pred_3d_ref)
                 loss_total = loss_total + float(args.teacher_anchor_weight) * l_anc + float(args.teacher_3d_lock_weight) * l_3dk
-                step_anc.append(float(l_anc.item()))
-                step_l3k.append(float(l_3dk.item()))
+                acc_anc = acc_anc + l_anc.detach()
+                acc_l3k = acc_l3k + l_3dk.detach()
+                n_anc += 1
 
             loss_micro = loss_total / float(grad_accum)
-            if not torch.isfinite(loss_micro):
-                raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({last_tag}): {loss_micro.item()}")
+            if ga == grad_accum - 1 and hasattr(grad_sync, "prepare_final_backward"):
+                grad_sync.prepare_final_backward()
             loss_micro.backward()
 
+            acc_loss_check = acc_loss_check + loss_micro.detach()
             if batch["is_edit"]:
-                step_vel_e.append(float(l_vel.item()))
+                acc_vel_e = acc_vel_e + l_vel.detach()
+                n_vel_e += 1
             else:
-                step_vel_t.append(float(l_vel.item()))
-            step_l3d += float(l3.item()) / float(grad_accum)
+                acc_vel_t = acc_vel_t + l_vel.detach()
+                n_vel_t += 1
+            acc_l3d = acc_l3d + l3.detach() / float(grad_accum)
 
         grad_sync.sync()
         if int(args.organ_warmup_steps) > 0 and step < int(args.organ_warmup_steps):
@@ -794,20 +831,27 @@ def main() -> int:
             for p in model.dit.parameters():
                 if p.grad is not None:
                     p.grad.zero_()
-        gnorm = float(torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0).item())
+        gnorm_t = torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
         opt.step()
         if phema is not None:
             phema.update(model)
 
-        if step_vel_e:
-            hist_vel_edit.append(float(np.mean(step_vel_e)))
-        if step_vel_t:
-            hist_vel_t2i.append(float(np.mean(step_vel_t)))
-        if step_anc:
-            hist_anc.append(float(np.mean(step_anc)))
-        if step_l3k:
-            hist_l3k.append(float(np.mean(step_l3k)))
-        hist_l3d.append(step_l3d)
+        # Single non-blocking step telemetry sync (only 1 CPU read per optimizer step instead of 4*grad_accum!)
+        is_log_step = ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0)
+        if is_log_step or (step < 5):
+            if not bool(torch.isfinite(acc_loss_check).item()):
+                raise RuntimeError(f"Non-finite loss rank={rank} step={step} ({last_tag}): {acc_loss_check.item()}")
+            gnorm = float(gnorm_t.item())
+            if n_vel_e > 0:
+                hist_vel_edit.append(float((acc_vel_e / n_vel_e).item()))
+            if n_vel_t > 0:
+                hist_vel_t2i.append(float((acc_vel_t / n_vel_t).item()))
+            if n_anc > 0:
+                hist_anc.append(float((acc_anc / n_anc).item()))
+                hist_l3k.append(float((acc_l3k / n_anc).item()))
+            hist_l3d.append(float(acc_l3d.item()))
+        else:
+            gnorm = 0.0
 
         if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
             elapsed = time.monotonic() - t0
