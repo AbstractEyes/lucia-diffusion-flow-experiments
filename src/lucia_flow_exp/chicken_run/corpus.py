@@ -75,6 +75,12 @@ CORE_V2_WAVE_B_DATASETS: Tuple[str, ...] = (
     "bw_lineart_apache_v2",
 )
 
+CORE_V2_WAVE_C_DATASETS: Tuple[str, ...] = (
+    "z_anime_distill8_v2",
+    "z_anime_clear_v2",
+    "z_cartoon_saturday_v2",
+)
+
 APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "nhr_edit",
     "nhr_edit_w2",
@@ -95,6 +101,7 @@ APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "relational_edit_v1_apache",
     *CORE_V2_WAVE_A_DATASETS,
     *CORE_V2_WAVE_B_DATASETS,
+    *CORE_V2_WAVE_C_DATASETS,
 )
 
 CC_BY_EXTRA_DATASETS: Tuple[str, ...] = (
@@ -153,6 +160,9 @@ SOURCE_TO_INT: Dict[str, int] = {
     "koala_stock_cc0_v2": 34,
     "infinigen_3d_v2": 35,
     "bw_lineart_apache_v2": 36,
+    "z_anime_distill8_v2": 37,
+    "z_anime_clear_v2": 38,
+    "z_cartoon_saturday_v2": 39,
 }
 INT_TO_SOURCE: Dict[int, str] = {v: k for k, v in SOURCE_TO_INT.items()}
 

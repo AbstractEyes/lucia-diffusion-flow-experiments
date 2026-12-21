@@ -212,6 +212,40 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
         "val_fraction": 0.03,
         "is_edit_pair": False,
     },
+    # ---- Wave C Pure Apache-2.0 Z-Image Synthetic Pools (14,000 native 1024px multi-aspect) ----
+    "z_anime_distill8_v2": {
+        "repo": "SeeSee21/Z-Anime",
+        "license_tier": "apache_2_0",
+        "license": "Apache-2.0 (synthetic via SeeSee21/Z-Anime Distill-8 + Tongyi-MAI/Z-Image-Turbo)",
+        "pillar": "anime",
+        "target_rows": 5000,
+        "pack_quota": 5000,
+        "val_fraction": 0.03,
+        "is_edit_pair": False,
+        "is_wave_c_synth": True,
+    },
+    "z_anime_clear_v2": {
+        "repo": "easygoing0114/Z-Image_clear_anime",
+        "license_tier": "apache_2_0",
+        "license": "Apache-2.0 (synthetic via easygoing0114/Z-Image_clear_anime + Tongyi-MAI/Z-Image-Turbo)",
+        "pillar": "anime",
+        "target_rows": 5000,
+        "pack_quota": 5000,
+        "val_fraction": 0.03,
+        "is_edit_pair": False,
+        "is_wave_c_synth": True,
+    },
+    "z_cartoon_saturday_v2": {
+        "repo": "renderartist/Saturday-Morning-Z-Image-Turbo",
+        "license_tier": "apache_2_0",
+        "license": "Apache-2.0 (synthetic via Tongyi-MAI/Z-Image-Turbo + Saturday-Morning LoRA)",
+        "pillar": "cartoon_storybook",
+        "target_rows": 4000,
+        "pack_quota": 4000,
+        "val_fraction": 0.03,
+        "is_edit_pair": False,
+        "is_wave_c_synth": True,
+    },
 }
 
 # Hard license firewall invariant at module import time
@@ -244,6 +278,8 @@ WD14_VISION_BLOCK_TAGS: frozenset[str] = frozenset({
 ANIME_BOORU_DATASETS: frozenset[str] = frozenset({
     "anime_emi2_cc0_v2",
     "omniedit_style_anime_v2",
+    "z_anime_distill8_v2",
+    "z_anime_clear_v2",
 })
 
 # WD14 tags that identify an anime/cel-shaded image even inside mixed style pools
