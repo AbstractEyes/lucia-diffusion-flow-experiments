@@ -1,0 +1,240 @@
+"""Unit & integration tests for Core v2 Doubling Blueprint (`104k -> ~209k` pure commercial-clean)."""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from PIL import Image
+
+_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_ROOT / "scripts" / "core_v2_factory"))
+
+import wave_a_foldin as wa
+import wave_b_specs as wb
+from lucia_flow_exp.chicken_run.corpus import (
+    APACHE_BASE_DATASETS,
+    APACHE_BASE_TIERS,
+    CORE_V2_WAVE_A_DATASETS,
+    CORE_V2_WAVE_B_DATASETS,
+    SOURCE_TO_INT,
+    stage_apache_base_manifest,
+)
+
+
+def _make_colorful_img(w: int = 1024, h: int = 1024, seed: int = 1) -> Image.Image:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    r = (128 + 90 * np.sin(xx / 40.0) + rng.normal(0, 12, (h, w))).clip(0, 255)
+    g = (120 + 95 * np.cos(yy / 55.0) + rng.normal(0, 12, (h, w))).clip(0, 255)
+    b = (110 + 85 * np.sin((xx + yy) / 70.0) + rng.normal(0, 12, (h, w))).clip(0, 255)
+    return Image.fromarray(np.stack([r, g, b], axis=-1).astype(np.uint8), mode="RGB")
+
+
+def _make_turnaround_sheet(w: int = 1024, h: int = 1024) -> Image.Image:
+    arr = np.full((h, w, 3), 252, dtype=np.uint8)
+    # Two vertical colored figures separated by a pure-white vertical column gap
+    arr[150:880, 140:420] = [200, 80, 90]
+    arr[150:880, 600:880] = [90, 120, 210]
+    return Image.fromarray(arr, mode="RGB")
+
+
+def test_core_v2_license_firewall_and_zero_v1_overlap():
+    # Every Wave B dataset must have strictly commercial-clean non-CC-BY tier
+    for ds, sp in wb.WAVE_B_SPECS.items():
+        assert sp["license_tier"] in wb.PURE_COMMERCIAL_TIERS
+        assert sp["license_tier"] != "cc_by"
+        assert ds in APACHE_BASE_DATASETS and ds in SOURCE_TO_INT
+
+    for ds in CORE_V2_WAVE_A_DATASETS:
+        assert ds in APACHE_BASE_DATASETS and ds in SOURCE_TO_INT
+    assert "bsd_3_clause" in APACHE_BASE_TIERS
+
+    # Hard zero-overlap against v1 OmniEdit pinned shards
+    assert not (set(wb.WAVE_B_OMNIEDIT_GENERAL_INDICES) & wb.V1_USED_OMNIEDIT_INDICES)
+    assert not (set(wb.WAVE_B_OMNIEDIT_STYLE_INDICES) & wb.V1_USED_OMNIEDIT_INDICES)
+    assert not (set(wb.WAVE_B_OMNIEDIT_STYLE_INDICES) & set(wb.WAVE_B_OMNIEDIT_GENERAL_INDICES))
+    assert len(wb.V1_USED_PHASE0_SHARDS) == 72
+
+
+def test_anime_emi2_turnaround_and_safety_gates():
+    good = _make_colorful_img(1024, 1024, seed=42)
+    sheet = _make_turnaround_sheet(1024, 1024)
+    assert wb.passes_anime_emi2_gate(good, phi3_caption="An adult mage standing on a rainy neon bridge", prompt="solo, coat, bridge, rain")
+    assert not wb.passes_anime_emi2_gate(sheet, phi3_caption="An adult knight in armor", prompt="solo, armor"), "White turnaround sheet must be rejected"
+    assert not wb.passes_anime_emi2_gate(good, phi3_caption="A cheerful student wearing a school uniform in a classroom", prompt="school uniform")
+    assert not wb.passes_anime_emi2_gate(good, phi3_caption="Character sheet turnaround with multiple views", prompt="reference sheet")
+
+
+def test_omniedit_style_ip_blocker_and_partition():
+    # Copyrighted studios / franchises / living artists MUST be blocked
+    for bad in (
+        "Turn this photo into Studio Ghibli anime style",
+        "Make it look like a Disney Pixar movie",
+        "Convert to The Simpsons cartoon style",
+        "Paint it in the style of Greg Rutkowski",
+        "Transform into a Pokemon card illustration",
+        "Make it a black and white pencil sketch",
+    ):
+        assert wb.classify_omniedit_style_row(bad, o_score=9.5, pq_score=9.5) is None, f"Failed to block: {bad}"
+
+    # Generic anime & cartoon/medium prompts MUST partition cleanly
+    assert wb.classify_omniedit_style_row("Convert the scene into a vibrant cel-shaded anime illustration", o_score=8.5, pq_score=9.0) == "anime"
+    assert wb.classify_omniedit_style_row("Transform into a warm gouache storybook watercolor illustration", o_score=8.5, pq_score=9.0) == "cartoon"
+    assert wb.classify_omniedit_style_row("Convert to anime style", o_score=7.5, pq_score=9.5) is None  # below o_score>=8.0
+
+
+def test_phase0_megalith_pxhere_museum_and_wd14_gates():
+    good = _make_colorful_img(1024, 1024, seed=7)
+    gray = Image.fromarray(np.full((1024, 1024, 3), 120, dtype=np.uint8), mode="RGB")
+    banner = _make_colorful_img(2400, 900, seed=9)  # AR=2.67 > 2.0
+
+    assert wb.passes_phase0_v2_gate(good, "A wooden fishing boat moored beside a rocky harbor at sunset")
+    assert not wb.passes_phase0_v2_gate(good, "A retro movie poster with bold title text reading HOECULES")
+    assert wb.passes_megalith_cc0_gate(good, caption="Sunlight over red brick rooftops", aesthetic_score=6.5)
+    assert not wb.passes_megalith_cc0_gate(good, caption="Stone relief sculpture plaque", aesthetic_score=7.0)
+    assert not wb.passes_megalith_cc0_gate(banner, caption="Wide panorama", aesthetic_score=7.0)
+    assert not wb.passes_megalith_cc0_gate(gray, caption="Neutral photo", aesthetic_score=7.0)
+    assert wb.passes_pxhere_gate(good)
+    assert not wb.passes_pxhere_gate(gray)
+
+    # Museum vibrant color gate rejects white matte frames & accepts vibrant full-bleed canvases
+    assert wa.passes_vibrant_museum_color_pixel_gate(good)
+    framed = np.asarray(good).copy()
+    framed[:80, :, :] = 250
+    framed[-80:, :, :] = 250
+    framed[:, :80, :] = 250
+    framed[:, -80:, :] = 250
+    assert not wa.passes_vibrant_museum_color_pixel_gate(Image.fromarray(framed))
+
+    # WD14 vision safety tag gate
+    assert wb.wd14_tags_have_safety_block("outdoors, tree, fox, forest, sunlight") is None
+    assert wb.wd14_tags_have_safety_block("1girl, school_uniform, classroom") == "school_uniform"
+    assert wb.wd14_tags_have_safety_block("portrait, child, park") == "child"
+
+
+def test_dhash_dedupe_and_objaverse_distinct_view_picker():
+    im1 = _make_colorful_img(512, 512, seed=1)
+    im1_copy = im1.resize((1024, 1024), Image.LANCZOS)
+    # Distinct spatial structure (horizontal ramp inverted + vertical stripes)
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
+    arr2 = np.stack([
+        ((511 - xx) / 2.0).clip(0, 255),
+        (128 + 110 * np.cos(xx / 18.0 - yy / 25.0)).clip(0, 255),
+        ((yy * 0.5)).clip(0, 255),
+    ], axis=-1).astype(np.uint8)
+    im2 = Image.fromarray(arr2, mode="RGB")
+    h1, h1c, h2 = wb.compute_dhash64(im1), wb.compute_dhash64(im1_copy), wb.compute_dhash64(im2)
+    assert wb.hamming64(h1, h1c) <= 2
+    assert wb.hamming64(h1, h2) >= 12
+
+    members = [
+        "abc/lighting.json",
+        "abc/albedo_00.png",
+        "abc/color_0_00.png",
+        "abc/color_0_01.png",
+        "abc/color_1_02.png",
+        "abc/color_2_05.png",
+        "abc/color_3_08.png",
+    ]
+    views = wb.select_distinct_objaverse_views(members, max_views=3)
+    assert len(views) == 3
+    # All 3 selected views should have distinct lighting indices & camera indices
+    l_ids = {Path(v).stem.split("_")[1] for v in views}
+    c_ids = {Path(v).stem.split("_")[2] for v in views}
+    assert len(l_ids) == 3 and len(c_ids) == 3
+
+
+def test_corpus_multi_volume_stages_v1_and_v2_seamlessly(tmp_path: Path):
+    v1_dir = tmp_path / "commercial_highres_v1"
+    v2_dir = tmp_path / "commercial_highres_v2"
+    (v1_dir / "pd12m_highres").mkdir(parents=True)
+    (v2_dir / "pxhere_cc0_v2").mkdir(parents=True)
+    (v2_dir / "infinigen_3d_v2").mkdir(parents=True)
+
+    im = _make_colorful_img(1024, 1024, seed=5)
+    buf = io.BytesIO()
+    im.save(buf, format="WEBP", quality=90)
+    webp = buf.getvalue()
+
+    pq.write_table(
+        pa.Table.from_pylist([{"sample_id": "v1_pd12m_0", "width": 1024, "height": 1024, "image_webp": webp}]),
+        v1_dir / "pd12m_highres" / "shard_0000.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist([{"sample_id": "v2_pxhere_0", "width": 1024, "height": 1024, "image_webp": webp}]),
+        v2_dir / "pxhere_cc0_v2" / "shard_0000.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist([{"sample_id": "v2_infinigen_0", "width": 1024, "height": 1024, "image_webp": webp}]),
+        v2_dir / "infinigen_3d_v2" / "shard_0000.parquet",
+    )
+
+    jsonl = tmp_path / "rows.jsonl"
+    rows = [
+        wa._parse_scenedoc_to_canonical_row(
+            sample_id="v1_pd12m_0", dataset="pd12m_highres", source="pd12m", source_id="0",
+            split="train", license_tier="cc0_cdla", license_str="CC0-1.0",
+            scenedoc="see: A lighthouse.\ncaption: A white lighthouse on rocky cliffs.\nprompt: white lighthouse on rocky cliffs",
+            prompt_fallback="", caption_fallback="", wd_tags="lighthouse, cliffs",
+            width=1024, height=1024, image_spec={},
+        ),
+        wa._parse_scenedoc_to_canonical_row(
+            sample_id="v2_pxhere_0", dataset="pxhere_cc0_v2", source="pxhere", source_id="0",
+            split="train", license_tier="cc0_cdla", license_str="CC0-1.0",
+            scenedoc="see: A red fox.\ncaption: A red fox walking in pine woods.\nprompt: red fox in pine forest",
+            prompt_fallback="", caption_fallback="", wd_tags="fox, forest",
+            width=1024, height=1024, image_spec={},
+        ),
+        wa._parse_scenedoc_to_canonical_row(
+            sample_id="v2_infinigen_0", dataset="infinigen_3d_v2", source="infinigen", source_id="0",
+            split="train", license_tier="bsd_3_clause", license_str="BSD-3-Clause",
+            scenedoc="see: A 3D living room.\ncaption: A procedural 3D modern living room.\nprompt: procedural 3D living room",
+            prompt_fallback="", caption_fallback="", wd_tags="3d, interior",
+            width=1024, height=1024, image_spec={},
+        ),
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Stage 1024px across comma-separated v1 + v2 volume directories!
+    summary = stage_apache_base_manifest(
+        volume_dir=f"{v1_dir},{v2_dir}",
+        out_dir=tmp_path / "staged",
+        stage="1024",
+        allow_cc_by=False,
+        local_jsonl_paths=[jsonl],
+    )
+    assert summary["train_joined"] == 3
+    assert set(summary["train_by_dataset"].keys()) == {"pd12m_highres", "pxhere_cc0_v2", "infinigen_3d_v2"}
+    assert summary["train_by_bucket"]["1024x1024"] == 3
+
+
+def test_objaverse_uid_extraction_and_rgba_studio_composite():
+    import pack_wave_b as pwb
+
+    uid = "9525cde4b189451289432e3f98ffc90d"
+    assert pwb._extract_32hex_uid(f"000-000/{uid}/color_4_07.png") == uid
+    assert pwb._extract_32hex_uid(f"{uid}/color_0_00.png") == uid
+    assert pwb._extract_32hex_uid("000-000/readme.txt") is None
+
+    # Tiny 2% foreground speck must be rejected
+    tiny = np.zeros((512, 512, 4), dtype=np.uint8)
+    tiny[240:260, 240:260] = [200, 100, 50, 255]
+    assert pwb._composite_objaverse_rgba(Image.fromarray(tiny, mode="RGBA"), uid, "color_0_00") is None
+
+    # Rich textured 35% foreground 3D render must pass and composite cleanly to RGB without black borders
+    good = np.zeros((512, 512, 4), dtype=np.uint8)
+    rng = np.random.default_rng(13)
+    good[100:410, 100:410, :3] = rng.integers(30, 230, size=(310, 310, 3), dtype=np.uint8)
+    good[100:410, 100:410, 3] = 255
+    comp = pwb._composite_objaverse_rgba(Image.fromarray(good, mode="RGBA"), uid, "color_4_07")
+    assert comp is not None and comp.mode == "RGB" and comp.size == (512, 512)
+    arr = np.asarray(comp, dtype=np.float32)
+    assert float(arr[:10, :10].mean()) > 140.0, "Studio backdrop should not be black void"
+

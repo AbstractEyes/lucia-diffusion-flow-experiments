@@ -52,8 +52,29 @@ from ..imprint_3d.primitive_blob_fitter import fit_primitive_blobs_from_masks_an
 
 # --------------------------------------------------------------------------- License & Dataset Registry
 
-APACHE_BASE_TIERS: frozenset[str] = frozenset({"apache_2_0", "mit", "cc0_cdla"})
-CC_BY_TIERS: frozenset[str] = frozenset({"apache_2_0", "mit", "cc0_cdla", "cc_by"})
+APACHE_BASE_TIERS: frozenset[str] = frozenset({"apache_2_0", "mit", "cc0_cdla", "bsd_3_clause"})
+CC_BY_TIERS: frozenset[str] = frozenset({"apache_2_0", "mit", "cc0_cdla", "bsd_3_clause", "cc_by"})
+
+CORE_V2_WAVE_A_DATASETS: Tuple[str, ...] = (
+    "wave7_apache_unseen_bases_v2",
+    "wave7_style9_apache_v2",
+    "cc0_museum_art_color_v2",
+)
+
+CORE_V2_WAVE_B_DATASETS: Tuple[str, ...] = (
+    "pxhere_cc0_v2",
+    "omniedit_general_v2",
+    "megalith_cc0_v2",
+    "anime_emi2_cc0_v2",
+    "omniedit_style_cartoon_v2",
+    "sdxl_qwen_phase0_v2",
+    "arb_objaverse_cc0_v2",
+    "omniedit_style_anime_v2",
+    "flux2_klein_stock_cc0_v2",
+    "koala_stock_cc0_v2",
+    "infinigen_3d_v2",
+    "bw_lineart_apache_v2",
+)
 
 APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "nhr_edit",
@@ -73,6 +94,8 @@ APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "apache_v11_hands_anatomy",
     "apache_v11_diverse_portraits",
     "relational_edit_v1_apache",
+    *CORE_V2_WAVE_A_DATASETS,
+    *CORE_V2_WAVE_B_DATASETS,
 )
 
 CC_BY_EXTRA_DATASETS: Tuple[str, ...] = (
@@ -90,6 +113,7 @@ EDIT_PAIR_DATASET_SET: frozenset[str] = frozenset({
     "omniedit_w2",
     "omniedit_humans_w3",
     "apply_texture_qwen",
+    "omniedit_general_v2",
 })
 
 SOURCE_TO_INT: Dict[str, int] = {
@@ -115,6 +139,21 @@ SOURCE_TO_INT: Dict[str, int] = {
     "apache_v11_hands_anatomy": 19,
     "apache_v11_diverse_portraits": 20,
     "relational_edit_v1_apache": 21,
+    "wave7_apache_unseen_bases_v2": 22,
+    "wave7_style9_apache_v2": 23,
+    "cc0_museum_art_color_v2": 24,
+    "pxhere_cc0_v2": 25,
+    "omniedit_general_v2": 26,
+    "megalith_cc0_v2": 27,
+    "anime_emi2_cc0_v2": 28,
+    "omniedit_style_cartoon_v2": 29,
+    "sdxl_qwen_phase0_v2": 30,
+    "arb_objaverse_cc0_v2": 31,
+    "omniedit_style_anime_v2": 32,
+    "flux2_klein_stock_cc0_v2": 33,
+    "koala_stock_cc0_v2": 34,
+    "infinigen_3d_v2": 35,
+    "bw_lineart_apache_v2": 36,
 }
 INT_TO_SOURCE: Dict[int, str] = {v: k for k, v in SOURCE_TO_INT.items()}
 
@@ -224,85 +263,94 @@ def assign_stage_bucket(orig_w: int, orig_h: int, stage: str) -> Optional[Bucket
 
 # --------------------------------------------------------------------------- Volume Parquet Indexer & HF Caption Joiner
 
+def _normalize_volume_dirs(volume_dir: Path | str | Sequence[Path | str]) -> List[Path]:
+    if isinstance(volume_dir, (str, os.PathLike)):
+        parts = [p.strip() for p in str(volume_dir).split(",") if p.strip()]
+        return [Path(p) for p in parts]
+    return [Path(p) for p in volume_dir]
+
+
 def index_volume_webp_parquets(
-    volume_dir: Path,
+    volume_dir: Path | str | Sequence[Path | str],
     allowed_datasets: Sequence[str],
 ) -> Dict[str, Dict[str, Any]]:
-    """Index packed `commercial_highres_v1` WebP Parquets into `sample_id -> location` (fast metadata-only scan)."""
+    """Index packed `commercial_highres_v1` / `commercial_highres_v2` WebP Parquets into `sample_id -> location`."""
+    vol_dirs = _normalize_volume_dirs(volume_dir)
     index: Dict[str, Dict[str, Any]] = {}
-    for ds in allowed_datasets:
-        ds_dir = volume_dir / ds
-        if not ds_dir.is_dir():
-            continue
-        is_edit = ds in EDIT_PAIR_DATASET_SET
-        pattern = "pairs_*.parquet" if is_edit else "shard_*.parquet"
-        for pq_path in sorted(ds_dir.glob(pattern)):
-            pf = pq.ParquetFile(pq_path)
-            names = set(pf.schema_arrow.names)
-            if is_edit:
-                want = [c for c in ("src_sample_id", "dst_sample_id", "width", "height", "src_width", "src_height", "edit_diff_geometry_json") if c in names]
-            else:
-                want = [c for c in ("sample_id", "width", "height") if c in names]
-            tbl = pf.read(columns=want)
-            n = len(tbl)
-            cols = {c: tbl.column(c).to_pylist() for c in want}
-            if is_edit:
-                src_ids = cols["src_sample_id"]
-                dst_ids = cols["dst_sample_id"]
-                ws = cols.get("width", [1024] * n)
-                hs = cols.get("height", [1024] * n)
-                sws = cols.get("src_width", ws)
-                shs = cols.get("src_height", hs)
-                ed_js = cols.get("edit_diff_geometry_json", [""] * n)
-                for row_i in range(n):
-                    diff_bbox = [0.0, 0.0, 0.0, 0.0]
-                    is_loc = False
-                    if ed_js[row_i]:
-                        try:
-                            dg = json.loads(ed_js[row_i])
-                            bb = dg.get("diff_bbox_norm")
-                            if isinstance(bb, list) and len(bb) == 4 and bool(dg.get("is_localized_edit")):
-                                diff_bbox = [float(v) for v in bb]
-                                is_loc = True
-                        except Exception:
-                            pass
-                    s_sid = str(src_ids[row_i])
-                    d_sid = str(dst_ids[row_i])
-                    index[s_sid] = {
-                        "pq": str(pq_path),
-                        "row": row_i,
-                        "col": "src_image_webp",
-                        "w": int(sws[row_i] or ws[row_i] or 1024),
-                        "h": int(shs[row_i] or hs[row_i] or 1024),
-                        "dataset": ds,
-                        "edit_bbox": diff_bbox if is_loc else [0.0, 0.0, 0.0, 0.0],
-                        "is_localized_edit": is_loc,
-                    }
-                    index[d_sid] = {
-                        "pq": str(pq_path),
-                        "row": row_i,
-                        "col": "dst_image_webp",
-                        "w": int(ws[row_i] or 1024),
-                        "h": int(hs[row_i] or 1024),
-                        "dataset": ds,
-                        "edit_bbox": diff_bbox if is_loc else [0.0, 0.0, 0.0, 0.0],
-                        "is_localized_edit": is_loc,
-                    }
-            else:
-                sids = cols["sample_id"]
-                ws = cols.get("width", [1024] * n)
-                hs = cols.get("height", [1024] * n)
-                for row_i in range(n):
-                    index[str(sids[row_i])] = {
-                        "pq": str(pq_path),
-                        "row": row_i,
-                        "col": "image_webp",
-                        "w": int(ws[row_i] or 1024),
-                        "h": int(hs[row_i] or 1024),
-                        "dataset": ds,
-                        "edit_bbox": [0.0, 0.0, 0.0, 0.0],
-                        "is_localized_edit": False,
-                    }
+    for vdir in vol_dirs:
+        for ds in allowed_datasets:
+            ds_dir = vdir / ds
+            if not ds_dir.is_dir():
+                continue
+            is_edit = ds in EDIT_PAIR_DATASET_SET
+            pattern = "pairs_*.parquet" if is_edit else "shard_*.parquet"
+            for pq_path in sorted(ds_dir.glob(pattern)):
+                pf = pq.ParquetFile(pq_path)
+                names = set(pf.schema_arrow.names)
+                if is_edit:
+                    want = [c for c in ("src_sample_id", "dst_sample_id", "width", "height", "src_width", "src_height", "edit_diff_geometry_json") if c in names]
+                else:
+                    want = [c for c in ("sample_id", "width", "height") if c in names]
+                tbl = pf.read(columns=want)
+                n = len(tbl)
+                cols = {c: tbl.column(c).to_pylist() for c in want}
+                if is_edit:
+                    src_ids = cols["src_sample_id"]
+                    dst_ids = cols["dst_sample_id"]
+                    ws = cols.get("width", [1024] * n)
+                    hs = cols.get("height", [1024] * n)
+                    sws = cols.get("src_width", ws)
+                    shs = cols.get("src_height", hs)
+                    ed_js = cols.get("edit_diff_geometry_json", [""] * n)
+                    for row_i in range(n):
+                        diff_bbox = [0.0, 0.0, 0.0, 0.0]
+                        is_loc = False
+                        if ed_js[row_i]:
+                            try:
+                                dg = json.loads(ed_js[row_i])
+                                bb = dg.get("diff_bbox_norm")
+                                if isinstance(bb, list) and len(bb) == 4 and bool(dg.get("is_localized_edit")):
+                                    diff_bbox = [float(v) for v in bb]
+                                    is_loc = True
+                            except Exception:
+                                pass
+                        s_sid = str(src_ids[row_i])
+                        d_sid = str(dst_ids[row_i])
+                        index[s_sid] = {
+                            "pq": str(pq_path),
+                            "row": row_i,
+                            "col": "src_image_webp",
+                            "w": int(sws[row_i] or ws[row_i] or 1024),
+                            "h": int(shs[row_i] or hs[row_i] or 1024),
+                            "dataset": ds,
+                            "edit_bbox": diff_bbox if is_loc else [0.0, 0.0, 0.0, 0.0],
+                            "is_localized_edit": is_loc,
+                        }
+                        index[d_sid] = {
+                            "pq": str(pq_path),
+                            "row": row_i,
+                            "col": "dst_image_webp",
+                            "w": int(ws[row_i] or 1024),
+                            "h": int(hs[row_i] or 1024),
+                            "dataset": ds,
+                            "edit_bbox": diff_bbox if is_loc else [0.0, 0.0, 0.0, 0.0],
+                            "is_localized_edit": is_loc,
+                        }
+                else:
+                    sids = cols["sample_id"]
+                    ws = cols.get("width", [1024] * n)
+                    hs = cols.get("height", [1024] * n)
+                    for row_i in range(n):
+                        index[str(sids[row_i])] = {
+                            "pq": str(pq_path),
+                            "row": row_i,
+                            "col": "image_webp",
+                            "w": int(ws[row_i] or 1024),
+                            "h": int(hs[row_i] or 1024),
+                            "dataset": ds,
+                            "edit_bbox": [0.0, 0.0, 0.0, 0.0],
+                            "is_localized_edit": False,
+                        }
     return index
 
 
@@ -323,19 +371,21 @@ def load_hf_extraction_rows(
 
         api = HfApi(token=hf_token or None)
         files = api.list_repo_files(dataset_repo, repo_type="dataset")
-        pref = prefix.strip("/") + "/"
-        rows_files = sorted(f for f in files if f.startswith(pref) and f.endswith("/rows.jsonl"))
-        done_folders = {os.path.dirname(f) for f in rows_files}
-        pick = list(rows_files)
-        if include_partial_chunks:
-            chunks = sorted(
-                f for f in files
-                if f.startswith(pref)
-                and "/chunks/chunk_" in f
-                and f.endswith(".jsonl")
-                and f.split("/chunks/")[0] not in done_folders
-            )
-            pick.extend(chunks)
+        prefs = [p.strip().strip("/") + "/" for p in str(prefix).split(",") if p.strip()]
+        pick: List[str] = []
+        for pref in prefs:
+            rows_files = sorted(f for f in files if f.startswith(pref) and f.endswith("/rows.jsonl"))
+            done_folders = {os.path.dirname(f) for f in rows_files}
+            pick.extend(rows_files)
+            if include_partial_chunks:
+                chunks = sorted(
+                    f for f in files
+                    if f.startswith(pref)
+                    and "/chunks/chunk_" in f
+                    and f.endswith(".jsonl")
+                    and f.split("/chunks/")[0] not in done_folders
+                )
+                pick.extend(chunks)
         for rf in pick:
             lp = hf_hub_download(dataset_repo, rf, repo_type="dataset", token=hf_token or None)
             paths.append(Path(lp))
@@ -356,7 +406,7 @@ def load_hf_extraction_rows(
 
 def stage_apache_base_manifest(
     *,
-    volume_dir: Path,
+    volume_dir: Path | str | Sequence[Path | str],
     out_dir: Path,
     stage: str = "256",
     allow_cc_by: bool = False,
@@ -372,6 +422,7 @@ def stage_apache_base_manifest(
     """Join volume WebP Parquets with HF Lucia 9B captions and emit clean train/val manifests."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    vol_dirs = _normalize_volume_dirs(volume_dir)
 
     allowed_tiers = CC_BY_TIERS if allow_cc_by else APACHE_BASE_TIERS
     raw_allowed = (APACHE_BASE_DATASETS + CC_BY_EXTRA_DATASETS) if allow_cc_by else APACHE_BASE_DATASETS
@@ -380,7 +431,7 @@ def stage_apache_base_manifest(
     allowed_ds_set = set(allowed_datasets)
 
     t0 = time.monotonic()
-    vol_index = index_volume_webp_parquets(Path(volume_dir), allowed_datasets)
+    vol_index = index_volume_webp_parquets(vol_dirs, allowed_datasets)
     raw_rows = load_hf_extraction_rows(
         dataset_repo=dataset_repo,
         prefix=prefix,
@@ -388,12 +439,13 @@ def stage_apache_base_manifest(
         hf_token=hf_token,
         local_jsonl_paths=local_jsonl_paths,
     )
-    # Also merge any local <volume_dir>/<dataset>/rows.jsonl sidecars (e.g., freshly synthesized Track A v1.1 boosters)
+    # Also merge any local <volume_dir>/<dataset>/rows.jsonl sidecars (e.g., v1.1 boosters or Core v2 Wave A/B)
     if local_jsonl_paths is None:
         extra_local = [
-            Path(volume_dir) / ds / "rows.jsonl"
+            vdir / ds / "rows.jsonl"
+            for vdir in vol_dirs
             for ds in allowed_datasets
-            if (Path(volume_dir) / ds / "rows.jsonl").is_file()
+            if (vdir / ds / "rows.jsonl").is_file()
         ]
         if extra_local:
             by_id: Dict[str, Dict[str, Any]] = {
