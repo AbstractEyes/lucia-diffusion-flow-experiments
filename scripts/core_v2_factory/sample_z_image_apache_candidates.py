@@ -249,6 +249,7 @@ def render_sheet(
     rows_spec: List[Tuple[str, List[Tuple[str, Image.Image]]]],
     out_path: Path,
     tile_sz: int = 384,
+    hf_upload: Optional[Tuple[str, str]] = None,
 ) -> None:
     n_rows = len(rows_spec)
     n_cols = max(len(r[1]) for r in rows_spec)
@@ -272,6 +273,19 @@ def render_sheet(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path, format="PNG")
     print(f"[SHEET] Saved {out_path} ({W}x{H})", flush=True)
+    if hf_upload:
+        repo_id, prefix = hf_upload
+        tok = os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or None
+        if tok:
+            from huggingface_hub import HfApi
+            HfApi(token=tok).upload_file(
+                path_or_fileobj=str(out_path),
+                path_in_repo=f"{prefix.rstrip('/')}/{out_path.name}",
+                repo_id=repo_id,
+                repo_type="dataset",
+                commit_message=f"Z-Image Apache-2.0 audit sheet: {out_path.name}",
+            )
+            print(f"[HF] Uploaded {out_path.name} -> {repo_id}::{prefix}/{out_path.name}", flush=True)
 
 
 def run_arm_ab(
@@ -325,10 +339,14 @@ def main() -> int:
     ap.add_argument("--out-dir", default="/tmp/z_image_apache_audit")
     ap.add_argument("--size", type=int, default=1024)
     ap.add_argument("--seed-base", type=int, default=202612)
+    ap.add_argument("--base-steps", type=int, default=22)
+    ap.add_argument("--hf-upload-repo", default="AbstractPhil/qwen-image-edit-extractions-prep")
+    ap.add_argument("--hf-upload-prefix", default="audits/z_image_apache_v1")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    hf_up = (args.hf_upload_repo, args.hf_upload_prefix) if args.hf_upload_repo else None
     device = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(0)
     print(f"[Z-IMAGE APACHE AUDIT] GPU={gpu_name} | size={args.size}x{args.size}", flush=True)
@@ -386,28 +404,8 @@ def main() -> int:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # ---- ARM 1: SeeSee21/Z-Anime Base (BF16, 30 steps, CFG 4.0, shift=6.0, negative prompt) ----
-    print("\n[ARM 2/4 RUN -> Z-ANIME BASE] Hot-swapping transformer -> SeeSee21/Z-Anime Base BF16...", flush=True)
-    load1 = swap_comfy_transformer(pipe, "SeeSee21/Z-Anime", "diffusion_models/z-anime-base-bf16.safetensors", device)
-    set_scheduler(pipe, shift=6.0, use_beta_sigmas=True)
-    print(f"  Swapped in {load1:.1f}s (521/521 strict match)", flush=True)
-
-    base_plain, base_booru, m1 = run_arm_ab(
-        pipe, "Z-Anime-Base", steps=30, cfg=4.0, neg_prompt=ANIME_NEG_PROMPT, seed_base=args.seed_base, size=args.size
-    )
-    m1["load_sec"] = round(load1, 2)
-    metrics["arms"]["seesee21_z_anime_base"] = m1
-    render_sheet(
-        f"ARM 1: SeeSee21/Z-Anime BASE (Apache-2.0 | 30 steps, CFG 4.0, shift 6.0, neg prompt | {m1['mean_sec_per_img']:.2f}s/img on {gpu_name})",
-        [
-            ("Row 1 — Plain English Prompt Only", base_plain),
-            ("Row 2 — Booru-First + Plain-English-Second Prompt (Same Seeds)", base_booru),
-        ],
-        out_dir / "z_audit_sheet1_z_anime_base_ab.png",
-    )
-
-    # ---- ARM 2: SeeSee21/Z-Anime Distill-8-Step (BF16, 9 steps = 8 NFEs, CFG 0.0, shift=3.0) ----
-    print("\n[ARM 3/4 RUN -> Z-ANIME 8-STEP] Hot-swapping transformer -> SeeSee21/Z-Anime Distill-8-Step BF16...", flush=True)
+    # ---- ARM 2 (Fastest Anime First!): SeeSee21/Z-Anime Distill-8-Step (BF16, 8 NFEs, CFG 0.0, shift=3.0) ----
+    print("\n[ARM 2/4 RUN -> Z-ANIME 8-STEP] Hot-swapping transformer -> SeeSee21/Z-Anime Distill-8-Step BF16...", flush=True)
     load2 = swap_comfy_transformer(pipe, "SeeSee21/Z-Anime", "diffusion_models/z-anime-distill-8step-bf16.safetensors", device)
     set_scheduler(pipe, shift=3.0, use_beta_sigmas=True)
     print(f"  Swapped in {load2:.1f}s (521/521 strict match)", flush=True)
@@ -424,10 +422,11 @@ def main() -> int:
             ("Row 2 — Booru-First + Plain-English-Second Prompt (Same Seeds)", d8_booru),
         ],
         out_dir / "z_audit_sheet2_z_anime_8step_ab.png",
+        hf_upload=hf_up,
     )
 
-    # ---- ARM 3: easygoing0114/Z-Image_clear_anime (BF16, 13 steps = 12 NFEs, CFG 0.0, shift=6.0, beta sigmas) ----
-    print("\n[ARM 4/4 RUN -> Z-CLEAR-ANIME] Hot-swapping transformer -> easygoing0114/Z-Image_clear_anime BF16...", flush=True)
+    # ---- ARM 3: easygoing0114/Z-Image_clear_anime (BF16, 12 NFEs, CFG 0.0, shift=6.0, beta sigmas) ----
+    print("\n[ARM 3/4 RUN -> Z-CLEAR-ANIME] Hot-swapping transformer -> easygoing0114/Z-Image_clear_anime BF16...", flush=True)
     load3 = swap_comfy_transformer(pipe, "easygoing0114/Z-Image_clear_anime", "Z-Image_clear_anime_BF16.safetensors", device)
     set_scheduler(pipe, shift=6.0, use_beta_sigmas=True)
     print(f"  Swapped in {load3:.1f}s (521/521 strict match)", flush=True)
@@ -444,22 +443,57 @@ def main() -> int:
             ("Row 2 — Booru-First + Plain-English-Second Prompt (Same Seeds)", clr_booru),
         ],
         out_dir / "z_audit_sheet3_clear_anime_ab.png",
+        hf_upload=hf_up,
+    )
+
+    # ---- ARM 1 (Last): SeeSee21/Z-Anime Base (BF16, 22 steps, CFG 4.0, shift=6.0, negative prompt) ----
+    print(f"\n[ARM 4/4 RUN -> Z-ANIME BASE] Hot-swapping transformer -> SeeSee21/Z-Anime Base BF16 ({args.base_steps} steps)...", flush=True)
+    load1 = swap_comfy_transformer(pipe, "SeeSee21/Z-Anime", "diffusion_models/z-anime-base-bf16.safetensors", device)
+    set_scheduler(pipe, shift=6.0, use_beta_sigmas=True)
+    print(f"  Swapped in {load1:.1f}s (521/521 strict match)", flush=True)
+
+    base_plain, base_booru, m1 = run_arm_ab(
+        pipe, "Z-Anime-Base", steps=args.base_steps, cfg=4.0, neg_prompt=ANIME_NEG_PROMPT, seed_base=args.seed_base, size=args.size
+    )
+    m1["load_sec"] = round(load1, 2)
+    metrics["arms"]["seesee21_z_anime_base"] = m1
+    render_sheet(
+        f"ARM 1: SeeSee21/Z-Anime BASE (Apache-2.0 | {args.base_steps} steps, CFG 4.0, shift 6.0, neg prompt | {m1['mean_sec_per_img']:.2f}s/img on {gpu_name})",
+        [
+            ("Row 1 — Plain English Prompt Only", base_plain),
+            ("Row 2 — Booru-First + Plain-English-Second Prompt (Same Seeds)", base_booru),
+        ],
+        out_dir / "z_audit_sheet1_z_anime_base_ab.png",
+        hf_upload=hf_up,
     )
 
     # ---- SHEET 4: 4-Way Master Comparison (Booru-First Anime x 3 + Saturday Morning Cartoon x 1) ----
     render_sheet(
         f"MASTER 4-WAY APACHE-2.0 Z-IMAGE COMPARISON (1024x1024 on {gpu_name})",
         [
-            (f"Row 1 — SeeSee21/Z-Anime Base (30s, CFG 4.0, Booru+Eng | {m1['mean_sec_per_img']:.2f}s/img)", base_booru),
+            (f"Row 1 — SeeSee21/Z-Anime Base ({args.base_steps}s, CFG 4.0, Booru+Eng | {m1['mean_sec_per_img']:.2f}s/img)", base_booru),
             (f"Row 2 — SeeSee21/Z-Anime Distill-8 (8 NFEs, CFG 0.0, Booru+Eng | {m2['mean_sec_per_img']:.2f}s/img)", d8_booru),
             (f"Row 3 — easygoing0114/Z-Image_clear_anime (12 NFEs, CFG 0.0, Booru+Eng | {m3['mean_sec_per_img']:.2f}s/img)", clr_booru),
             (f"Row 4 — Tongyi-MAI/Z-Image-Turbo + Saturday-Morning LoRA (8 NFEs, CFG 0.0 | {m4['mean_sec_per_img']:.2f}s/img)", cart_tiles),
         ],
         out_dir / "z_audit_sheet4_master_4way.png",
         tile_sz=340,
+        hf_upload=hf_up,
     )
 
-    (out_dir / "z_audit_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    m_path = out_dir / "z_audit_metrics.json"
+    m_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    if hf_up:
+        tok = os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or None
+        if tok:
+            from huggingface_hub import HfApi
+            HfApi(token=tok).upload_file(
+                path_or_fileobj=str(m_path),
+                path_in_repo=f"{hf_up[1].rstrip('/')}/{m_path.name}",
+                repo_id=hf_up[0],
+                repo_type="dataset",
+                commit_message="Z-Image Apache-2.0 audit metrics",
+            )
     print("\n=== Z-IMAGE APACHE AUDIT COMPLETE ===", flush=True)
     print(json.dumps(metrics, indent=2), flush=True)
     return 0
