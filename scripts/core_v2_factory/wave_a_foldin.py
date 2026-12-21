@@ -45,8 +45,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
-from geofractal.model.unified_flow_dit.lucia_scene import parse_lucia_document
-
 PURE_TIERS = frozenset({"apache_2_0", "mit", "cc0_cdla", "bsd_3_clause"})
 EXTRACTION_REPO = "AbstractPhil/qwen-thinking-images"
 EDIT_PREP_REPO = "AbstractPhil/qwen-image-edit-extractions-prep"
@@ -115,6 +113,8 @@ def _parse_scenedoc_to_canonical_row(
     image_spec: Dict[str, Any],
     extra: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
+    from geofractal.model.unified_flow_dit.lucia_scene import parse_lucia_document
+
     tier = str(license_tier or "").strip()
     if tier not in PURE_TIERS:
         raise ValueError(f"Non-pure license_tier {tier!r} blocked on {sample_id}")
