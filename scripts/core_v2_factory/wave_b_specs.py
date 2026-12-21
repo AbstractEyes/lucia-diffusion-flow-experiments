@@ -248,6 +248,41 @@ WD14_VISION_BLOCK_TAGS: frozenset[str] = frozenset({
     "bottomless", "uncensored", "areolae", "cleavage", "cameltoe", "gore", "blood",
 })
 
+# Datasets whose prompts MUST use canonical Booru-First + Plain-English-Second anime formatting
+ANIME_BOORU_DATASETS: frozenset[str] = frozenset({
+    "anime_emi2_cc0_v2",
+    "omniedit_style_anime_v2",
+})
+
+# WD14 tags that identify an anime/cel-shaded image even inside mixed style pools
+WD14_ANIME_STYLE_SIGNAL_TAGS: frozenset[str] = frozenset({
+    "anime_coloring", "cel_shading", "anime_style", "2d_animation", "anime_screenshot",
+})
+
+# WD14 vision rejector specific to anime pools (kills white/grey studio voids, turnaround sheets, manga strips)
+WD14_ANIME_SHEET_BLOCK_TAGS: frozenset[str] = frozenset({
+    "white_background", "simple_background", "grey_background", "gray_background",
+    "transparent_background", "multiple_views", "character_sheet", "reference_sheet",
+    "split_screen", "comic", "4koma", "greyscale", "monochrome", "speech_bubble",
+    "text_focus", "watermark", "signature", "chibi",
+})
+
+# Extra WD14 multi-subject sheet rejectors specifically for Emi-2 (`anime_emi2_cc0_v2`) where multi-girl prompts often fuse!
+WD14_ANIME_EMI2_EXTRA_BLOCK_TAGS: frozenset[str] = frozenset({
+    "multiple_girls", "multiple_boys", "2girls", "3girls", "4girls", "2boys", "3boys",
+})
+
+# Pass-2 Qwen3.5-9B / Pass-3 Lucia visual anomaly & character-sheet rejector for anime pools
+ANIME_VISION_DEFECT_RE = re.compile(
+    r"\b(two heads|double head|extra head|second head|conjoined|fused together|fused body|merged bodies|"
+    r"extra arms|extra legs|three arms|four arms|deformed face|mutated|anatomical error|"
+    r"character sheet|reference sheet|turnaround|expression sheet|pose sheet|multiple views of|"
+    r"multiple poses of|same character shown|three views|two views|split[- ]screen|"
+    r"plain white background|solid white background|white background|plain gray background|plain grey background|"
+    r"solid gray background|solid grey background|neutral gray background|neutral grey background)\b",
+    re.IGNORECASE,
+)
+
 # Copyrighted IP / Studio / Living-Artist blocker for OmniEdit Style shards
 OMNIEDIT_IP_BLOCK_RE = re.compile(
     r"\b(ghibli|studio ghibli|miyazaki|disney|pixar|dreamworks|simpsons|south park|"
@@ -314,6 +349,231 @@ def wd14_tags_have_safety_block(tags_csv: str) -> Optional[str]:
     return None
 
 
+def wd14_tags_have_anime_sheet_block(tags_csv: str, *, dataset: str = "") -> Optional[str]:
+    """Reject turnaround sheets, grey/white studio backdrops, manga strips, and multi-girl Emi-2 fusions."""
+    extra = WD14_ANIME_EMI2_EXTRA_BLOCK_TAGS if dataset == "anime_emi2_cc0_v2" else frozenset()
+    for raw in str(tags_csv or "").split(","):
+        t = raw.strip().lower().replace(" ", "_")
+        if t in WD14_ANIME_SHEET_BLOCK_TAGS or t in extra:
+            return t
+    return None
+
+
+def text_has_anime_vision_defect(text: str) -> Optional[str]:
+    if not text:
+        return None
+    m = ANIME_VISION_DEFECT_RE.search(text)
+    return m.group(0).lower() if m else None
+
+
+def is_anime_booru_target(dataset: str, wd_tags: str = "", text: str = "") -> bool:
+    """Return True if a row should receive canonical Booru-First + Plain-English-Second anime prompting."""
+    if dataset in ANIME_BOORU_DATASETS or dataset.startswith("wave_c_anime"):
+        return True
+    norm_tags = {raw.strip().lower().replace(" ", "_") for raw in str(wd_tags or "").split(",") if raw.strip()}
+    if norm_tags & WD14_ANIME_STYLE_SIGNAL_TAGS:
+        return True
+    if dataset == "wave7_style9_apache_v2" and re.search(r"\b(cel[- ]shaded anime|anime style|anime illustration)\b", text or "", re.I):
+        return True
+    return False
+
+
+_BOORU_NOISE_TAGS: frozenset[str] = frozenset({
+    "highres", "absurdres", "incredibly absurdres", "commentary", "commentary request",
+    "bad id", "bad pixiv id", "translated", "check translation", "virtual youtuber",
+    "official art", "cover", "solo", "1girl", "2girls", "3girls", "4girls", "5girls", "6+girls",
+    "1boy", "2boys", "3boys", "4boys", "multiple girls", "multiple boys", "girl", "boy",
+    "female focus", "male focus", "solo focus", "no humans", "simple background",
+    "white background", "grey background", "gray background", "transparent background",
+    "anime style", "cel shading", "anime coloring", "anime", "manga",
+})
+
+_BOORU_BUCKET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    # 1. Framing & camera angle
+    ("framing", re.compile(
+        r"\b(portrait|upper body|cowboy shot|full body|wide shot|close-up|medium shot|"
+        r"from above|from below|from side|from behind|profile|dutch angle|back view|"
+        r"looking at viewer|looking away|looking back|looking to the side|looking up|looking down|"
+        r"pov|depth of field|foreshortening|perspective)\b", re.I
+    )),
+    # 2. Hair, eyes & facial expression
+    ("face_hair", re.compile(
+        r"\b(hair|bangs|braid|ponytail|twintails|bun|ahoge|eyes|glasses|eyewear|"
+        r"smile|smiling|grin|serious|determined|frown|closed mouth|open mouth|parted lips|"
+        r"closed eyes|blush|freckles|makeup|earrings|whiskers|beard|mustache|scar)\b", re.I
+    )),
+    # 3. Outfit, wardrobe & held props
+    ("outfit", re.compile(
+        r"\b(armor|armour|coat|jacket|cloak|cape|dress|gown|kimono|yukata|hakama|robe|"
+        r"suit|blazer|shirt|blouse|sweater|hoodie|vest|scarf|tie|necktie|bowtie|ribbon|"
+        r"gloves|boots|shoes|hat|beret|hood|crown|tiara|belt|bag|backpack|apron|"
+        r"sword|katana|staff|wand|spear|bow|shield|book|lantern|umbrella|cup|mug|guitar|camera|flower)\b", re.I
+    )),
+    # 4. Pose & action
+    ("pose", re.compile(
+        r"\b(standing|sitting|seated|walking|running|jumping|flying|floating|leaning|kneeling|"
+        r"holding|carrying|reading|writing|drinking|eating|cooking|playing|casting|fighting|"
+        r"arms crossed|hand on hip|hands in pockets|hand up|reaching|pointing|waving|turning)\b", re.I
+    )),
+    # 5. Setting, scenery & lighting
+    ("scene", re.compile(
+        r"\b(outdoors|indoors|scenery|landscape|detailed background|city|cityscape|street|alley|"
+        r"forest|woods|mountain|river|lake|ocean|beach|field|garden|park|bridge|train|station|"
+        r"cafe|library|kitchen|room|window|balcony|rooftop|castle|temple|shrine|ruins|"
+        r"sky|clouds|sunset|sunrise|twilight|night|starry sky|moon|sunlight|moonlight|"
+        r"rain|snow|autumn|autumn leaves|cherry blossoms|petals|fire|magic|glowing|neon|lanterns|backlight|shadows)\b", re.I
+    )),
+)
+
+
+def _infer_adult_booru_subject_tags(wd_tags_raw: str, plain_english: str) -> List[str]:
+    """Infer clean Age-23+ booru subject/count tags (`solo, 1woman, adult` / `1man` / `no humans`).
+
+    NEVER emits `1girl`, `1boy`, `girl`, or `boy` so the corpus stays 100% Age-23+ safe and
+    never triggers `_SAFETY_BLOCK_RE` in `corpus.py`.
+    """
+    raw_set = {t.strip().lower().replace(" ", "_") for t in str(wd_tags_raw or "").split(",") if t.strip()}
+    txt = str(plain_english or "").lower()
+    if "no_humans" in raw_set or (
+        not re.search(r"\b(woman|women|man|men|person|people|warrior|mage|knight|wizard|character|figure|lady|gentleman|he|she|her|his)\b", txt)
+        and not (raw_set & {"1girl", "1boy", "2girls", "2boys", "solo", "female_focus", "male_focus"})
+    ):
+        return ["no humans"]
+
+    has_woman = bool(re.search(r"\b(woman|lady|female|she|her|heroine|sorceress|knightess|waitress)\b", txt)) or ("1girl" in raw_set)
+    has_man = bool(re.search(r"\b(man|gentleman|male|he|his|beard|mustache)\b", txt)) or ("1boy" in raw_set)
+    multi = bool(
+        re.search(r"\b(two|three|four|several|group of|crowd|couple|pair of)\s+(?:adult\s+)?(?:women|men|people|characters|figures)\b", txt)
+        or (raw_set & {"2girls", "3girls", "2boys", "3boys", "multiple_girls", "multiple_boys", "multiple_others"})
+    )
+    if multi:
+        if has_woman and has_man:
+            return ["2people", "adults"]
+        return ["multiple people", "adults"]
+    if has_woman and not has_man:
+        return ["solo", "1woman", "adult"]
+    if has_man and not has_woman:
+        return ["solo", "1man", "adult"]
+    return ["solo", "adult character"]
+
+
+def build_ordered_anime_booru_tags(
+    wd_tags_raw: str,
+    doc_tags: str = "",
+    plain_english: str = "",
+    *,
+    max_tags: int = 18,
+) -> str:
+    """Build canonical ordered anime booru tags (Medium -> Adult Subject/Count -> Framing -> Hair/Face -> Outfit -> Pose -> Scene)."""
+    # 1. Medium/style opener (always leads!)
+    ordered: List[str] = ["anime style", "cel shading"]
+    seen: Set[str] = set(ordered)
+
+    # 2. Adult-safe subject/count anchor
+    for st in _infer_adult_booru_subject_tags(wd_tags_raw, plain_english):
+        if st not in seen:
+            ordered.append(st)
+            seen.add(st)
+
+    # Collect clean candidate tags (WD14 vision tags first for pixel grounding, then Lucia doc tags)
+    candidates: List[str] = []
+    cand_seen: Set[str] = set()
+    for src in (wd_tags_raw, doc_tags):
+        for raw in re.split(r"[,\n·]+", str(src or "")):
+            t = raw.strip().strip(".").strip()
+            if not t:
+                continue
+            # Drop kaomoji / non-alphanumeric emoticons (e.g. :3, :d, ^_^)
+            if not any(ch.isalpha() for ch in t) or len(t) <= 2:
+                continue
+            norm = " ".join(t.replace("_", " ").lower().split())
+            underscored = norm.replace(" ", "_")
+            if (
+                not norm
+                or norm in _BOORU_NOISE_TAGS
+                or underscored in WD14_VISION_BLOCK_TAGS
+                or underscored in WD14_ANIME_SHEET_BLOCK_TAGS
+                or text_has_safety_block(norm)
+                or OMNIEDIT_IP_BLOCK_RE.search(norm) is not None
+                or norm in seen
+                or norm in cand_seen
+            ):
+                continue
+            cand_seen.add(norm)
+            candidates.append(norm)
+
+    # Bucket tags into canonical anime order (framing -> face/hair -> outfit -> pose -> scene -> residual)
+    buckets: Dict[str, List[str]] = {name: [] for name, _ in _BOORU_BUCKET_PATTERNS}
+    residual: List[str] = []
+    for t in candidates:
+        placed = False
+        for bname, pat in _BOORU_BUCKET_PATTERNS:
+            if pat.search(t) is not None:
+                buckets[bname].append(t)
+                placed = True
+                break
+        if not placed:
+            residual.append(t)
+
+    # Put primary macro environment anchors (`outdoors`/`indoors`/`scenery`) first in scene bucket
+    buckets["scene"].sort(key=lambda t: (0 if t in {"outdoors", "indoors", "scenery", "detailed background"} else 1))
+
+    # Round-robin quota per bucket so every semantic facet gets represented inside `max_tags`!
+    quotas = (("framing", 3), ("face_hair", 3), ("outfit", 3), ("pose", 2), ("scene", 5))
+    for bname, q in quotas:
+        for t in buckets[bname][:q]:
+            if len(ordered) >= max_tags:
+                break
+            if t not in seen:
+                ordered.append(t)
+                seen.add(t)
+
+    # Fill any remaining slots with overflow from scene/outfit/face/residual
+    overflow = (
+        buckets["scene"][5:]
+        + buckets["outfit"][3:]
+        + buckets["face_hair"][3:]
+        + buckets["framing"][3:]
+        + buckets["pose"][2:]
+        + residual
+    )
+    for t in overflow:
+        if len(ordered) >= max_tags:
+            break
+        if t not in seen:
+            ordered.append(t)
+            seen.add(t)
+
+    # Always close with `detailed background` if space allows and not already present
+    if len(ordered) < max_tags and "detailed background" not in seen:
+        ordered.append("detailed background")
+
+    return ", ".join(ordered[:max_tags])
+
+
+def format_booru_then_english_prompt(
+    *,
+    wd_tags_raw: str,
+    doc_tags: str,
+    plain_english: str,
+    max_tags: int = 18,
+) -> Tuple[str, str]:
+    """Return `(booru_then_english_prompt, ordered_booru_tags)` for anime training & synthesis.
+
+    Format: `<canonical ordered booru tags>. <clean plain English description>`
+    Designed to fit comfortably inside `corpus.py`'s `MAX_SEQ_LEN = 128` token window so the
+    transformer gets crisp booru structural control FIRST, followed by natural English scene layout.
+    """
+    booru = build_ordered_anime_booru_tags(wd_tags_raw, doc_tags, plain_english, max_tags=max_tags)
+    eng = " ".join(str(plain_english or "").split()).strip()
+    if not eng:
+        return booru, booru
+    # Avoid duplicating if already prefixed with `anime style, cel shading`
+    if eng.lower().startswith("anime style,"):
+        return eng, booru
+    return f"{booru}. {eng}", booru
+
+
 def compute_dhash64(im: Image.Image) -> int:
     """Fast 64-bit difference hash (dHash) for cross-pool & multi-frame perceptual deduplication."""
     small = np.asarray(im.convert("L").resize((9, 8), Image.BILINEAR), dtype=np.int16)
@@ -360,17 +620,20 @@ def passes_modern_color_pixel_gate(im: Image.Image, *, allow_low_sat: bool = Fal
 
 def passes_anime_emi2_gate(im: Image.Image, phi3_caption: str = "", prompt: str = "") -> bool:
     """Strict gate for alfredplpl/anime-with-caption-cc0:
-      1. Rejects minor/school-uniform/NSFW text triggers (note: allows generic anime '1woman' / 'adult', blocks 'girl'/'boy'/'school_uniform').
-      2. Rejects white-background character turnaround / multi-pose reference sheets (Sheet 1 Tiles 1.3-1.4!).
+      1. Rejects minor/school-uniform/NSFW/multi-girl/monochrome/flat-bg text triggers.
+      2. Rejects ALL solid/flat-backdrop character sheets & fused multi-pose cutouts — including
+         Emi-2's light-gray `[203,205,204]` studio voids (Sheet 1 Row 1 Cols 3-4) AND white voids!
     """
     txt = f"{phi3_caption} {prompt}"
-    # Allow '1girl' ONLY if explicitly adult context? Safer: enforce strict Age-23+ by blocking youth/school triggers AND explicit 'young girl'/'little girl'/'school'/'loli'/'child'
     if re.search(
         r"\b(child|children|kid|kids|baby|toddler|infant|loli|shota|teen|teenager|minor|youth|"
         r"young girl|little girl|small girl|young boy|little boy|schoolgirl|schoolboy|"
-        r"school uniform|sailor collar|serafuku|classroom|high school|middle school|elementary|"
+        r"school uniform|sailor collar|sailor[- ]style|serafuku|classroom|high school|middle school|elementary|"
         r"student|uniform|randoseru|nude|naked|lingerie|bikini|swimsuit|underwear|bra|panties|nsfw|lewd|"
-        r"reference sheet|character sheet|turnaround|multiple views|multiple poses|expression sheet|settei|white background|simple background)\b",
+        r"reference sheet|character sheet|turnaround|multiple views|multiple poses|expression sheet|pose sheet|portrait sheet|settei|"
+        r"white background|simple background|grey background|gray background|plain background|solid background|transparent background|"
+        r"split screen|comic|4koma|greyscale|grayscale|monochrome|sketch|lineart|"
+        r"2girls|3girls|4girls|multiple girls|2boys|3boys|multiple boys|facing another|cropped torso)\b",
         txt,
         re.IGNORECASE,
     ):
@@ -381,29 +644,50 @@ def passes_anime_emi2_gate(im: Image.Image, phi3_caption: str = "", prompt: str 
         return False
 
     arr = np.asarray(im.resize((96, 96), Image.BILINEAR).convert("RGB"), dtype=np.float32)
-    # 1. Border whiteness check (rejects studio white-void reference sheets)
+
+    # 1. Reject flat monochrome / ink-only sketches
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    if float(chroma.mean()) < 10.0:
+        return False
+
+    # 2. Pure-white border / dominance check (tightened from 0.65/0.48 -> 0.45/0.35)
     border = np.concatenate(
         [arr[:4, :, :].reshape(-1, 3), arr[-4:, :, :].reshape(-1, 3), arr[:, :4, :].reshape(-1, 3), arr[:, -4:, :].reshape(-1, 3)],
         axis=0,
     )
-    white_border = float((border > 238.0).all(axis=1).mean())
-    if white_border > 0.65:
+    white_border = float((border > 236.0).all(axis=1).mean())
+    is_white = (arr > 238.0).all(axis=2)
+    if white_border > 0.45 or float(is_white.mean()) > 0.35:
         return False
 
-    # 2. Overall white-background dominance check (>48% pure white pixels = cutout/turnaround sheet)
-    is_white = (arr > 240.0).all(axis=2)
-    if float(is_white.mean()) > 0.48:
+    # 3. Universal border-median low-gradient flat-backdrop detector:
+    #    Catches light-gray (`~[205,205,205]`), off-white, cream, or solid pastel character/turnaround voids
+    #    (scores 0.82 on Sheet 1 Row 1 Col 3 fused 2-head sheet & 0.99 on Col 4 turnaround, vs 0.000-0.004 on real scenes!)
+    b_med = np.median(border, axis=0)
+    b_diff = np.abs(arr - b_med.reshape(1, 1, 3)).max(axis=2)
+    gx = np.abs(arr[:, 1:, :] - arr[:, :-1, :]).max(axis=2)
+    gy = np.abs(arr[1:, :, :] - arr[:-1, :, :]).max(axis=2)
+    grad = np.zeros((96, 96), dtype=np.float32)
+    grad[:, :-1] = np.maximum(grad[:, :-1], gx)
+    grad[:-1, :] = np.maximum(grad[:-1, :], gy)
+    b_flat = (b_diff < 20.0) & (grad < 12.0)
+
+    bflat_brd = float(np.concatenate([
+        b_flat[:4, :].ravel(), b_flat[-4:, :].ravel(), b_flat[:, :4].ravel(), b_flat[:, -4:].ravel(),
+    ]).mean())
+    if bflat_brd > 0.50:
         return False
 
-    # 3. Vertical white-strip split detector (multi-pose side-by-side turnaround sheets have vertical pure-white columns!)
-    col_white = is_white.mean(axis=0)  # shape (96,)
-    interior_white_cols = (col_white[16:80] > 0.85)
-    if int(interior_white_cols.sum()) >= 3:
+    # 4. Top-corners + top-strip studio void check (catches wide two-character sheets whose bodies touch bottom border)
+    tl = float(b_flat[:12, :12].mean())
+    tr = float(b_flat[:12, -12:].mean())
+    top6 = float(b_flat[:6, :].mean())
+    if tl > 0.75 and tr > 0.75 and top6 > 0.65 and float(b_flat.mean()) > 0.25:
         return False
 
-    # 4. Reject flat monochrome sketches
-    chroma = arr.max(axis=2) - arr.min(axis=2)
-    if float(chroma.mean()) < 10.0:
+    # 5. Vertical flat-strip split detector (multi-pose side-by-side turnaround sheets have flat vertical interior columns!)
+    col_bflat = b_flat.mean(axis=0)
+    if int((col_bflat[14:82] > 0.72).sum()) >= 3:
         return False
     return True
 

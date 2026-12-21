@@ -40,9 +40,14 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from wave_b_specs import (
+    ANIME_BOORU_DATASETS,
     PURE_COMMERCIAL_TIERS,
     WAVE_B_SPECS,
+    format_booru_then_english_prompt,
+    is_anime_booru_target,
+    text_has_anime_vision_defect,
     text_has_safety_block,
+    wd14_tags_have_anime_sheet_block,
     wd14_tags_have_safety_block,
 )
 
@@ -239,15 +244,21 @@ def _caption_worker(args: argparse.Namespace) -> int:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+        is_anime_ds = ds in ANIME_BOORU_DATASETS
         pass1_reject: List[Optional[str]] = []
         surviving_idx: List[int] = []
         for i, tg in enumerate(tags_all):
             hit = wd14_tags_have_safety_block(tg)
             if hit is not None:
                 pass1_reject.append(f"wd14_vision_safety:{hit}")
-            else:
-                pass1_reject.append(None)
-                surviving_idx.append(i)
+                continue
+            if is_anime_ds:
+                sh_hit = wd14_tags_have_anime_sheet_block(tg, dataset=ds)
+                if sh_hit is not None:
+                    pass1_reject.append(f"wd14_anime_sheet:{sh_hit}")
+                    continue
+            pass1_reject.append(None)
+            surviving_idx.append(i)
 
         # --- PASS 2: Base Qwen3.5-9B Plain English (`disable_adapter()`) on survivors ---
         p2_imgs = [imgs_all[i] for i in surviving_idx]
@@ -262,6 +273,8 @@ def _caption_worker(args: argparse.Namespace) -> int:
             plain_map[idx_orig] = pc
             if text_has_safety_block(pc):
                 pass1_reject[idx_orig] = "pass2_qwen_vision_safety"
+            elif is_anime_ds and (def_hit := text_has_anime_vision_defect(pc)) is not None:
+                pass1_reject[idx_orig] = f"pass2_anime_defect:{def_hit}"
             else:
                 pass2_survivors.append(idx_orig)
 
@@ -335,14 +348,35 @@ def _caption_worker(args: argparse.Namespace) -> int:
                     raw_doc = (doc.raw_text or "").strip()
                     desc_txt = build_describing_scene_text(doc, fallback=pc)
                     w_map = dict(doc.wordings or {})
-                    prompt_txt = clean_one_line(w_map.get("prompt") or doc.caption or pc)
+                    plain_prompt_txt = clean_one_line(w_map.get("prompt") or doc.caption or pc)
                     caption_txt = clean_one_line(w_map.get("caption") or doc.caption or pc)
                     doc_tags = clean_one_line(w_map.get("tags") or "")
                     comb_tags = ", ".join(merge_helper_tags(doc_tags, [t.strip() for t in tg.split(",") if t.strip()]))
+
+                    # Anime Booru-First + Plain-English-Second contract:
+                    # wordings["prompt"]  = "<canonical ordered booru tags>. <plain English>" (75% primary stream)
+                    # wordings["caption"] = "<plain English>"                                 (25% plain-English stream)
+                    # wordings["tags"]    = "<canonical ordered booru tags>"
+                    anime_row = is_anime_booru_target(ds, tg, f"{plain_prompt_txt} {caption_txt}")
+                    if anime_row:
+                        prompt_txt, ordered_booru = format_booru_then_english_prompt(
+                            wd_tags_raw=tg,
+                            doc_tags=doc_tags,
+                            plain_english=plain_prompt_txt or caption_txt,
+                        )
+                        final_tags = ordered_booru or comb_tags or tg
+                        meta_d["prompt_format"] = "booru_then_english"
+                    else:
+                        prompt_txt = plain_prompt_txt
+                        final_tags = comb_tags or tg
+                        meta_d["prompt_format"] = "plain_english"
+
                     if not doc.is_well_formed:
                         why = "malformed_lucia_doc"
                     elif text_has_safety_block(f"{prompt_txt} {caption_txt} {raw_doc}"):
                         why = "pass3_lucia_safety"
+                    elif anime_row and (def_hit := text_has_anime_vision_defect(f"{plain_prompt_txt} {caption_txt} {raw_doc}")) is not None:
+                        why = f"pass3_anime_defect:{def_hit}"
                     else:
                         n_kept += 1
                         n_wf += 1
@@ -360,14 +394,14 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         "wordings": {
                             **w_map,
                             "prompt": prompt_txt or caption_txt,
-                            "caption": caption_txt or prompt_txt,
-                            "tags": comb_tags or tg,
+                            "caption": caption_txt or plain_prompt_txt,
+                            "tags": final_tags,
                         },
                         "questions": [],
                         "scores": {"full_ok": bool(doc.is_well_formed), "n_sections": len(doc.sections())},
                         "rejected": why,
                         "pass1_qwen_text": pc,
-                        "wd_tags": comb_tags or tg,
+                        "wd_tags": final_tags,
                         "image": {"width": it["width"], "height": it["height"]},
                         "image_spec": img_spec,
                         "metadata": meta_d,

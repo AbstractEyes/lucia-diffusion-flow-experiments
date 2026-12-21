@@ -63,13 +63,67 @@ def test_core_v2_license_firewall_and_zero_v1_overlap():
     assert len(wb.V1_USED_PHASE0_SHARDS) == 72
 
 
+def _make_gray_fused_sheet(w: int = 1024, h: int = 1024) -> Image.Image:
+    """Reproduces Sheet 1 Row 1 Col 3 geometry: light-gray [204,205,204] void + two wide figures touching bottom."""
+    arr = np.full((h, w, 3), [204, 205, 204], dtype=np.uint8)
+    # Two wide dark/red-uniformed figures filling ~60% of the frame, touching bottom edge
+    arr[120:1024, 90:470] = [48, 52, 68]
+    arr[150:260, 180:380] = [220, 200, 190]  # double-head blob
+    arr[140:1024, 540:930] = [55, 45, 72]
+    arr[220:420, 650:820] = [190, 45, 55]
+    return Image.fromarray(arr, mode="RGB")
+
+
 def test_anime_emi2_turnaround_and_safety_gates():
     good = _make_colorful_img(1024, 1024, seed=42)
     sheet = _make_turnaround_sheet(1024, 1024)
+    gray_fused = _make_gray_fused_sheet(1024, 1024)
     assert wb.passes_anime_emi2_gate(good, phi3_caption="An adult mage standing on a rainy neon bridge", prompt="solo, coat, bridge, rain")
     assert not wb.passes_anime_emi2_gate(sheet, phi3_caption="An adult knight in armor", prompt="solo, armor"), "White turnaround sheet must be rejected"
+    assert not wb.passes_anime_emi2_gate(gray_fused, phi3_caption="A female character in a dark coat", prompt="coat, ribbon"), "Light-gray studio cutout sheet (Sheet 1 Row 1 Col 3) must be rejected"
     assert not wb.passes_anime_emi2_gate(good, phi3_caption="A cheerful student wearing a school uniform in a classroom", prompt="school uniform")
     assert not wb.passes_anime_emi2_gate(good, phi3_caption="Character sheet turnaround with multiple views", prompt="reference sheet")
+    assert not wb.passes_anime_emi2_gate(good, phi3_caption="An adult mage", prompt="grey background, 2girls, facing another")
+
+
+def test_anime_vision_defect_and_booru_then_english_contract():
+    # Pass-1 WD14 anime sheet blockers
+    assert wb.wd14_tags_have_anime_sheet_block("1girl, grey_background, coat", dataset="anime_emi2_cc0_v2") == "grey_background"
+    assert wb.wd14_tags_have_anime_sheet_block("1girl, multiple_views, armor", dataset="anime_emi2_cc0_v2") == "multiple_views"
+    assert wb.wd14_tags_have_anime_sheet_block("2girls, outdoors, forest", dataset="anime_emi2_cc0_v2") == "2girls"
+    assert wb.wd14_tags_have_anime_sheet_block("2girls, outdoors, forest", dataset="omniedit_style_anime_v2") is None
+    assert wb.wd14_tags_have_anime_sheet_block("1girl, outdoors, forest, autumn_leaves", dataset="anime_emi2_cc0_v2") is None
+
+    # Pass-2 Qwen9B fused/two-head/sheet defect blockers
+    assert wb.text_has_anime_vision_defect("An anime figure with two heads sprouting from one torso on a grey backdrop") == "two heads"
+    assert wb.text_has_anime_vision_defect("A character sheet showing multiple poses of the same mage") is not None
+    assert wb.text_has_anime_vision_defect("An adult woman mage casting a glowing orange spell inside a stone castle courtyard") is None
+
+    # Booru-first + Plain-English-second canonical ordering & safety hygiene
+    assert wb.is_anime_booru_target("anime_emi2_cc0_v2")
+    assert wb.is_anime_booru_target("omniedit_style_anime_v2")
+    assert not wb.is_anime_booru_target("pxhere_cc0_v2", wd_tags="outdoors, tree, dog, grass")
+
+    plain = "An adult anime sorceress with long brown hair wearing ornate blue armor casts twin fireballs in a sunlit castle courtyard."
+    raw_wd = "1girl, :3, highres, autumn_leaves, fire, long_hair, brown_hair, armor, castle, casting, upper_body, looking_at_viewer, amber_eyes, glowing, outdoors"
+    prm, tags = wb.format_booru_then_english_prompt(wd_tags_raw=raw_wd, doc_tags="magic, cape", plain_english=plain)
+
+    assert prm.startswith("anime style, cel shading, solo, 1woman, adult, ")
+    assert prm.endswith(f". {plain}")
+    # Canonical facet ordering: framing before hair/eyes before outfit before pose before scene
+    assert tags.index("upper body") < tags.index("long hair") < tags.index("armor") < tags.index("casting") < tags.index("outdoors")
+    # Strict safety & noise hygiene: zero '1girl', 'girl', ':3', 'highres'
+    assert not wb.text_has_safety_block(prm)
+    for forbidden in ("1girl", ":3", "highres", "grey background"):
+        assert forbidden not in prm.lower()
+    # Non-human anime landscape stays `no humans`
+    l_prm, _ = wb.format_booru_then_english_prompt(
+        wd_tags_raw="no_humans, outdoors, train, sky, clouds, sunset, scenery",
+        doc_tags="anime_coloring",
+        plain_english="A commuter train crosses an iron bridge over a river at sunset.",
+    )
+    assert l_prm.startswith("anime style, cel shading, no humans, ")
+
 
 
 def test_omniedit_style_ip_blocker_and_partition():
