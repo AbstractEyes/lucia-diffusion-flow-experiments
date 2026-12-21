@@ -68,6 +68,7 @@ from geofractal.model.unified_flow_dit import (  # noqa: E402
     compute_subpredictor_3d_loss,
     configure_fp8_interior_blocks,
 )
+from geofractal.model.unified_flow_dit.imprint_3d import UNDERTONE_CHANNELS  # noqa: E402
 from geofractal.model.unified_flow_dit.lucia_scene import (  # noqa: E402
     PROVENANCE_TO_ID,
     format_avoid_prompt,
@@ -371,8 +372,8 @@ def _make_synth_train_inputs(
     sec_provs = torch.ones((B, 10), device=device, dtype=torch.long)
     sec_valid = torch.ones((B, 10), device=device, dtype=torch.bool)
     facet_only = torch.zeros((B,), device=device, dtype=torch.bool)
-    u_in = torch.randn((B, 6, lat_h, lat_w), generator=g, device=device, dtype=torch.float32)
-    u_gt = torch.randn((B, 6, lat_h, lat_w), generator=g, device=device, dtype=torch.float32)
+    u_in = torch.randn((B, UNDERTONE_CHANNELS, lat_h, lat_w), generator=g, device=device, dtype=torch.float32)
+    u_gt = torch.randn((B, UNDERTONE_CHANNELS, lat_h, lat_w), generator=g, device=device, dtype=torch.float32)
     cm_l2 = torch.randint(0, MAX_CLUSTERS + 1, (B, gh * gw), generator=g, device=device, dtype=torch.long)
     loose = torch.full((B,), 0.5, device=device, dtype=torch.float32)
     active = torch.ones((B,), device=device, dtype=torch.float32)
@@ -387,7 +388,7 @@ def _make_synth_train_inputs(
         x_ref, _, _ = _patchify_4d(z_src, 2)
         out["x_ref"] = x_ref
         out["ref_active"] = torch.ones((B,), device=device, dtype=torch.float32)
-        out["camera_vec"] = torch.zeros((B, 8), device=device, dtype=torch.float32)
+        out["camera_vec"] = torch.zeros((B, 5), device=device, dtype=torch.float32)
         out["camera_active"] = torch.ones((B,), device=device, dtype=torch.float32)
     return out
 
@@ -794,13 +795,64 @@ def run_phase_a_benchmarks(
             )
             return row, out
 
+        # 1-step exact velocity parity check (isolates cache+batch precision from 50-step OOD ODE chaos!)
+        with torch.no_grad():
+            g_p = torch.Generator(device=device).manual_seed(777)
+            xp = torch.randn((2, 16 * 16, 128), generator=g_p, device=device, dtype=torch.float32)
+            cp = torch.randn((2, 64, 2048), generator=g_p, device=device, dtype=torch.float32) * 0.2
+            cmp = torch.ones((2, 64), device=device, dtype=torch.bool)
+            up = torch.randn((2, 16, 2048), generator=g_p, device=device, dtype=torch.float32) * 0.2
+            ump = torch.ones((2, 16), device=device, dtype=torch.bool)
+            sep = torch.randn((2, 8, 2048), generator=g_p, device=device, dtype=torch.float32) * 0.2
+            srp = torch.arange(8, device=device, dtype=torch.long).unsqueeze(0).expand(2, -1)
+            sfp = (srp % 5).long()
+            spp = torch.ones((2, 8), device=device, dtype=torch.long)
+            svp = torch.ones((2, 8), device=device, dtype=torch.bool)
+            scp = dit_inf.scene_encoder(sep, srp, sfp, spp, svp)
+            v_ref_1 = dit_inf.cfg_sample(
+                noise=xp, height=16, width=16, steps=1, method="euler", cfg_scale=4.5,
+                cond=cp, cond_valid_mask=cmp, uncond=up, uncond_valid_mask=ump,
+                scene_cond=scp.scene_tokens, scene_valid_mask=scp.scene_mask, scene_global=scp.scene_global, scene_scale=1.0,
+                batch_cfg=False, use_static_cache=False,
+            )
+            v_bat_1 = dit_inf.cfg_sample(
+                noise=xp, height=16, width=16, steps=1, method="euler", cfg_scale=4.5,
+                cond=cp, cond_valid_mask=cmp, uncond=up, uncond_valid_mask=ump,
+                scene_cond=scp.scene_tokens, scene_valid_mask=scp.scene_mask, scene_global=scp.scene_global, scene_scale=1.0,
+                batch_cfg=True, use_static_cache=True,
+            )
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                v_ref_bf = dit_inf.cfg_sample(
+                    noise=xp, height=16, width=16, steps=1, method="euler", cfg_scale=4.5,
+                    cond=cp.bfloat16(), cond_valid_mask=cmp, uncond=up.bfloat16(), uncond_valid_mask=ump,
+                    scene_cond=scp.scene_tokens.bfloat16(), scene_valid_mask=scp.scene_mask, scene_global=scp.scene_global.bfloat16(), scene_scale=1.0,
+                    batch_cfg=False, use_static_cache=False,
+                )
+                v_bat_bf = dit_inf.cfg_sample(
+                    noise=xp, height=16, width=16, steps=1, method="euler", cfg_scale=4.5,
+                    cond=cp.bfloat16(), cond_valid_mask=cmp, uncond=up.bfloat16(), uncond_valid_mask=ump,
+                    scene_cond=scp.scene_tokens.bfloat16(), scene_valid_mask=scp.scene_mask, scene_global=scp.scene_global.bfloat16(), scene_scale=1.0,
+                    batch_cfg=True, use_static_cache=True,
+                )
+            p1_fp32 = float((v_ref_1 - v_bat_1).abs().max().item())
+            p1_bf16 = float((v_ref_bf.float() - v_bat_bf.float()).abs().max().item())
+            p1_bf16_mean = float((v_ref_bf.float() - v_bat_bf.float()).abs().mean().item())
+            print(f"  [INFER 1-STEP PARITY] fp32_max_err={p1_fp32:.2e} | bf16_max_err={p1_bf16:.2e} | bf16_mean_err={p1_bf16_mean:.2e}", flush=True)
+            infer_results.append({
+                "name": "I_parity_1step_check",
+                "fp32_max_err": round(p1_fp32, 7),
+                "bf16_max_err": round(p1_bf16, 6),
+                "bf16_mean_err": round(p1_bf16_mean, 6),
+            })
+
         for lat_s in (96, 128):
             for B_inf in (1, 4):
                 r0, o0 = _time_infer("I0_legacy_midpoint25", dit_inf, B_inf, lat_s, lat_s, steps=25, method="midpoint", batch_cfg=False, use_cache=False)
+                r1s, _ = _time_infer("I1s_cached_serial_midpoint25", dit_inf, B_inf, lat_s, lat_s, steps=25, method="midpoint", batch_cfg=False, use_cache=True, ref_out=o0)
                 r1, _ = _time_infer("I1_cached_batched_midpoint25", dit_inf, B_inf, lat_s, lat_s, steps=25, method="midpoint", batch_cfg=True, use_cache=True, ref_out=o0)
                 r2, _ = _time_infer("I2_dpm2m18_interval_2branch", dit_inf, B_inf, lat_s, lat_s, steps=18, method="dpm2m", batch_cfg=True, use_cache=True, interval=(0.15, 0.88))
                 r3, _ = _time_infer("I3_dpm2m18_interval_3branch_apg", dit_inf, B_inf, lat_s, lat_s, steps=18, method="dpm2m", batch_cfg=True, use_cache=True, use_neg=True, interval=(0.15, 0.88))
-                infer_results.extend([r0, r1, r2, r3])
+                infer_results.extend([r0, r1s, r1, r2, r3])
 
         # Compiled inference (in-place compile blocks!)
         td.compile_dit_modules(dit_inf, dynamic=True, mode="default")
@@ -934,8 +986,8 @@ def build_or_load_crucible_cache_ddp(
     da_mod = AutoModelForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf").to(device).eval().requires_grad_(False)
 
     lats = torch.empty((N, 32, lat_h, lat_w), dtype=torch.float16)
-    u_l0 = torch.empty((N, 6, lat_h, lat_w), dtype=torch.float16)
-    u_l2 = torch.empty((N, 6, lat_h, lat_w), dtype=torch.float16)
+    u_l0 = torch.empty((N, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16)
+    u_l2 = torch.empty((N, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16)
     cm_l2 = torch.empty((N, spec_sq.gh * spec_sq.gw), dtype=torch.uint8)
     defect_lats = torch.empty((len(defect_indices), 32, lat_h, lat_w), dtype=torch.float16)
     defect_texts: List[str] = [""] * len(defect_indices)
