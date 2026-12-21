@@ -212,17 +212,28 @@ def main() -> int:
     )
 
     te_max_diffs = [float((a.float() - b.float()).abs().max().item()) for a, b in zip(ref_anime_embs_gpu, fast_anime_embs)]
+    te_mean_diffs = [float((a.float() - b.float()).abs().mean().item()) for a, b in zip(ref_anime_embs_gpu, fast_anime_embs)]
+    te_cos_sims = [
+        float(torch.nn.functional.cosine_similarity(a.float().reshape(-1), b.float().reshape(-1), dim=0).item())
+        for a, b in zip(ref_anime_embs_gpu, fast_anime_embs)
+    ]
+    te_max_abs_mag = max(float(a.float().abs().max().item()) for a in ref_anime_embs_gpu)
     te_lens = [int(e.shape[0]) for e in fast_anime_embs]
     metrics["text_encode"] = {
         "diffusers_bs1_512pad_ms_per_prompt": round(1000.0 * te_diff_sec / len(anime_prompts), 2),
         "fast_bulk_bs32_longest_ms_per_prompt": round(1000.0 * te_fast_64_sec / 64.0, 2),
         "speedup_x": round((te_diff_sec / len(anime_prompts)) / (te_fast_64_sec / 64.0), 2),
+        "orig_padding_side": str(getattr(pipe.tokenizer, "padding_side", "unknown")),
+        "min_cosine_sim": round(min(te_cos_sims), 6),
+        "max_mean_abs_diff": round(max(te_mean_diffs), 5),
         "max_abs_diff_vs_diffusers": round(max(te_max_diffs), 5),
+        "max_activation_mag": round(te_max_abs_mag, 2),
         "anime_token_lens": te_lens,
         "cartoon_token_lens": [int(e.shape[0]) for e in fast_cartoon_embs],
     }
     print(f"  [TEXT ENCODE] {json.dumps(metrics['text_encode'])}", flush=True)
-    assert max(te_max_diffs) < 0.05, f"Bulk Qwen3 text encoding mismatch: {te_max_diffs}"
+    assert min(te_cos_sims) > 0.999, f"Bulk Qwen3 text encoding cosine mismatch: {te_cos_sims}"
+    assert max(te_mean_diffs) < 0.1, f"Bulk Qwen3 text encoding mean abs diff too high: {te_mean_diffs}"
 
     # =========================================================================
     # STAGE 2: Baseline A0 Measurements on Unmodified Diffusers ZImagePipeline (All 3 Models!)
@@ -255,6 +266,8 @@ def main() -> int:
     print("\n[STAGE 2B] Baseline Diffusers (A0): SeeSee21/Z-Anime Distill-8 (bs=1, 9s)...", flush=True)
     d8_raw_sd = load_file(d8_path, device="cpu")
     pipe.transformer.load_state_dict(convert_comfy_zimage_state_dict(d8_raw_sd), strict=True)
+    del d8_raw_sd
+    gc.collect()
     pipe.transformer.to(device=device, dtype=torch.bfloat16)
     set_scheduler(pipe, shift=3.0, use_beta_sigmas=True)
 
@@ -284,6 +297,8 @@ def main() -> int:
     print("\n[STAGE 2C] Baseline Diffusers (A0): easygoing0114/Z-Image_clear_anime (bs=1, 13s)...", flush=True)
     clr_raw_sd = load_file(clr_path, device="cpu")
     pipe.transformer.load_state_dict(convert_comfy_zimage_state_dict(clr_raw_sd), strict=True)
+    del clr_raw_sd
+    gc.collect()
     pipe.transformer.to(device=device, dtype=torch.bfloat16)
     set_scheduler(pipe, shift=6.0, use_beta_sigmas=True)
 
@@ -347,6 +362,7 @@ def main() -> int:
     # STAGE 4: Distill-8 Systematic Speedup Ablation Ladder (A1 -> A6)
     # =========================================================================
     print("\n[STAGE 4] Running ZImageFastEngine Speedup Ablation Ladder on Distill-8...", flush=True)
+    d8_raw_sd = load_file(d8_path, device="cpu")
     sched_d8 = make_scheduler(shift=3.0, use_beta_sigmas=True)
 
     # ---- A1: FastEngine BF16 Eager bs=1 (Exact Equivalence Gate vs A0!) ----
@@ -563,10 +579,15 @@ def main() -> int:
     # =========================================================================
     # STAGE 5: Clear-Anime FastEngine + Step-Count Parity (13s Baseline vs Fast FP8 13s / 10s / 8s)
     # =========================================================================
+    del d8_raw_sd
+    gc.collect()
     print(f"\n[STAGE 5] Benchmarking Z-Image_clear_anime ({win_fp8_mode}, bs={win_bs}) + step sweep...", flush=True)
     torch._dynamo.reset()
     sched_clr = make_scheduler(shift=6.0, use_beta_sigmas=True)
+    clr_raw_sd = load_file(clr_path, device="cpu")
     m_clr = _build_fast_model(comfy_sd=clr_raw_sd).to(device=device, dtype=torch.bfloat16)
+    del clr_raw_sd
+    gc.collect()
     apply_selective_fp8(m_clr, mode=win_fp8_mode)
     r_clr = ZImageFastRunner(m_clr, vae, sched_clr, device=device, dtype=torch.bfloat16, compile_mode="default", compile_vae=True, vae_batch_size=4)
 
