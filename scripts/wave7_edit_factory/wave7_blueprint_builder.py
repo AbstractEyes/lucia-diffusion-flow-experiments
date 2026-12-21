@@ -641,7 +641,135 @@ def build_4_edits_for_base(
         },
     })
 
+    for ed in edits:
+        fam, sub = classify_edit_taxonomy(
+            ed.get("op_type", ""),
+            scenedoc_delta=ed.get("scenedoc_delta"),
+            tier=str(ed.get("tier") or ""),
+            op_id=str(ed.get("op_id") or ""),
+        )
+        ed["edit_family"] = fam
+        ed["edit_subtask"] = sub
+        ed["avoid_terms"] = derive_avoid_terms(
+            ed.get("op_type", ""),
+            target_entity=str(ed.get("target_entity") or ""),
+            scenedoc_delta=ed.get("scenedoc_delta"),
+            instruction=str(ed.get("instruction") or ""),
+            op_id=str(ed.get("op_id") or ""),
+            tier=str(ed.get("tier") or ""),
+            direction_policy=str(ed.get("direction_policy") or "bidirectional"),
+        )
     return edits[: int(edits_per_scene)]
+
+
+_W7_GENERIC_AVOID = frozenset({
+    "",
+    "object",
+    "foreground object",
+    "main foreground object",
+    "main foreground prop",
+    "secondary foreground prop",
+    "edited region",
+    "rendering medium and surface style",
+    "scene lighting and atmosphere",
+    "3d camera viewpoint",
+})
+_W7_LEAD_ART_RE = re.compile(r"^(?:only\s+)?(?:the|a|an|single|one|small|large|nearest|most\s+prominent)\s+", re.I)
+
+
+def classify_edit_taxonomy(
+    op_type: str,
+    *,
+    scenedoc_delta: Optional[Dict[str, Any]] = None,
+    tier: str = "",
+    op_id: str = "",
+) -> Tuple[str, str]:
+    op = str(op_type or "").strip().lower()
+    delta = scenedoc_delta if isinstance(scenedoc_delta, dict) else {}
+    field = str(delta.get("field") or "").strip().lower()
+    tier_l = str(tier or delta.get("tier") or "").strip().lower()
+    oid_l = str(op_id or "").strip().lower()
+    if op in ("spatial_remove", "spatial_add", "spatial_swap", "occlusion_flip", "object_align"):
+        return "spatial", op
+    if op == "style_spectrum":
+        if "groom_" in oid_l:
+            return "style", "portrait_grooming"
+        return "style", "material_style"
+    if op == "optics_shift":
+        if "style9" in tier_l or "style9" in field or "s9_" in oid_l or str(delta.get("facet") or "").upper() == "FEEL":
+            return "style", "style9_medium"
+        return "optics", "optics_relight"
+    if op == "camera_angle":
+        return "camera", "camera_angle"
+    if op == "mobility_3d":
+        return "mobility", "mobility_3d"
+    if op in ("hand_repair", "face_swap", "grounding_physics", "horizon_align", "text_edit"):
+        return "precision", op
+    return "other", op or "unknown"
+
+
+def _clean_avoid_phrase(text: str) -> str:
+    s = re.sub(r"\s+", " ", str(text or "").strip()).strip(" .,;:\"'")
+    while True:
+        s2 = _W7_LEAD_ART_RE.sub("", s).strip(" .,;:\"'")
+        if s2 == s:
+            break
+        s = s2
+    return s
+
+
+def derive_avoid_terms(
+    op_type: str,
+    *,
+    target_entity: str = "",
+    scenedoc_delta: Optional[Dict[str, Any]] = None,
+    instruction: str = "",
+    op_id: str = "",
+    tier: str = "",
+    direction_policy: str = "bidirectional",
+) -> List[str]:
+    """Derive verified-absent `avoid_terms` for negative-prompting supervision."""
+    op = str(op_type or "").strip().lower()
+    delta = scenedoc_delta if isinstance(scenedoc_delta, dict) else {}
+    fam, sub = classify_edit_taxonomy(op, scenedoc_delta=delta, tier=tier, op_id=op_id)
+
+    if op == "spatial_remove":
+        raw = _clean_avoid_phrase(target_entity or str(delta.get("entity") or ""))
+        low = raw.lower()
+        if not raw or low in _W7_GENERIC_AVOID or any(b in low for b in ("most prominent", "distracting", "any handheld", "foreground prop", "foreground object")):
+            return []
+        out = [raw]
+        words = raw.split()
+        if len(words) >= 3:
+            tail2 = " ".join(words[-2:])
+            if tail2 not in out and tail2.lower() not in _W7_GENERIC_AVOID:
+                out.append(tail2)
+        return out
+
+    if sub == "style9_medium":
+        blob = f"{op_id} {delta.get('to', '')} {instruction[:260]}".lower()
+        terms: List[str] = []
+        if any(k in blob for k in ("black-and-white", "monochrome", "greyscale", "tri-x", "zero color")):
+            terms.extend(["color", "colorful", "vivid colors", "chromatic saturation"])
+        elif any(k in blob for k in ("cel-shaded", "2d cel", "anime")):
+            terms.extend(["photorealistic", "photograph", "3d render", "live action"])
+        elif any(k in blob for k in ("claymation", "polymer clay", "plasticine")):
+            terms.extend(["2d flat illustration", "anime lineart", "photorealistic skin"])
+        elif any(k in blob for k in ("gouache", "ukiyo-e", "woodblock", "papercut", "shadowbox")):
+            terms.extend(["photorealistic", "photograph", "3d cgi render"])
+        elif any(k in blob for k in ("oil painting", "impasto")):
+            terms.extend(["photograph", "photorealistic", "flat vector art"])
+        elif any(k in blob for k in ("needle-felted", "wool", "wooden toy", "voxel")):
+            terms.extend(["photorealistic photograph", "2d anime lineart"])
+        return list(dict.fromkeys(terms))[:6]
+
+    low_all = f"{op_id} {instruction}".lower()
+    if "clean_shaven" in low_all or "zero facial hair" in low_all:
+        return ["beard", "mustache", "facial hair", "stubble"]
+    if op == "hand_repair" and str(direction_policy).lower() == "reverse_only_to_base":
+        return ["extra fingers", "fused fingers", "malformed hands", "mutated hands"]
+    return []
+
 
 
 # ---------------------------------------------------------------------------
