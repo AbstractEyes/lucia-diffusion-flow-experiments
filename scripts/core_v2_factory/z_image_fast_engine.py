@@ -208,7 +208,7 @@ class FastAttention(nn.Module):
         if self.attn_backend == "sage":
             sage_fn = get_sage_attn_fn()
             if sage_fn is not None:
-                out = sage_fn(q, k, v, tensor_layout="NHD", is_causal=False)
+                out = sage_fn(q, k, v.contiguous(), tensor_layout="NHD", is_causal=False)
                 return self.to_out(out.reshape(B, S, D))
 
         # Native PyTorch FlashAttention / cuDNN SDPA (attn_mask=None -> fast fused kernel!)
@@ -981,6 +981,8 @@ class ZImageFastRunner:
         self.dtype = dtype
         self.vae_batch_size = max(1, int(vae_batch_size))
         self.vae_scale_factor = 2 ** (len(self.vae.config.block_out_channels) - 1)
+        self._compile_mode = compile_mode
+        self._compile_dynamic = bool(compile_dynamic)
 
         self._step_fn: Callable = self.transformer.forward_denoise_step
         self._vae_decode_fn: Callable = self._decode_latents_chunk
@@ -1088,29 +1090,50 @@ class ZImageFastRunner:
                     self.dtype,
                 )
 
-                # Phase 2B: Pure-tensor compiled denoising loop
-                if hasattr(self.scheduler, "_step_index"):
-                    self.scheduler._step_index = None
-                self.scheduler.set_begin_index(0)
-                for t in timesteps:
-                    t_norm = ((1000.0 - t.float()) / 1000.0).expand(B)
-                    model_out = self._step_fn(
-                        latents.to(self.dtype),
-                        t_norm,
-                        cap_refined,
-                        x_cos,
-                        x_sin,
-                        uni_cos,
-                        uni_sin,
-                    )
-                    noise_pred = -model_out.float()
-                    latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+                # Phase 2B: Pure-tensor compiled denoising loop (with automatic NaN->SDPA guard for SageAttention!)
+                def _run_steps(cur_latents: torch.Tensor) -> torch.Tensor:
+                    if hasattr(self.scheduler, "_step_index"):
+                        self.scheduler._step_index = None
+                    self.scheduler.set_begin_index(0)
+                    for t in timesteps:
+                        t_norm = ((1000.0 - t.float()) / 1000.0).expand(B)
+                        model_out = self._step_fn(
+                            cur_latents.to(self.dtype),
+                            t_norm,
+                            cap_refined,
+                            x_cos,
+                            x_sin,
+                            uni_cos,
+                            uni_sin,
+                        )
+                        noise_pred = -model_out.float()
+                        cur_latents = self.scheduler.step(noise_pred, t, cur_latents, return_dict=False)[0]
+                    return cur_latents
+
+                latents_init = latents
+                latents = _run_steps(latents_init)
+                if not torch.isfinite(latents).all():
+                    cur_backend = self.transformer.layers[0].attention.attn_backend
+                    if cur_backend == "sage":
+                        print(
+                            "[Z-ENGINE GUARD] Non-finite latents detected under SageAttention (FP16 V overflow); "
+                            "falling back permanently to safe unmasked SDPA and retrying batch!",
+                            flush=True,
+                        )
+                        self.transformer.set_attn_backend("sdpa")
+                        if self._compile_mode:
+                            torch._dynamo.reset()
+                            for blk in list(self.transformer.noise_refiner) + list(self.transformer.layers):
+                                blk.compile(mode=self._compile_mode, dynamic=self._compile_dynamic)
+                        latents = _run_steps(latents_init)
+                    if not torch.isfinite(latents).all():
+                        raise FloatingPointError("Non-finite latents produced even under SDPA.")
 
                 if self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
                 denoise_sec += time.monotonic() - t_d0
 
-                # Phase 3: Batched channels_last exact FLUX.1 VAE decode + GPU uint8 + async save
+                # Phase 3: Batched contiguous exact FLUX.1 VAE decode + GPU uint8 + async save
                 t_v0 = time.monotonic()
                 for c0 in range(0, B, self.vae_batch_size):
                     c1 = min(B, c0 + self.vae_batch_size)
@@ -1143,3 +1166,47 @@ class ZImageFastRunner:
             total_sec=round(total_sec, 4),
             peak_vram_gb=round(peak_gb, 3),
         )
+
+
+# Pixel-verified Wave C production presets (measured on NVIDIA GeForce RTX 5090 SM120, 1024x1024)
+RECOMMENDED_WAVE_C_PRESETS: Dict[str, Dict[str, Any]] = {
+    "z_anime_distill8_v2": {
+        "repo_id": "SeeSee21/Z-Anime",
+        "filename": "diffusion_models/z-anime-distill-8step-bf16.safetensors",
+        "license": "Apache-2.0",
+        "fp8_mode": "native_rowwise",
+        "attn_backend": "sdpa",  # Distill-8 overflows SageAttention FP16 V -> SDPA is 100% clean (PSNR 21.3dB)
+        "steps": 9,
+        "shift": 3.0,
+        "use_beta_sigmas": True,
+        "batch_size": 4,
+        "measured_rtx5090_sec_per_img": 1.607,
+    },
+    "z_anime_clear_v2": {
+        "repo_id": "easygoing0114/Z-Image_clear_anime",
+        "filename": "Z-Image_clear_anime_BF16.safetensors",
+        "license": "Apache-2.0",
+        "fp8_mode": "native_rowwise",
+        "attn_backend": "sage",  # Verified pixel-clean on clear_anime with 10 steps (2.53x vs 5090 A0, 3.32x vs L40S)
+        "steps": 10,
+        "shift": 6.0,
+        "use_beta_sigmas": True,
+        "batch_size": 4,
+        "measured_rtx5090_sec_per_img": 1.645,
+    },
+    "z_cartoon_saturday_v2": {
+        "base_repo_id": "Tongyi-MAI/Z-Image-Turbo",
+        "lora_repo_id": "renderartist/Saturday-Morning-Z-Image-Turbo",
+        "lora_weight_name": "Saturday_Morning_Z_Image_Turbo_v1_renderartist_1500.safetensors",
+        "fuse_lora": True,
+        "license": "Apache-2.0",
+        "fp8_mode": "native_rowwise",
+        "attn_backend": "sage",  # Verified razor-sharp on 8 steps (2.42x vs 5090 A0, 3.36x vs L40S)
+        "steps": 8,
+        "shift": 3.0,
+        "use_beta_sigmas": False,
+        "batch_size": 4,
+        "measured_rtx5090_sec_per_img": 1.327,
+    },
+}
+

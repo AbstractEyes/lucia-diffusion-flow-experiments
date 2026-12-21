@@ -263,3 +263,61 @@ def test_runner_resets_scheduler_step_index_across_batches() -> None:
     assert len(imgs) == 3
     assert timing.n_images == 3
 
+
+def test_sage_nan_auto_fallback_to_sdpa_and_presets(monkeypatch) -> None:
+    from types import SimpleNamespace
+    import scripts.core_v2_factory.z_image_fast_engine as zfe
+
+    class _MockFlowScheduler:
+        def __init__(self):
+            self.config = {"base_image_seq_len": 256, "max_image_seq_len": 4096, "base_shift": 0.5, "max_shift": 1.15}
+            self._step_index = None
+            self._begin_index = 0
+            self.timesteps = None
+            self.sigmas = None
+
+        def set_timesteps(self, sigmas, device=None, mu=None):
+            self.sigmas = torch.tensor(list(sigmas) + [0.0], dtype=torch.float32, device=device)
+            self.timesteps = torch.tensor(list(sigmas), dtype=torch.float32, device=device) * 1000.0
+            self._step_index = None
+
+        def set_begin_index(self, begin_index=0):
+            self._begin_index = begin_index
+
+        def step(self, model_output, timestep, sample, return_dict=False):
+            if self._step_index is None:
+                self._step_index = self._begin_index
+            s0, s1 = self.sigmas[self._step_index], self.sigmas[self._step_index + 1]
+            self._step_index += 1
+            return (sample + (s1 - s0) * model_output,)
+
+    class _MockVAE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(block_out_channels=[8, 8], scaling_factor=1.0, shift_factor=0.0)
+            self.decoder = torch.nn.Identity()
+
+        def decode(self, z, return_dict=False):
+            return (F.interpolate(z[:, :3], scale_factor=2, mode="nearest"),)
+
+    # Simulate SageAttention FP16 V-overflow returning NaNs -> runner MUST auto-switch to SDPA and succeed!
+    monkeypatch.setattr(zfe, "_SAGE_CHECKED", True)
+    monkeypatch.setattr(zfe, "_SAGE_ATTN_FN", lambda q, k, v, **kw: torch.full_like(q, float("nan")))
+
+    m = ZImageFastTransformer(
+        in_channels=4, patch_size=2, dim=96, n_layers=1, n_refiner_layers=1,
+        n_heads=3, cap_feat_dim=64, axes_dims=(8, 12, 12), axes_lens=(128, 64, 64),
+        attn_backend="sage",
+    ).eval()
+    runner = zfe.ZImageFastRunner(m, _MockVAE(), _MockFlowScheduler(), device=torch.device("cpu"), dtype=torch.float32)
+    imgs, _ = runner.generate_from_embeds([torch.randn(10, 64)], [7], height=16, width=16, num_inference_steps=2, batch_size=1)
+    assert len(imgs) == 1
+    assert m.layers[0].attention.attn_backend == "sdpa"
+
+    # Verify presets keep Distill-8 safely on SDPA and Saturday-Morning fused
+    assert zfe.RECOMMENDED_WAVE_C_PRESETS["z_anime_distill8_v2"]["attn_backend"] == "sdpa"
+    assert zfe.RECOMMENDED_WAVE_C_PRESETS["z_anime_clear_v2"]["steps"] == 10
+    assert zfe.RECOMMENDED_WAVE_C_PRESETS["z_cartoon_saturday_v2"]["fuse_lora"] is True
+    assert zfe.RECOMMENDED_WAVE_C_PRESETS["z_cartoon_saturday_v2"]["steps"] == 8
+
+
