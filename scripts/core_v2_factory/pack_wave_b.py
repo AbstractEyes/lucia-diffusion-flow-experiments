@@ -935,11 +935,12 @@ def pack_megalith_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
     rejected = collections.Counter()
     api = HfApi(token=_hf_token() or None)
 
-    # Stride cleanly across all 120 parts (part0000..part0119), taking at most 18 images per parquet file
-    # so consecutive museum uploads never clump!
+    # Stride cleanly across all 120 parts (part0000..part0119), scanning 2-3 strided ~1.1GB parquets/part
+    # (every 3rd row, max 60/parquet) so consecutive uploads never clump while keeping total download ~250GB!
     parts = [f"megalith-cc0/images/part{i:04d}" for i in range(120)]
     per_part_cap = max(80, (quota // len(parts)) + 20)
-    for part_dir in parts:
+    per_pq_cap = 60
+    for pi, part_dir in enumerate(parts):
         if wr.total_rows >= quota:
             break
         try:
@@ -948,10 +949,10 @@ def pack_megalith_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
             continue
         if not pqs:
             continue
-        # Sample 8 strided parquets within each part
-        p_stride = max(1, len(pqs) // 8)
+        # Sample up to 4 evenly strided parquets within each part (stops as soon as part_taken >= per_part_cap, usually after 2)
+        p_stride = max(1, len(pqs) // 4)
         part_taken = 0
-        for pq_path in pqs[::p_stride]:
+        for pq_path in pqs[::p_stride][:4]:
             if wr.total_rows >= quota or part_taken >= per_part_cap:
                 break
             try:
@@ -971,7 +972,7 @@ def pack_megalith_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
             ws = tbl["width"].to_pylist()
             hs = tbl["height"].to_pylist()
             for ri in range(0, n_rows, 3):
-                if wr.total_rows >= quota or part_taken >= per_part_cap or pq_taken >= 18:
+                if wr.total_rows >= quota or part_taken >= per_part_cap or pq_taken >= per_pq_cap:
                     break
                 w0, h0 = int(ws[ri] or 0), int(hs[ri] or 0)
                 if min(w0, h0) < 896:
@@ -1002,6 +1003,8 @@ def pack_megalith_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
                     part_taken += 1
                     pq_taken += 1
             _safe_rm(lp)
+        if (pi + 1) % 10 == 0:
+            print(f"  [megalith_cc0_v2] part {pi+1}/{len(parts)} | packed={wr.total_rows:,}/{quota:,} | rej={dict(rejected)}", flush=True)
     return wr.finalize({"rejected": dict(rejected)})
 
 
@@ -1015,10 +1018,13 @@ def pack_pxhere_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Tuple[Dict[st
     wr = _ShardWriter(ds, dst_root / ds, tmp_root / "out")
     rejected = collections.Counter()
 
-    # Stride cleanly across all 1,101 tars (every 2nd tar = 551 tars -> ~60 imgs/tar = ultra-high diversity!)
-    tar_indices = list(range(0, 1101, 2))
-    per_tar_cap = max(40, (quota // len(tar_indices)) + 8)
-    for ti in tar_indices:
+    # Stride cleanly across all 1,101 ~3.5-4.4GB tars (every 8th tar = 138 tars -> ~265 imgs/tar = ~500GB vs 2TB!),
+    # with an interleaved offset-4 fallback pass only if needed to reach exact quota.
+    primary_tars = list(range(0, 1101, 8))
+    fallback_tars = list(range(4, 1101, 8))
+    per_tar_cap = max(60, (quota // len(primary_tars)) + 35)
+    tars_done = 0
+    for ti in primary_tars + fallback_tars:
         if wr.total_rows >= quota:
             break
         tname = f"pxhere-{ti:06d}.tar"
@@ -1064,7 +1070,10 @@ def pack_pxhere_cc0(dst_root: Path, tmp_root: Path, quota: int) -> Tuple[Dict[st
             print(f"  [pxhere warn] {tname}: {e}", flush=True)
             rejected["tar_err"] += 1
         _safe_rm(lp)
-    rec = wr.finalize({"rejected": dict(rejected)})
+        tars_done += 1
+        if tars_done % 10 == 0:
+            print(f"  [pxhere_cc0_v2] tar #{tars_done} ({tname}) | packed={wr.total_rows:,}/{quota:,} | rej={dict(rejected)}", flush=True)
+    rec = wr.finalize({"rejected": dict(rejected), "tars_scanned": tars_done})
     # Persist PxHere dHashes for cross-pool KoalaAI deduplication
     lp_dh = tmp_root / "out" / "_pxhere_dhashes.json"
     lp_dh.write_text(json.dumps(list(wr.dhashes)), encoding="utf-8")

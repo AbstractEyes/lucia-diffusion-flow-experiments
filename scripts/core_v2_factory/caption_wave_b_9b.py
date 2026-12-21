@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import fcntl
 import gc
 import hashlib
 import io
@@ -110,6 +111,15 @@ def _load_items_from_parquet(ds: str, local_pq: Path, is_edit: bool) -> List[Dic
             src_name = str(tbl["source"][i].as_py() or ds)
             pid = str(tbl["pair_id"][i].as_py() or f"{ds}_{i}")
             instr = str(tbl["instruction"][i].as_py() or "") if "instruction" in names else ""
+            edit_task = str(tbl["task"][i].as_py() or "") if "task" in names else ""
+            diff_geom: Dict[str, Any] = {}
+            if "edit_diff_geometry_json" in names:
+                raw_dg = tbl["edit_diff_geometry_json"][i].as_py()
+                if raw_dg:
+                    try:
+                        diff_geom = json.loads(str(raw_dg))
+                    except Exception:
+                        diff_geom = {}
             # Both src and dst enter the T2I caption corpus (1-to-1 with corpus.py index_volume_webp_parquets!)
             items.append({
                 "sample_id": str(tbl["src_sample_id"][i].as_py()),
@@ -118,7 +128,9 @@ def _load_items_from_parquet(ds: str, local_pq: Path, is_edit: bool) -> List[Dic
                 "source_id": f"{pid}-src",
                 "pair_id": pid,
                 "pair_role": "src",
+                "edit_task": edit_task,
                 "edit_instruction": instr,
+                "edit_diff_geometry": diff_geom,
                 "split": split,
                 "license_tier": tier,
                 "license": lic,
@@ -133,7 +145,9 @@ def _load_items_from_parquet(ds: str, local_pq: Path, is_edit: bool) -> List[Dic
                 "source_id": f"{pid}-dst",
                 "pair_id": pid,
                 "pair_role": "dst",
+                "edit_task": edit_task,
                 "edit_instruction": instr,
+                "edit_diff_geometry": diff_geom,
                 "split": split,
                 "license_tier": tier,
                 "license": lic,
@@ -183,9 +197,18 @@ def _caption_worker(args: argparse.Namespace) -> int:
     bs = int(args.batch_size)
     wd_bs = int(args.wd_batch_size)
 
-    # Load WD-EVA02-v3 (offloaded to CPU between shards so Qwen3.5-9B gets maximum KV-cache VRAM!)
-    wd = WDTaggerV3BatchRunner(device=torch.device("cpu"))
-    writer = SharedWeightLucia9BWriter("lucia_9b_v12", device=device)
+    # Serialize 18GB checkpoint host-RAM materialization across multi-GPU workers via local /tmp flock
+    lock_path = Path(args.work_dir) / "_model_load.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            # Load WD-EVA02-v3 (offloaded to CPU between shards so Qwen3.5-9B gets maximum KV-cache VRAM!)
+            wd = WDTaggerV3BatchRunner(device=torch.device("cpu"))
+            writer = SharedWeightLucia9BWriter("lucia_9b_v12", device=device)
+            gc.collect()
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     t_global = time.monotonic()
     total_done = 0
 
@@ -275,8 +298,10 @@ def _caption_worker(args: argparse.Namespace) -> int:
         # Emit canonical rows.jsonl matching corpus.py schema!
         local_out = work_dir / f"{ds}_{rem_pq.stem}.jsonl"
         n_kept = 0
+        n_p3 = 0
         n_wf = 0
         rej_counts = collections.Counter()
+        up_repo = str(WAVE_B_SPECS.get(ds, {}).get("repo") or "")
         with local_out.open("w", encoding="utf-8") as fh:
             for i, it in enumerate(items):
                 tier = str(it["license_tier"])
@@ -285,7 +310,28 @@ def _caption_worker(args: argparse.Namespace) -> int:
                 tg = tags_all[i]
                 pc = plain_map.get(i, "")
                 doc = docs_map.get(i)
+                meta_d: Dict[str, Any] = {
+                    "width": it["width"],
+                    "height": it["height"],
+                    "shard": rem_pq.name,
+                    "upstream_repo": up_repo,
+                }
+                if is_edit:
+                    meta_d["pair_id"] = it["pair_id"]
+                    meta_d["pair_role"] = "source" if it["pair_role"] == "src" else "edited"
+                    meta_d["edit_instruction"] = it["edit_instruction"]
+                    meta_d["edit_task"] = it.get("edit_task", "")
+                    if it.get("edit_diff_geometry"):
+                        meta_d["edit_diff_geometry"] = it["edit_diff_geometry"]
+                img_spec: Dict[str, Any] = {
+                    "kind": "volume_webp_parquet",
+                    "volume_path": f"/workspace/datasets/commercial_highres_v2/{ds}",
+                    "shard": rem_pq.name,
+                    "upstream_repo": up_repo,
+                    "source_id": it["source_id"],
+                }
                 if why is None and doc is not None:
+                    n_p3 += 1
                     raw_doc = (doc.raw_text or "").strip()
                     desc_txt = build_describing_scene_text(doc, fallback=pc)
                     w_map = dict(doc.wordings or {})
@@ -323,6 +369,8 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         "pass1_qwen_text": pc,
                         "wd_tags": comb_tags or tg,
                         "image": {"width": it["width"], "height": it["height"]},
+                        "image_spec": img_spec,
+                        "metadata": meta_d,
                     }
                     if is_edit:
                         row["pair_id"] = it["pair_id"]
@@ -330,7 +378,6 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         row["edit_instruction"] = it["edit_instruction"]
                 else:
                     why = why or "missing_doc"
-                    rej_counts[why] += 1
                     row = {
                         "sample_id": it["sample_id"],
                         "dataset": ds,
@@ -349,6 +396,8 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         "pass1_qwen_text": pc,
                         "wd_tags": tg,
                         "image": {"width": it["width"], "height": it["height"]},
+                        "image_spec": img_spec,
+                        "metadata": meta_d,
                     }
                 if why is not None:
                     rej_counts[why] += 1
@@ -363,6 +412,7 @@ def _caption_worker(args: argparse.Namespace) -> int:
         print(
             f"[CAP-V2 r{args.rank} {sh_idx+1}/{len(my_shards)}] {ds}/{rem_pq.name}: "
             f"{len(items):,} imgs | kept={n_kept:,} ({100.0*n_kept/max(1,len(items)):.1f}%) | "
+            f"wf_p3={n_wf:,}/{n_p3:,} ({100.0*n_wf/max(1,n_p3):.1f}%) | "
             f"{dt_sh:.1f}s ({rate_hr:.0f} img/hr/GPU) | rej={dict(rej_counts)}",
             flush=True,
         )
