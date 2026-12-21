@@ -422,6 +422,7 @@ def _bench_train_config(
     if dist.is_initialized():
         dist.barrier()
 
+    syncer: Any = None
     try:
         dit = td.build_chicken_run_dit("706m", flow_shift=3.1, fast_sdpa=True, device=device)
         if legacy_mode:
@@ -563,22 +564,14 @@ def _bench_train_config(
             "samples_per_sec": round(eff_b / max(sec_per_step, 1e-6), 2),
             "max_vram_gb": round(vram_gb, 2),
         }
-        del model, dit, opt, syncer, phema, batch
-        if do_compile:
-            _reset_dynamo()
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
         return res
     except Exception as e:
+        return {"label": label, "ok": False, "error": f"{type(e).__name__}: {str(e)[:260]}"}
+    finally:
+        if syncer is not None and hasattr(syncer, "close"):
+            syncer.close()
         if do_compile:
             _reset_dynamo()
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-        if dist.is_initialized():
-            dist.barrier()
-        return {"label": label, "ok": False, "error": f"{type(e).__name__}: {str(e)[:260]}"}
 
 
 def run_phase_a_benchmarks(
@@ -638,16 +631,26 @@ def run_phase_a_benchmarks(
     train_results: List[Dict[str, Any]] = []
     for sp in train_specs:
         r = _bench_train_config(rank=rank, world=world, device=device, **sp)
+        # Reclaim outside `_bench_train_config` frame so even exception tracebacks are 100% freed!
+        _reset_dynamo()
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        if dist.is_initialized():
+            dist.barrier()
+        res_mem_gb = (torch.cuda.memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
+        if r["ok"]:
+            r["post_cleanup_vram_gb"] = round(res_mem_gb, 3)
         train_results.append(r)
         if rank == 0:
             if r["ok"]:
                 print(
                     f"  [TRAIN {r['label']:30s}] {r['sec_per_step']:.3f}s/st | {r['samples_per_sec']:6.1f} img/s | "
-                    f"VRAM={r['max_vram_gb']:5.1f}GB | warmup={r['warmup_sec']:4.1f}s",
+                    f"VRAM={r['max_vram_gb']:5.1f}GB (resid={res_mem_gb:.2f}GB) | warmup={r['warmup_sec']:4.1f}s",
                     flush=True,
                 )
             else:
-                print(f"  [TRAIN {r['label']:30s}] FAILED: {r['error']}", flush=True)
+                print(f"  [TRAIN {r['label']:30s}] FAILED: {r['error']} (resid={res_mem_gb:.2f}GB)", flush=True)
 
     # 2. Mandatory 25-Step BF16 vs FP8 Loss-Curve Parity Check (Rank 0, identical stage_256px weights & batches)
     fp8_parity: Dict[str, Any] = {"tested": False}
@@ -1476,7 +1479,9 @@ def train_crucible_arm_ddp(
         "vel_end": round(float(np.mean(hist_vel[-40:])), 5),
         "l3d_end": round(float(np.mean(hist_l3d[-40:])), 5),
     }
+    syncer.close()
     del dit, opt, syncer, phema
+    _reset_dynamo()
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()

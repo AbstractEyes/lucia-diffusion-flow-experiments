@@ -929,7 +929,9 @@ def main() -> int:
             if dist.is_initialized():
                 dist.barrier()
 
-    # Release frozen reference teacher cleanly before VAE eval!
+    # Release frozen reference teacher & C++ grad hooks cleanly before VAE eval!
+    if hasattr(grad_sync, "close"):
+        grad_sync.close()
     if teacher_dit is not None:
         del teacher_dit
         gc.collect()

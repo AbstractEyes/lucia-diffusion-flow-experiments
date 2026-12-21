@@ -253,6 +253,10 @@ class FlatFp32GradSync:
                 p.grad.copy_(self.buf[off : off + n].view_as(p).to(dtype=p.grad.dtype))
             off += n
 
+    def close(self) -> None:
+        self.params.clear()
+        self.buf = None
+
 
 class AsyncBucketedGradSync:
     """Deadlock-proof overlapped bucketed NCCL gradient sync via `register_post_accumulate_grad_hook`.
@@ -411,6 +415,25 @@ class AsyncBucketedGradSync:
                 else:
                     p.grad.copy_(self.tail_buf[off : off + n].view_as(p).to(dtype=p.grad.dtype))
                 off += n
+
+    def close(self) -> None:
+        """Remove C++ `post_accumulate_grad` hooks and release bucket buffers so Python GC can reclaim VRAM."""
+        self._overlap_armed = False
+        for h in self._hooks:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._hooks.clear()
+        for bkt in self.buckets:
+            bkt["params"].clear()
+            bkt["offsets"].clear()
+            bkt["buf"] = None
+            bkt["work"] = None
+        self.buckets.clear()
+        self.all_params.clear()
+        self.tail_params.clear()
+        self.tail_buf = None
 
 
 def compile_dit_modules(dit: UnifiedFlowDiT, *, dynamic: bool = True, mode: str = "default") -> int:
@@ -1952,7 +1975,9 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             )
             print(f"[HF] Banked final {final_st.name} + receipt -> {args.hf_upload_repo}", flush=True)
 
-        # Free optimizer memory before raw visual eval + HF AutoModel export
+        # Free optimizer & C++ grad-hook memory before raw visual eval + HF AutoModel export
+        if hasattr(grad_sync, "close"):
+            grad_sync.close()
         del opt, grad_sync, phema
         gc.collect()
         if device.type == "cuda":
