@@ -890,10 +890,11 @@ def sample_chicken_ode(
     neg_scale: Optional[float] = None,
     guidance_mode: str = "standard",
     apg_eta: float = 0.0,
-    apg_norm_cap: float = 15.0,
+    apg_neg_eta: Optional[float] = None,
+    apg_norm_cap: float = 2.5,
     apg_momentum: float = 0.0,
     cfg_zero_star: bool = False,
-    cfg_zero_init_t: float = 0.95,
+    cfg_zero_init_t: float = 1.0,
     cfg_interval: Optional[Tuple[float, float]] = None,
 ) -> torch.Tensor:
     device = cond.device
@@ -963,6 +964,7 @@ def sample_chicken_ode(
                 neg_scale=neg_scale,
                 guidance_mode=str(guidance_mode),
                 apg_eta=float(apg_eta),
+                apg_neg_eta=apg_neg_eta,
                 apg_norm_cap=float(apg_norm_cap),
                 apg_momentum=float(apg_momentum),
                 cfg_zero_star=bool(cfg_zero_star),
