@@ -233,9 +233,72 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
         "is_edit_pair": False,
         "is_wave_d_text": True,
     },
+    # ---- Wave E Audited Pure-CC0 Whole-Photo Real Rebalance & Clean Moving-Camera 3D (+178.5k) ----
+    "megalith_cc0_v3": {
+        "repo": "Spawning/megalith-cc0",
+        "license_tier": "cc0_cdla",
+        "license": "CC0-1.0 (Spawning/megalith-cc0 whole photos; Flickr PDM stripped; AWS Open Data S3)",
+        "pillar": "real_semireal",
+        "target_rows": 90000,
+        "pack_quota": 100000,
+        "val_fraction": 0.02,
+        "is_edit_pair": False,
+        "is_real_rebalance": True,
+    },
+    "pd12m_wikimedia_modern_cc0": {
+        "repo": "Spawning/PD12M",
+        "license_tier": "cc0_cdla",
+        "license": "CC0-1.0 (Spawning/PD12M Wikimedia Commons /publicdomain/zero/1.0/ ONLY; AWS S3)",
+        "pillar": "real_semireal",
+        "target_rows": 40000,
+        "pack_quota": 45000,
+        "val_fraction": 0.02,
+        "is_edit_pair": False,
+        "is_real_rebalance": True,
+    },
+    "pd12m_inaturalist_cc0": {
+        "repo": "Spawning/PD12M",
+        "license_tier": "cc0_cdla",
+        "license": "CC0-1.0 (Spawning/PD12M iNaturalist /publicdomain/zero/1.0/ ONLY; AWS S3)",
+        "pillar": "real_semireal",
+        "target_rows": 25000,
+        "pack_quota": 28000,
+        "val_fraction": 0.02,
+        "is_edit_pair": False,
+        "is_real_rebalance": True,
+    },
+    "pxhere_cc0_v3": {
+        "repo": "nyuuzyou/pxhere",
+        "license_tier": "cc0_cdla",
+        "license": "CC0-1.0 (nyuuzyou/pxhere untouched strides 1,2,3,5,6,7; uploaded<=2018 & camera EXIF gated)",
+        "pillar": "real_semireal",
+        "target_rows": 20000,
+        "pack_quota": 23000,
+        "val_fraction": 0.02,
+        "is_edit_pair": False,
+        "is_real_rebalance": True,
+    },
+    "infinigen_3d_v2_clean": {
+        "repo": "juliadollis/infinigen-curvatura-v2",
+        "license_tier": "bsd_3_clause",
+        "license": "BSD-3-Clause (Infinigen curvatura-v2 moving-camera scenes ONLY; static v1 purged)",
+        "pillar": "3d_pbr",
+        "target_rows": 3500,
+        "pack_quota": 4000,
+        "val_fraction": 0.03,
+        "is_edit_pair": False,
+        "is_real_rebalance": True,
+    },
 }
 
 WAVE_D_TEXT_DATASETS: frozenset[str] = frozenset({"z_text_scenes_v2", "synth_glyph_cards_v2"})
+REAL_REBALANCE_DATASETS: frozenset[str] = frozenset({
+    "megalith_cc0_v3",
+    "pd12m_wikimedia_modern_cc0",
+    "pd12m_inaturalist_cc0",
+    "pxhere_cc0_v3",
+    "infinigen_3d_v2_clean",
+})
 
 # Hard license & quarantine firewall invariant at module import time
 for _ds_name, _sp in WAVE_B_SPECS.items():

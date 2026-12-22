@@ -176,30 +176,35 @@ TARGET_APACHE_V11_POLISH_WEIGHTS: Dict[str, float] = {
 # Core v2 Balanced Clean-Room Commercial Pretrain Mix (100% pure Apache-2.0 / CC0-1.0 / BSD-3-Clause;
 # ZERO OmniEdit, ZERO Flickr2K, ZERO CosXL-Edit NC! Auto-renormalized cleanly across cached pools.)
 TARGET_CORE_V2_WEIGHTS: Dict[str, float] = {
-    # Real photography & general natural scenes (43.5%)
-    "pxhere_cc0_v2": 0.155,
-    "megalith_cc0_v2": 0.075,
-    "pd12m_modern_w2": 0.070,
-    "sdxl_qwen_phase0": 0.055,
-    "sdxl_qwen_phase0_v2": 0.045,
-    "flux2_klein_stock_cc0_v2": 0.030,
-    "pd12m_highres": 0.020,
-    "wave7_apache_unseen_bases_v2": 0.015,
-    # Humans, portraits, hands/anatomy & tabletop structure (20.5%)
-    "qwen_deepfashion_fused": 0.065,
-    "qwen_synth_characters_fused": 0.045,
-    "apache_v11_hands_anatomy": 0.035,
-    "apache_v11_diverse_portraits": 0.025,
-    "apache_v11_stilllife": 0.025,
+    # Real photography & general natural scenes (55.0% — majority real CC0 whole photos!)
+    "megalith_cc0_v3": 0.160,
+    "pxhere_cc0_v2": 0.075,
+    "pxhere_cc0_v3": 0.045,
+    "pd12m_wikimedia_modern_cc0": 0.075,
+    "pd12m_inaturalist_cc0": 0.050,
+    "pd12m_modern_w2": 0.040,
+    "pd12m_highres": 0.015,
+    "megalith_cc0_v2": 0.010,
+    "sdxl_qwen_phase0": 0.025,
+    "sdxl_qwen_phase0_v2": 0.025,
+    "flux2_klein_stock_cc0_v2": 0.020,
+    "wave7_apache_unseen_bases_v2": 0.010,
+    # Humans, portraits, hands/anatomy & tabletop structure (14.5%)
+    "qwen_deepfashion_fused": 0.045,
+    "qwen_synth_characters_fused": 0.030,
+    "apache_v11_hands_anatomy": 0.025,
+    "apache_v11_diverse_portraits": 0.020,
+    "apache_v11_stilllife": 0.015,
     "relational_edit_v1_apache": 0.010,
-    # Anime & 2D Western Cartoons (17.5%)
-    "z_anime_distill8_v2": 0.060,
-    "z_anime_clear_v2": 0.060,
-    "z_cartoon_saturday_v2": 0.040,
+    # Anime & 2D Western Cartoons (15.0%)
+    "z_anime_distill8_v2": 0.050,
+    "z_anime_clear_v2": 0.050,
+    "z_cartoon_saturday_v2": 0.035,
     "apache_v11_anime_storybook": 0.015,
     # 3D PBR renders, procedural worlds, fine art & style diversity (9.5%)
-    "arb_objaverse_cc0_v2": 0.035,
-    "infinigen_3d_v2": 0.025,
+    "arb_objaverse_cc0_v2": 0.030,
+    "infinigen_3d_v2_clean": 0.025,
+    "infinigen_3d_v2": 0.005,
     "wave7_style9_apache_v2": 0.018,
     "cc0_museum_art_color_v2": 0.008,
     "apply_texture_qwen": 0.005,

@@ -140,6 +140,14 @@ CORE_V2_WAVE_D_TEXT_DATASETS: Tuple[str, ...] = (
     "synth_glyph_cards_v2",
 )
 
+CORE_V2_WAVE_E_REAL_DATASETS: Tuple[str, ...] = (
+    "megalith_cc0_v3",
+    "pd12m_wikimedia_modern_cc0",
+    "pd12m_inaturalist_cc0",
+    "pxhere_cc0_v3",
+    "infinigen_3d_v2_clean",
+)
+
 APACHE_BASE_DATASETS: Tuple[str, ...] = (
     "qwen_deepfashion_fused",
     "qwen_synth_characters_fused",
@@ -156,6 +164,7 @@ APACHE_BASE_DATASETS: Tuple[str, ...] = (
     *CORE_V2_WAVE_B_DATASETS,
     *CORE_V2_WAVE_C_DATASETS,
     *CORE_V2_WAVE_D_TEXT_DATASETS,
+    *CORE_V2_WAVE_E_REAL_DATASETS,
 )
 
 # Import-time quarantine invariants: ZERO OmniEdit/Flickr2K/Koala AND ZERO nhr_edit* in T2I base registry!
@@ -224,6 +233,11 @@ SOURCE_TO_INT: Dict[str, int] = {
     "z_cartoon_saturday_v2": 39,
     "z_text_scenes_v2": 40,
     "synth_glyph_cards_v2": 41,
+    "megalith_cc0_v3": 42,
+    "pd12m_wikimedia_modern_cc0": 43,
+    "pd12m_inaturalist_cc0": 44,
+    "pxhere_cc0_v3": 45,
+    "infinigen_3d_v2_clean": 46,
 }
 INT_TO_SOURCE: Dict[int, str] = {v: k for k, v in SOURCE_TO_INT.items()}
 
