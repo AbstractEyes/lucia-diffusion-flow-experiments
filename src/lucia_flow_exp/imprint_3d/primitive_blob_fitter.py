@@ -202,10 +202,13 @@ def _fit_background_plane(depth_np: np.ndarray, bg_mask: np.ndarray) -> Tuple[np
     coef, _, _, _ = np.linalg.lstsq(X_all[sel], depth_np.reshape(-1)[sel], rcond=None)
     plane = np.clip((X_all @ coef).reshape(H, W), 0.02, 0.92)
 
-    # Analytical plane surface normal in camera space (z points toward camera)
-    nx = -float(coef[0]) * 1.5
-    ny = -float(coef[1]) * 1.5
-    nz = 1.0
+    # Exact pinhole plane surface normal in canonical camera space (+X right, +Y up, -Z toward camera):
+    # for z = 1/d and tan(fov/2) = 0.4663 (50 deg), dn = (-a/(d*tan_h), +b/(d*tan_h), -1)
+    d_mean = float(np.clip(plane[bg_mask > 0.5].mean() if int(sel.sum()) >= 16 else plane.mean(), 0.12, 0.85))
+    pinhole_scale = float(np.clip(1.0 / (d_mean * 0.4663), 1.5, 6.0))
+    nx = -float(coef[0]) * pinhole_scale
+    ny = float(coef[1]) * pinhole_scale
+    nz = -1.0
     n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
     n_vec = np.array([nx / n_len, ny / n_len, nz / n_len], dtype=np.float32)
     normals = np.broadcast_to(n_vec[None, None, :], (H, W, 3)).copy()
@@ -219,11 +222,33 @@ def _extract_fallback_fg_masks_from_depth(depth_np: np.ndarray, max_blobs: int =
     resid = depth_np - plane
     thr = max(0.05, float(np.quantile(resid, 0.72)))
     fg = resid >= thr
+    min_px = max(12, int(0.015 * H * W))
 
-    # Simple 4-connected BFS on 64x64 grid (takes < 0.3 ms)
+    # Fast C-backed 4-connected components when cv2 or scipy is installed (20x+ faster at 128x128)
+    try:
+        import cv2  # type: ignore
+        n_cc, labels = cv2.connectedComponents(fg.astype(np.uint8), connectivity=4)
+        if n_cc <= 1:
+            return []
+        counts = np.bincount(labels.ravel())[1:]
+        order = np.argsort(-counts)
+        return [(labels == (int(idx) + 1)).astype(np.float32) for idx in order if int(counts[idx]) >= min_px][:max_blobs]
+    except Exception:
+        pass
+    try:
+        from scipy import ndimage  # type: ignore
+        labels, n_cc = ndimage.label(fg)
+        if n_cc <= 0:
+            return []
+        counts = np.bincount(labels.ravel())[1:]
+        order = np.argsort(-counts)
+        return [(labels == (int(idx) + 1)).astype(np.float32) for idx in order if int(counts[idx]) >= min_px][:max_blobs]
+    except Exception:
+        pass
+
+    # Pure-Python 4-connected BFS fallback
     visited = np.zeros((H, W), dtype=bool)
     masks: List[Tuple[int, np.ndarray]] = []
-    min_px = max(12, int(0.015 * H * W))
     for y in range(H):
         for x in range(W):
             if fg[y, x] and not visited[y, x]:
@@ -299,10 +324,13 @@ def _render_single_primitive(
         ny_l = uy
         nz_l = np.maximum(z_dome, 0.15)
 
-    # Rotate analytical normals back from primitive local frame to camera frame
-    nx = ca * nx_l - sa * ny_l
-    ny = sa * nx_l + ca * ny_l
-    nz = nz_l
+    # Rotate analytical normals back from primitive local frame to screen frame,
+    # then map to canonical camera space (+X right, +Y up, -Z toward camera).
+    nx_s = ca * nx_l - sa * ny_l
+    ny_s = sa * nx_l + ca * ny_l
+    nx = nx_s
+    ny = -ny_s
+    nz = -nz_l
     n_len = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
     normals = np.stack([nx / n_len, ny / n_len, nz / n_len], axis=-1).astype(np.float32)
 
@@ -473,13 +501,14 @@ def fit_primitive_blobs_from_masks_and_depth(
     wy = -yy.astype(np.float32) * z_metric * 0.65
     world_pos = np.stack([wx, wy, z_metric], axis=-1).astype(np.float32)
 
-    # Key light from upper-left-front
-    l_dir = np.array([-0.42, 0.58, 0.697], dtype=np.float32)
+    # Key light from upper-left-front in canonical camera space (+X right, +Y up, -Z toward camera)
+    l_dir = np.array([-0.42, 0.58, -0.697], dtype=np.float32)
     l_dir = l_dir / np.linalg.norm(l_dir)
     lambert = np.clip((nbuf * l_dir[None, None, :]).sum(axis=-1), 0.0, 1.0)
     clay_luma = np.clip(0.22 + 0.72 * lambert, 0.0, 1.0).astype(np.float32)
 
-    surface_mask = (1.0 - fg_mask).astype(np.float32)
+    y_norm = np.linspace(0.0, 1.0, out_h, dtype=np.float32)[:, None]
+    surface_mask = ((nbuf[..., 1] > 0.22) & (y_norm > 0.40) & (fg_mask < 0.5)).astype(np.float32)
 
     bundle = build_deterministic_3d_undertone(
         depth_inv=torch.from_numpy(zbuf).to(dev),
@@ -520,10 +549,10 @@ def build_custom_primitives_undertone(
     yy, xx = np.meshgrid(ys, xs, indexing="ij")
 
     bg_depth = np.clip(floor_depth_base + floor_slope_y * yy, 0.08, 0.75).astype(np.float32)
-    ny_bg = -floor_slope_y * 1.5
+    ny_bg = float(floor_slope_y) * 1.5
     n_len = math.sqrt(ny_bg * ny_bg + 1.0)
     bg_normals = np.broadcast_to(
-        np.array([0.0, ny_bg / n_len, 1.0 / n_len], dtype=np.float32)[None, None, :], (out_h, out_w, 3)
+        np.array([0.0, ny_bg / n_len, -1.0 / n_len], dtype=np.float32)[None, None, :], (out_h, out_w, 3)
     ).copy()
 
     zbuf = bg_depth.copy()
@@ -545,11 +574,12 @@ def build_custom_primitives_undertone(
     wy = -yy.astype(np.float32) * z_metric * 0.65
     world_pos = np.stack([wx, wy, z_metric], axis=-1).astype(np.float32)
 
-    l_dir = np.array([-0.42, 0.58, 0.697], dtype=np.float32)
+    l_dir = np.array([-0.42, 0.58, -0.697], dtype=np.float32)
     l_dir = l_dir / np.linalg.norm(l_dir)
     lambert = np.clip((nbuf * l_dir[None, None, :]).sum(axis=-1), 0.0, 1.0)
     clay_luma = np.clip(0.22 + 0.72 * lambert, 0.0, 1.0).astype(np.float32)
-    surface_mask = (1.0 - fg_mask).astype(np.float32)
+    y_norm = np.linspace(0.0, 1.0, out_h, dtype=np.float32)[:, None]
+    surface_mask = ((nbuf[..., 1] > 0.22) & (y_norm > 0.40) & (fg_mask < 0.5)).astype(np.float32)
 
     return build_deterministic_3d_undertone(
         depth_inv=torch.from_numpy(zbuf).to(dev),

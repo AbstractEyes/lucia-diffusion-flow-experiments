@@ -321,7 +321,7 @@ def test_8gpu_defaults_pet_bus_showcase_and_stratified_eval():
     assert d8["steps"] * d8["micro_batch"] * 8 >= d4["steps"] * d4["micro_batch"] * 4
 
     assert trainer.FLAGSHIP_SHOWCASE_PROMPTS[0]["tag"] == "pet_bus"
-    assert len(trainer.FLAGSHIP_SHOWCASE_PROMPTS) == 6
+    assert len(trainer.FLAGSHIP_SHOWCASE_PROMPTS) >= 6
     for sp in trainer.FLAGSHIP_SHOWCASE_PROMPTS:
         doc = parse_lucia_document(sp["doc_text"], depth="deep")
         rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))

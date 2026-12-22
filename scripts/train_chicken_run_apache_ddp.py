@@ -180,9 +180,55 @@ TARGET_APACHE_V11_POLISH_WEIGHTS: Dict[str, float] = {
     "apply_texture_qwen": 0.005,
 }
 
+# Core v2 Balanced Clean-Room Pretrain Mix (all v1 + all 17 Core v2 Wave A/B/C pools + optional Wave D text pools)
+# Auto-renormalized cleanly across whichever datasets exist in the cached bucket store.
+TARGET_CORE_V2_WEIGHTS: Dict[str, float] = {
+    # Real photography & general natural scenes (~42%)
+    "pxhere_cc0_v2": 0.110,
+    "sdxl_qwen_phase0": 0.055,
+    "sdxl_qwen_phase0_v2": 0.045,
+    "pd12m_modern_w2": 0.055,
+    "megalith_cc0_v2": 0.050,
+    "flux2_klein_stock_cc0_v2": 0.030,
+    "koala_stock_cc0_v2": 0.020,
+    "flickr2k_apache": 0.020,
+    "pd12m_highres": 0.015,
+    "wave7_apache_unseen_bases_v2": 0.020,
+    # Humans, portraits & hands/anatomy (~19%)
+    "qwen_deepfashion_fused": 0.065,
+    "qwen_synth_characters_fused": 0.045,
+    "omniedit_humans_w3": 0.045,
+    "apache_v11_hands_anatomy": 0.020,
+    "apache_v11_diverse_portraits": 0.015,
+    # Structural multi-object scenes (~12%)
+    "omniedit_general_v2": 0.045,
+    "omniedit_3d": 0.030,
+    "omniedit_w2": 0.030,
+    "apache_v11_stilllife": 0.015,
+    # Anime & 2D Western Cartoons (~14.5%)
+    "z_anime_distill8_v2": 0.040,
+    "z_anime_clear_v2": 0.040,
+    "z_cartoon_saturday_v2": 0.030,
+    "omniedit_style_cartoon_v2": 0.015,
+    "omniedit_style_anime_v2": 0.010,
+    "apache_v11_anime_storybook": 0.010,
+    # 3D renders, fine art & style diversity (~7%)
+    "arb_objaverse_cc0_v2": 0.028,
+    "infinigen_3d_v2": 0.014,
+    "wave7_style9_apache_v2": 0.018,
+    "cc0_museum_art_color_v2": 0.008,
+    "apply_texture_qwen": 0.005,
+    "relational_edit_v1_apache": 0.008,
+    "bw_lineart_apache_v2": 0.004,
+    # Wave D pure-Apache rendered typography / in-image text (auto-active if present!)
+    "z_text_scenes_v2": 0.045,
+    "synth_glyph_cards_v2": 0.015,
+}
+
 WEIGHT_PRESETS: Dict[str, Dict[str, float]] = {
     "base": TARGET_APACHE_WEIGHTS,
     "v11_polish": TARGET_APACHE_V11_POLISH_WEIGHTS,
+    "core_v2": TARGET_CORE_V2_WEIGHTS,
 }
 
 
@@ -667,11 +713,25 @@ def compute_weighted_highres_flow_loss(
 
 # --------------------------------------------------------------------------- Step Schedule & Modality Dropout
 
+FLAT_2D_NO_3D_SPINE_DATASETS: frozenset[str] = frozenset({"bw_lineart_apache_v2", "synth_glyph_cards_v2"})
+
+
 def build_step_schedule_weights(
     store: ApacheMmapBucketStore,
     weights_preset: str = "base",
+    *,
+    strict_coverage: bool = True,
 ) -> Tuple[List[Tuple[str, str]], List[float]]:
-    w_table = WEIGHT_PRESETS.get(str(weights_preset), TARGET_APACHE_WEIGHTS)
+    if str(weights_preset) not in WEIGHT_PRESETS:
+        raise ValueError(f"Unknown weights_preset={weights_preset!r}; expected one of {sorted(WEIGHT_PRESETS.keys())}")
+    w_table = WEIGHT_PRESETS[str(weights_preset)]
+    cached_sources = sorted({sname for (_bname, sname), idx_list in store.index_by_bucket_source.items() if idx_list})
+    unweighted = [s for s in cached_sources if float(w_table.get(s, 0.0)) <= 0.0]
+    if strict_coverage and unweighted:
+        raise RuntimeError(
+            f"Weight preset {weights_preset!r} assigns 0% weight to cached dataset(s): {unweighted}! "
+            f"Pass --weights-preset core_v2 (or add them to WEIGHT_PRESETS / --exclude-datasets)."
+        )
     pairs: List[Tuple[str, str]] = []
     weights: List[float] = []
     for sname, sw in w_table.items():
@@ -703,6 +763,7 @@ def prepare_chicken_microbatch_cpu(
     spec = raw["spec"]
     u_l0 = raw["u_l0"]
     u_l2 = raw["u_l2"]
+    cm_l0 = raw.get("cm_l0", raw["cm_l2"])
     cm_l2 = raw["cm_l2"]
     edit_bb = raw["edit_bbox"].clone()
     cond = raw["cond"].clone()
@@ -729,20 +790,26 @@ def prepare_chicken_microbatch_cpu(
     else:
         t_eng_end, t_sdoc_end = 0.45, 0.65
 
-    u_ins, looses, actives, facet_only = [], [], [], []
+    is_flat_2d_src = str(source_name) in FLAT_2D_NO_3D_SPINE_DATASETS
+    u_ins, cm_ins, looses, actives, facet_only, valid_spine = [], [], [], [], [], []
     for i in range(batch_size):
+        depth_std = float(u_l0[i, 0].std().item())
+        has_valid_3d = (not is_flat_2d_src) and (depth_std >= 0.06)
         r3d = rng.random()
-        if r3d < 0.10:
-            u_in, loose, act = u_l0[i], 0.0, 1.0
+        if not has_valid_3d:
+            u_in, cm_in, loose, act = u_l0[i], cm_l0[i], 0.0, 0.0
+        elif r3d < 0.10:
+            u_in, cm_in, loose, act = u_l0[i], cm_l0[i], 0.0, 1.0
         elif r3d < 0.30:
             sig = rng.uniform(2.0, 4.5)
             u_in = coarsen_undertone_to_soft_blob(u_l0[i], sigma=sig)
+            cm_in = cm_l0[i]
             loose = 0.25 + 0.30 * ((sig - 2.0) / 2.5)
             act = 1.0
         elif r3d < 0.60:
-            u_in, loose, act = u_l2[i], rng.uniform(0.60, 0.85), 1.0
+            u_in, cm_in, loose, act = u_l2[i], cm_l2[i], rng.uniform(0.60, 0.85), 1.0
         else:
-            u_in, loose, act = u_l0[i], 0.0, 0.0
+            u_in, cm_in, loose, act = u_l0[i], cm_l0[i], 0.0, 0.0
 
         rtxt = rng.random()
         if rtxt < 0.10:
@@ -767,9 +834,11 @@ def prepare_chicken_microbatch_cpu(
             f_only = rng.random() < 0.30
 
         u_ins.append(u_in)
+        cm_ins.append(cm_in)
         looses.append(loose)
         actives.append(act)
         facet_only.append(f_only)
+        valid_spine.append(has_valid_3d)
 
     out: Dict[str, Any] = {
         "spec": spec,
@@ -784,7 +853,9 @@ def prepare_chicken_microbatch_cpu(
         "facet_only": torch.tensor(facet_only, dtype=torch.bool),
         "u_in": torch.stack(u_ins, dim=0),
         "u_gt": u_l0,
+        "cm_in": torch.stack(cm_ins, dim=0),
         "cm_l2": cm_l2,
+        "valid_3d_spine": torch.tensor(valid_spine, dtype=torch.bool),
         "edit_bbox": edit_bb,
         "loose": torch.tensor(looses, dtype=torch.float32),
         "active": torch.tensor(actives, dtype=torch.float32),
@@ -811,7 +882,9 @@ def _move_microbatch_to_device(cpu_batch: Dict[str, Any], device: torch.device) 
         "facet_only": cpu_batch["facet_only"].to(device=device, non_blocking=True),
         "u_in": cpu_batch["u_in"].to(device=device, dtype=torch.float32, non_blocking=True),
         "u_gt": cpu_batch["u_gt"].to(device=device, dtype=torch.float32, non_blocking=True),
+        "cm_in": cpu_batch["cm_in"].to(device=device, dtype=torch.long, non_blocking=True),
         "cm_l2": cpu_batch["cm_l2"].to(device=device, dtype=torch.long, non_blocking=True),
+        "valid_3d_spine": cpu_batch["valid_3d_spine"].to(device=device, non_blocking=True),
         "edit_bbox": cpu_batch["edit_bbox"].to(device=device, dtype=torch.float32, non_blocking=True),
         "loose": cpu_batch["loose"].to(device=device, dtype=torch.float32, non_blocking=True),
         "active": cpu_batch["active"].to(device=device, dtype=torch.float32, non_blocking=True),
@@ -1168,6 +1241,24 @@ FLAGSHIP_SHOWCASE_PROMPTS: Tuple[Dict[str, str], ...] = (
             "check: upright crisp lighthouse tower on rugged cliff edge above natural breaking surf"
         ),
     },
+    {
+        "tag": "bakery_sign_text",
+        "label": "Rendered Text Signboard",
+        "prompt": (
+            "A warm sunlit street photograph of a cozy artisan corner bakery storefront with a deep forest-green "
+            "wooden signboard above the window displaying crisp hand-painted gold serif lettering that reads "
+            "\"SUNRISE BAKERY\", flower boxes under the glass, and fresh loaves visible inside."
+        ),
+        "doc_text": (
+            "see: cozy forest-green wooden bakery storefront with a clear gold-lettered sign reading \"SUNRISE BAKERY\" above glass display windows\n"
+            "form: crisp hand-painted gold serif typography centered cleanly on a dark green signboard, timber window frames, hanging flower boxes\n"
+            "place: eye-level street view centered on the storefront facade and signboard with cobblestone sidewalk below\n"
+            "light: warm morning sunlight grazing the wooden fascia and brass lettering with soft awning shadow\n"
+            "colour: deep forest green timber, burnished gold lettering, warm golden bread crusts, cream brick\n"
+            "mood: inviting, artisanal, crisp neighborhood charm\n"
+            "check: exact legible spelling \"SUNRISE BAKERY\" with clean straight letters and no garbled extra text"
+        ),
+    },
 )
 
 
@@ -1176,9 +1267,16 @@ def select_stratified_eval_rows(eval_rows: Sequence[Dict[str, Any]], k: int = 6)
     by_ds: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     for r in eval_rows:
         by_ds[str(r.get("dataset") or "unknown")].append(r)
-    # Deterministic priority order showing humans, general scenes, portraits, 3D/edits, and real photos
+    # Deterministic priority order showing anime, cartoon, 3D, text, real photos, and humans/fashion
     pref_order = [
+        "z_anime_distill8_v2",
+        "z_cartoon_saturday_v2",
+        "arb_objaverse_cc0_v2",
+        "z_text_scenes_v2",
+        "pxhere_cc0_v2",
         "qwen_deepfashion_fused",
+        "z_anime_clear_v2",
+        "infinigen_3d_v2",
         "qwen_synth_characters_fused",
         "sdxl_qwen_phase0",
         "omniedit_humans_w3",
@@ -1234,6 +1332,9 @@ def run_stage_visual_eval(
     device: torch.device,
     cfg_single: float = 5.0,
     cfg_dual: float = 5.0,
+    eval_method: str = "dpm2m",
+    eval_steps: int = 20,
+    eval_neg_check: bool = True,
 ) -> Dict[str, Any]:
     """Generate raw uncensored held-out val + zero-shot Pet Bus flagship showcase sheets (Rank 0 only)."""
     from diffusers import AutoencoderKLFlux2
@@ -1271,16 +1372,18 @@ def run_stage_visual_eval(
     lo = torch.quantile(flat, 0.02, dim=1, keepdim=True).unsqueeze(-1)
     hi = torch.quantile(flat, 0.98, dim=1, keepdim=True).unsqueeze(-1)
     d_norm = ((d_r - lo) / (hi - lo).clamp_min(1e-4)).clamp(0.0, 1.0)
-    u_l0_list, u_l2_list, cm_l2_list = [], [], []
+    u_l0_list, cm_l0_list, u_l2_list, cm_l2_list = [], [], [], []
     for bi in range(len(gt_pils)):
         bu0 = extract_undertone_from_real_image(d_norm[bi], out_h=lat_h, out_w=lat_w, patch_size=2)
         bu2, _ = fit_primitive_blobs_from_masks_and_depth(
             d_norm[bi].cpu(), None, out_h=lat_h, out_w=lat_w, patch_size=2, max_instances=MAX_CLUSTERS, shape_policy="random", seed=900 + bi
         )
         u_l0_list.append(bu0.undertone.float())
+        cm_l0_list.append(bu0.token_cluster_map.clamp(0, MAX_CLUSTERS).long())
         u_l2_list.append(bu2.undertone.float())
         cm_l2_list.append(bu2.token_cluster_map.clamp(0, MAX_CLUSTERS).long())
     u_l0 = torch.stack(u_l0_list, dim=0).to(device)
+    cm_l0 = torch.stack(cm_l0_list, dim=0).to(device)
     u_l2 = torch.stack(u_l2_list, dim=0).to(device)
     cm_l2 = torch.stack(cm_l2_list, dim=0).to(device)
     del da_mod, da_proc
@@ -1358,6 +1461,16 @@ def run_stage_visual_eval(
         [p["prompt"] for p in FLAGSHIP_SHOWCASE_PROMPTS],
         [p["doc_text"] for p in FLAGSHIP_SHOWCASE_PROMPTS],
     )
+    neg_cond_1, neg_cmask_1 = None, None
+    if eval_neg_check:
+        enc_n = tok(
+            ["photorealistic photograph, dark muted shadows, gloomy monochrome"],
+            padding=True, truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt",
+        )
+        ids_n, am_n = enc_n["input_ids"].to(device), enc_n["attention_mask"].to(device)
+        with torch.autocast("cuda", enabled=False):
+            neg_cond_1 = lm(input_ids=ids_n, attention_mask=am_n, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16)
+        neg_cmask_1 = am_n.bool()
 
     del lm, bm, inner, tok
     gc.collect()
@@ -1369,43 +1482,74 @@ def run_stage_visual_eval(
         sh_sc_enc = dit.scene_encoder(sh_se, sh_sr, sh_sf, sh_sp, sh_sv)
 
     sh = float(spec_sq.flow_shift)
-    lat_bare = sample_chicken_ode(dit, cond_p, cmask_p, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=7100)
+    m_ev = str(eval_method)
+    st_ev = int(eval_steps)
+    lat_bare = sample_chicken_ode(
+        dit, cond_p, cmask_p, uncond_e, uncond_m,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh,
+        method=m_ev, steps=st_ev, seed=7100,
+    )
     lat_sdoc_only = sample_chicken_ode(
         dit,
         uncond_e.expand(N_ev, -1, -1), uncond_m.expand(N_ev, -1),
         uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh,
+        method=m_ev, steps=st_ev, seed=7100,
     )
     lat_sdoc = sample_chicken_ode(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh,
+        method=m_ev, steps=st_ev, seed=7100,
     )
     lat_l2 = sample_chicken_ode(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, undertone=u_l2, cluster_map=cm_l2, looseness=0.72, imprint3d_scale=1.0, cfg=float(cfg_dual), shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, undertone=u_l2, cluster_map=cm_l2, looseness=0.72, imprint3d_scale=1.0,
+        cfg=float(cfg_dual), shift=sh, method=m_ev, steps=st_ev, seed=7100,
     )
     lat_l0 = sample_chicken_ode(
         dit, cond_p, cmask_p, uncond_e, uncond_m,
         scene_cond=sc_enc.scene_tokens, scene_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, undertone=u_l0, cluster_map=cm_l2, looseness=0.0, imprint3d_scale=1.0, cfg=float(cfg_dual), shift=sh, seed=7100,
+        lat_h=lat_h, lat_w=lat_w, undertone=u_l0, cluster_map=cm_l0, looseness=0.0, imprint3d_scale=1.0,
+        cfg=float(cfg_dual), shift=sh, method=m_ev, steps=st_ev, seed=7100,
     )
 
-    # Zero-Shot Flagship Showcase (led by Phil's signature Pet Bus!) — Plain English vs Eng+SceneDoc x 2 seeds
-    sh_bare_a = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=9100)
-    sh_bare_b = sample_chicken_ode(dit, sh_cond, sh_cmask, uncond_e, uncond_m, lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh, seed=9200)
+    # Zero-Shot Flagship Showcase (led by Phil's signature Pet Bus + Rendered Text Signboard!)
+    sh_bare_a = sample_chicken_ode(
+        dit, sh_cond, sh_cmask, uncond_e, uncond_m,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh,
+        method=m_ev, steps=st_ev, seed=9100,
+    )
+    sh_bare_b = sample_chicken_ode(
+        dit, sh_cond, sh_cmask, uncond_e, uncond_m,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh,
+        method=m_ev, steps=st_ev, seed=9200,
+    )
     sh_sdoc_a = sample_chicken_ode(
         dit, sh_cond, sh_cmask, uncond_e, uncond_m,
         scene_cond=sh_sc_enc.scene_tokens, scene_mask=sh_sc_enc.scene_mask, scene_global=sh_sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh, seed=9100,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh,
+        method=m_ev, steps=st_ev, seed=9100,
     )
     sh_sdoc_b = sample_chicken_ode(
         dit, sh_cond, sh_cmask, uncond_e, uncond_m,
         scene_cond=sh_sc_enc.scene_tokens, scene_mask=sh_sc_enc.scene_mask, scene_global=sh_sc_enc.scene_global,
-        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh, seed=9200,
+        lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_dual), shift=sh,
+        method=m_ev, steps=st_ev, seed=9200,
     )
+
+    neg_delta_l1: Optional[float] = None
+    if eval_neg_check and neg_cond_1 is not None and neg_cmask_1 is not None:
+        sh_neg_0 = sample_chicken_ode(
+            dit, sh_cond[:1], sh_cmask[:1], uncond_e, uncond_m,
+            lat_h=lat_h, lat_w=lat_w, imprint3d_scale=0.0, cfg=float(cfg_single), shift=sh,
+            method=m_ev, steps=st_ev, seed=9100,
+            neg_cond=neg_cond_1, neg_valid_mask=neg_cmask_1,
+            neg_scale=2.0, guidance_mode="apg", apg_neg_eta=0.5,
+        )
+        neg_delta_l1 = float((sh_neg_0[0] - sh_bare_a[0]).abs().mean().item())
 
     # Decode via FLUX.2 VAE fp32 + measure Blind RGB 3D Spine on real GT latents!
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval()
@@ -1469,7 +1613,7 @@ def run_stage_visual_eval(
         ])
     sheet = _make_contact_sheet(
         grid_rows,
-        title=f"chicken-run-apache ({stage}px | Pure Apache-2.0/MIT/CC0 | Stratified Held-Out Val Raw)",
+        title=f"chicken-run-apache ({stage}px | {m_ev}@{st_ev} | Stratified Held-Out Val Raw)",
         tile_size=min(320, max(224, W)),
     )
     sheet_path = out_dir / f"sheet_eval_{stage}px_raw.png"
@@ -1486,7 +1630,7 @@ def run_stage_visual_eval(
         ])
     showcase_sheet = _make_contact_sheet(
         sh_rows,
-        title=f"chicken-run-apache ({stage}px | Zero-Shot Flagship Showcase — Pet Bus & Clean Anatomy)",
+        title=f"chicken-run-apache ({stage}px | {m_ev}@{st_ev} | Zero-Shot Flagship Showcase)",
         tile_size=min(384, max(256, W)),
     )
     showcase_path = out_dir / f"sheet_showcase_{stage}px_zeroshot.png"
@@ -1500,12 +1644,15 @@ def run_stage_visual_eval(
     rec = {
         "stage": stage,
         "eval_count": N_ev,
+        "eval_method": m_ev,
+        "eval_steps": st_ev,
         "sheet_path": str(sheet_path),
         "showcase_sheet_path": str(showcase_path),
         "blind_3d_spine_r_raw": round(r_raw, 4),
         "blind_3d_spine_r_detrend": round(r_detrend, 4),
         "sharpness_sdoc": round(sharp_sdoc, 5),
         "sharpness_gt": round(sharp_gt, 5),
+        "neg_prompt_latent_l1": (round(neg_delta_l1, 5) if neg_delta_l1 is not None else None),
         "eval_sample_ids": [r["sample_id"] for r in eval_pick],
         "eval_datasets": [r["dataset"] for r in eval_pick],
     }
@@ -1514,6 +1661,20 @@ def run_stage_visual_eval(
 
 
 # --------------------------------------------------------------------------- Main Training Entrypoint
+
+def should_apply_patch_mask(
+    step: int,
+    total_steps: int,
+    patch_mask_ratio: float,
+    patch_mask_end_frac: float = 0.70,
+) -> bool:
+    """Return True if spatial patch masking is active at `step` (strictly disabled in final polish window)."""
+    if float(patch_mask_ratio) <= 0.0 or int(total_steps) <= 0:
+        return False
+    frac = max(0.0, min(1.0, float(patch_mask_end_frac)))
+    cutoff = int(round(float(total_steps) * frac))
+    return int(step) < cutoff
+
 
 def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.device) -> int:
     if device.type == "cuda":
@@ -1530,6 +1691,10 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     x0_w = float(args.x0_weight if args.x0_weight is not None else sdef["x0_w"])
     grad_w = float(args.grad_weight if args.grad_weight is not None else sdef["grad_w"])
     save_every = int(args.save_every if args.save_every is not None else sdef["save_every"])
+    eval_method = str(getattr(args, "eval_method", "dpm2m") or "dpm2m").lower().strip()
+    eval_steps = int(getattr(args, "eval_steps", 0) or 0)
+    if eval_steps <= 0:
+        eval_steps = 20 if eval_method == "dpm2m" else 28
 
     cache_root = Path(args.cache_dir)
     out_dir = Path(args.out_dir)
@@ -1542,12 +1707,13 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     man_dir = cache_root / "manifests"
     if rank == 0:
         msum = stage_apache_base_manifest(
-            volume_dir=Path(args.volume_dir),
+            volume_dir=str(args.volume_dir),
             out_dir=man_dir,
             stage=stage,
             allow_cc_by=bool(args.allow_cc_by),
             exclude_datasets=excl_ds,
             dataset_repo=args.extraction_repo,
+            prefix=str(args.extraction_prefixes),
             include_partial_chunks=bool(args.include_partial_chunks),
             hf_token=tok_hf or None,
             seed=args.seed,
@@ -1583,6 +1749,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 device=device,
                 cfg_single=float(args.eval_cfg_single),
                 cfg_dual=float(args.eval_cfg_dual),
+                eval_method=eval_method,
+                eval_steps=eval_steps,
             )
             print(f"[EVAL STAGE {stage} DONE] {json.dumps(eval_rec)}", flush=True)
             export_dir = out_dir / f"hf_export_{upload_stage_dir}"
@@ -1651,6 +1819,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         device=device,
         latent_stats_path=Path(args.latent_stats_json) if args.latent_stats_json else None,
         seed=args.seed,
+        max_rows_per_part=int(args.max_rows_per_part),
     )
 
     # 3. Build clean-room UnifiedFlowDiT v2 (100% live whole piece!)
@@ -1721,7 +1890,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
             f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
             f"  steps={steps} ({steps * eff_batch:,} views) | lr={lr:.1e} (muon {lr*args.muon_lr_ratio:.1e})\n"
             f"  grad_ckpt={bool(args.grad_checkpointing)} (every={int(args.grad_ckpt_every)}) | grad_sync={args.grad_sync_mode}/{args.grad_sync_dtype} | compile={bool(args.compile)} | fp8={args.fp8_interior} ({fp8_count})\n"
-            f"  t_sampling={args.t_sampling} | patch_mask={float(args.patch_mask_ratio):.2f} (unmasked_p={float(args.patch_mask_unmasked_prob):.2f}) | prefetch={not args.no_prefetch}\n"
+            f"  t_sampling={args.t_sampling} | patch_mask={float(args.patch_mask_ratio):.2f} (unmasked_p={float(args.patch_mask_unmasked_prob):.2f}, end_frac={float(args.patch_mask_end_frac):.2f}) | prefetch={not args.no_prefetch}\n"
             f"  x0_w={x0_w} | grad_w={grad_w} | edit_boost={args.edit_boost}\n"
             f"  param_groups={p_stats}\n"
             f"  buckets={store.bucket_totals}",
@@ -1731,7 +1900,10 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     # Step-1 balanced w_3d on rank 0 & broadcast (runs eager BEFORE optional torch.compile to avoid extra shape compile)
     w_3d_t = torch.tensor([0.08], device=device, dtype=torch.float32)
     if rank == 0:
-        p_src, p_bkt = sched_pairs[0]
+        p_src, p_bkt = next(
+            ((s, b) for s, b in sched_pairs if s not in FLAT_2D_NO_3D_SPINE_DATASETS),
+            sched_pairs[0],
+        )
         pb = prepare_chicken_microbatch(
             store, p_src, p_bkt, min(4, micro_batch), random.Random(77), device,
             modality_curriculum=args.modality_curriculum,
@@ -1770,6 +1942,7 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
     t_sampling = str(args.t_sampling).lower().strip()
     patch_mask_ratio = max(0.0, min(0.75, float(args.patch_mask_ratio)))
     patch_unmasked_prob = max(0.0, min(1.0, float(args.patch_mask_unmasked_prob)))
+    patch_mask_end_frac = max(0.0, min(1.0, float(args.patch_mask_end_frac)))
 
     # Pre-build deterministic (src, bucket) schedule across all ranks so all GPUs run identical shapes
     micro_plan: List[Tuple[str, str]] = []
@@ -1825,8 +1998,9 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 sp_w = build_edit_spatial_weight_map(batch["edit_bbox"], gh, gw, boost=float(args.edit_boost))
 
                 # Rank-synchronized optional spatial patch masking (MicroDiT / MaskDiT ramp for 768/1024px)
+                # Strictly disabled for the final (1 - patch_mask_end_frac) unmasked full-grid polish window!
                 token_indices: Optional[torch.Tensor] = None
-                if patch_mask_ratio > 0.0:
+                if should_apply_patch_mask(step, steps, patch_mask_ratio, patch_mask_end_frac):
                     rng_m = random.Random(args.seed * 997 + step * 31 + ga)
                     if rng_m.random() >= patch_unmasked_prob:
                         full_n = int(gh * gw)
@@ -1844,6 +2018,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                     else 1.0
                 )
 
+                v_mask = batch["valid_3d_spine"]
+                has_any_valid_3d = bool(v_mask.any().item())
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
                     sc_enc = dit.scene_encoder(
                         batch["sec_embs"],
@@ -1864,9 +2040,9 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                         imprint3d_undertone=batch["u_in"],
                         imprint3d_looseness=batch["loose"],
                         imprint3d_active_mask=batch["active"],
-                        imprint3d_token_cluster_map=batch["cm_l2"],
+                        imprint3d_token_cluster_map=batch["cm_in"],
                         scene_blob_coop_scale=1.0,
-                        return_imprint3d_pred=(token_indices is None),
+                        return_imprint3d_pred=((token_indices is None) and has_any_valid_3d),
                         return_imprint3d_writes=False,
                         token_indices=token_indices,
                     )
@@ -1876,8 +2052,12 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                     spatial_weight=sp_w, channels=32, patch_size=2,
                     x0_weight=x0_w, grad_weight=grad_w,
                 )
-                if pred_3d is not None:
-                    l3_dict = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])
+                if pred_3d is not None and has_any_valid_3d:
+                    if bool(v_mask.all().item()):
+                        l3_dict = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])
+                    else:
+                        pred_3d_valid = {k: v[v_mask] for k, v in pred_3d.items()}
+                        l3_dict = compute_subpredictor_3d_loss(pred_3d_valid, batch["u_gt"][v_mask])
                     l3_val = l3_dict["loss_3d"]
                     loss_micro = (l_flow + w_3d * l3_val) / float(grad_accum)
                 else:
@@ -1996,6 +2176,11 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
         "t_sampling": t_sampling,
         "patch_mask_ratio": patch_mask_ratio,
         "patch_mask_unmasked_prob": patch_unmasked_prob,
+        "patch_mask_end_frac": patch_mask_end_frac,
+        "extraction_prefixes": str(args.extraction_prefixes),
+        "max_rows_per_part": int(args.max_rows_per_part),
+        "eval_method": eval_method,
+        "eval_steps": eval_steps,
         "wall_sec": round(wall_s, 1),
         "sec_per_step": round(wall_s / max(1, steps), 3),
         "w_3d": round(w_3d, 4),
@@ -2067,6 +2252,8 @@ def run_training(args: argparse.Namespace, rank: int, world: int, device: torch.
                 device=device,
                 cfg_single=float(args.eval_cfg_single),
                 cfg_dual=float(args.eval_cfg_dual),
+                eval_method=eval_method,
+                eval_steps=eval_steps,
             )
             print(f"[EVAL STAGE {stage} ({upload_stage_dir}) DONE] {json.dumps(eval_rec)}", flush=True)
 
@@ -2134,18 +2321,26 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--arch", default="706m", choices=sorted(ARCH_PRESETS.keys()))
     ap.add_argument("--stage", default="256", choices=sorted(STAGE_DEFAULTS.keys()))
-    ap.add_argument("--volume-dir", default=DEFAULT_VOLUME_DIR)
+    ap.add_argument("--volume-dir", default=DEFAULT_VOLUME_DIR, help="Comma-separated volume dirs (e.g. v1,v2)")
     ap.add_argument("--extraction-repo", default="AbstractPhil/qwen-thinking-images")
+    ap.add_argument(
+        "--extraction-prefixes",
+        default="extractions/commercial_highres_v1/,extractions/commercial_highres_v2/",
+        help="Comma-separated HF extraction prefixes joined against volume Parquets",
+    )
     ap.add_argument("--cache-dir", default="/content/chicken_run_cache")
+    ap.add_argument("--max-rows-per-part", type=int, default=4096, help="Max cached rows per rank chunk file (bounds host RAM & disk peak at 1024px)")
     ap.add_argument("--out-dir", default="/content/chicken_run_out")
     ap.add_argument("--latent-stats-json", default="")
     ap.add_argument("--resume-ckpt", default="", help="Local path or hf_repo::subpath safetensors to continue from")
     ap.add_argument("--hf-upload-repo", default=DEFAULT_HF_REPO)
     ap.add_argument("--upload-stage-tag", default="", help="Optional HF stages/<tag>/ folder (e.g. stage_768px_v11) so v1.0 stays archived")
-    ap.add_argument("--weights-preset", default="base", choices=sorted(WEIGHT_PRESETS.keys()), help="Domain sampling weight preset ('base' or 'v11_polish')")
-    ap.add_argument("--modality-curriculum", default="base", choices=["base", "v11_polish"], help="Text/SceneDoc dropout schedule ('v11_polish' boosts SceneDoc ONLY 20->30% + scene_scale jitter)")
+    ap.add_argument("--weights-preset", default="base", choices=sorted(WEIGHT_PRESETS.keys()), help="Domain sampling weight preset ('base', 'v11_polish', or 'core_v2')")
+    ap.add_argument("--modality-curriculum", default="base", choices=["base", "v11_polish"], help="Text/SceneDoc dropout schedule ('v11_polish' boosts SceneDoc ONLY 20->30%% + scene_scale jitter)")
     ap.add_argument("--eval-cfg-single", type=float, default=5.0, help="CFG for single-modality eval (Plain English Bare & SceneDoc ONLY)")
     ap.add_argument("--eval-cfg-dual", type=float, default=5.0, help="CFG for Dual Eng+SceneDoc eval (use ~3.8 in v11_polish to avoid double-CFG contrast frying)")
+    ap.add_argument("--eval-method", default="dpm2m", choices=["dpm2m", "midpoint", "euler", "heun"], help="ODE sampler for end-of-stage visual eval ('dpm2m' is ~5.6x faster than midpoint at 1024px)")
+    ap.add_argument("--eval-steps", type=int, default=0, help="ODE steps for end-of-stage eval (0=auto: 20 for dpm2m, 28 otherwise)")
     ap.add_argument("--allow-cc-by", action="store_true", help="Include CC-BY slices (ONLY for Tier-2 finetune, OFF for pure Apache base!)")
     ap.add_argument(
         "--exclude-datasets",
@@ -2177,6 +2372,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--t-sampling", default="uniform", choices=["uniform", "logit_normal"], help="Timestep u sampling distribution before resolution shift")
     ap.add_argument("--patch-mask-ratio", type=float, default=0.0, help="Optional MicroDiT/MaskDiT spatial patch drop ratio (e.g. 0.30 for 1024px ramp)")
     ap.add_argument("--patch-mask-unmasked-prob", type=float, default=0.30, help="Fraction of microbatches kept unmasked for 2D grad + blind 3D spine supervision")
+    ap.add_argument("--patch-mask-end-frac", type=float, default=0.70, help="Fraction of total steps where patch masking stops so final (1-frac) runs 0%% unmasked full-grid polish")
     ap.add_argument("--no-prefetch", action="store_true", help="Disable background CPU microbatch prefetcher")
     ap.add_argument("--no-phema", action="store_true")
     ap.add_argument("--eval-only", action="store_true", help="Skip caching & training; run raw visual eval + HF export on --resume-ckpt")

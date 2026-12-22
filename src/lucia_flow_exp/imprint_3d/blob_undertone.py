@@ -89,12 +89,15 @@ def _resize_2d(x: torch.Tensor, h: int, w: int, mode: str = "area") -> torch.Ten
 
 
 def _spatial_depth_gradients(depth_inv: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Centered finite-difference depth gradients (captures 3D silhouette & occlusion edges)."""
+    """Resolution-invariant centered finite-difference depth gradients (normalized to 64x64 grid)."""
+    H, W = int(depth_inv.shape[-2]), int(depth_inv.shape[-1])
+    res_scale = math.sqrt(float(max(H * W, 1))) / 64.0
     gx = torch.zeros_like(depth_inv)
     gy = torch.zeros_like(depth_inv)
     gx[:, 1:-1] = 0.5 * (depth_inv[:, 2:] - depth_inv[:, :-2])
     gy[1:-1, :] = 0.5 * (depth_inv[2:, :] - depth_inv[:-2, :])
-    return (gx * 4.0).clamp(-1.0, 1.0), (gy * 4.0).clamp(-1.0, 1.0)
+    gain = 4.0 * res_scale
+    return (gx * gain).clamp(-1.0, 1.0), (gy * gain).clamp(-1.0, 1.0)
 
 
 @torch.no_grad()
@@ -232,10 +235,14 @@ def undertone_from_scene_snap(
 ) -> BlobUndertoneBundle:
     """Build the 16-channel undertone bundle directly from a runtime `Scene3DSnap`."""
     luma = 0.299 * snap.clay_rgb[..., 0] + 0.587 * snap.clay_rgb[..., 1] + 0.114 * snap.clay_rgb[..., 2]
+    cam_origin = torch.tensor(snap.spec.cam_pos, device=snap.world_pos.device, dtype=torch.float32).view(1, 1, 3)
+    pos_cam = (snap.world_pos.float() - cam_origin) @ snap.rot_cam_to_world.to(
+        device=snap.world_pos.device, dtype=torch.float32
+    )
     return build_deterministic_3d_undertone(
         depth_inv=snap.depth_inv,
         normals_cam=snap.normals_cam,
-        world_pos=snap.world_pos,
+        world_pos=pos_cam,
         object_id=snap.object_id,
         fg_mask=snap.fg_mask,
         surface_mask=snap.surface_mask,

@@ -269,13 +269,25 @@ def mask_undertone_channels(
     return out
 
 
-def coarsen_undertone_to_soft_blob(undertone: torch.Tensor, sigma: float = 3.0) -> torch.Tensor:
-    """Convert a Level-0 exact 16-ch undertone into a Level-1 soft blurred blob envelope."""
+def coarsen_undertone_to_soft_blob(
+    undertone: torch.Tensor,
+    sigma: float = 3.0,
+    *,
+    scale_to_resolution: bool = True,
+) -> torch.Tensor:
+    """Convert a Level-0 exact 16-ch undertone into a Level-1 soft blurred blob envelope.
+
+    Never mutates the caller's input tensor (fixes silent in-place `u_gt` corruption when `ndim == 3`),
+    and scales blur `sigma` proportionally to `sqrt(H*W) / 64.0` so soft-blob coarsening is invariant
+    from `256px` (`32x32`) through `1024px` (`128x128`).
+    """
     single = undertone.ndim == 3
-    u = undertone.unsqueeze(0).float() if single else undertone.float().clone()
-    k = max(3, int(round(sigma * 3.0)) * 2 + 1)
+    u = (undertone.unsqueeze(0) if single else undertone).float().clone()
+    H, W = int(u.shape[-2]), int(u.shape[-1])
+    eff_sigma = float(sigma) * (math.sqrt(float(max(H * W, 1))) / 64.0) if scale_to_resolution else float(sigma)
+    k = max(3, int(round(eff_sigma * 3.0)) * 2 + 1)
     coords = torch.arange(k, device=u.device, dtype=torch.float32) - (k - 1) / 2.0
-    g1d = torch.exp(-0.5 * (coords / max(float(sigma), 1e-4)) ** 2)
+    g1d = torch.exp(-0.5 * (coords / max(eff_sigma, 1e-4)) ** 2)
     g1d = g1d / g1d.sum()
     g2d = (g1d[:, None] * g1d[None, :])[None, None]  # [1, 1, k, k]
 
