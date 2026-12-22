@@ -304,6 +304,7 @@ def publish_synth_edit(
     max_shard_mb: int = 240,
     max_rows_per_split: int = 0,
     synthetic_bases_only: bool = False,
+    skip_metadata: bool = False,
     dry_run: bool = False,
     force_upload: bool = False,
 ) -> Dict[str, Any]:
@@ -475,29 +476,27 @@ def publish_synth_edit(
             needed_files_by_repo[rec["_src_repo"]].add(rec["_src_rel"])
             needed_files_by_repo[rec["_dst_repo"]].add(rec["_dst_rel"])
 
-    # Download unique WebP images across needed repos once
+    # Download ONLY exact unique clean WebP images needed for active splits (skips 13k+ quarantined Wave 7 WebPs!)
+    from concurrent.futures import ThreadPoolExecutor
     repo_dirs: Dict[str, Path] = {}
     for r_id, rel_set in needed_files_by_repo.items():
         r_slug = r_id.replace("/", "__")
         r_local = prep_dir / r_slug
         r_local.mkdir(parents=True, exist_ok=True)
-        missing = [rel for rel in rel_set if not (r_local / rel).is_file()]
+        missing = sorted(rel for rel in rel_set if not (r_local / rel).is_file())
         if missing:
-            print(f"[SynthEdit] Downloading {len(missing):,} unique WebPs from {r_id} -> {r_local} ...")
+            print(f"[SynthEdit] Downloading {len(missing):,} exact clean WebPs from {r_id} -> {r_local} ...", flush=True)
             t0 = time.monotonic()
-            if max_rows_per_split > 0 and len(missing) <= 500:
-                for rel in missing:
-                    hf_hub_download(r_id, rel, repo_type="dataset", local_dir=str(r_local), token=tok or None)
-            else:
-                snapshot_download(
-                    repo_id=r_id,
-                    repo_type="dataset",
-                    local_dir=str(r_local),
-                    allow_patterns=["extractions/relational_edit_v1/*/images/*.webp"],
-                    max_workers=32,
-                    token=tok or None,
-                )
-            print(f"[SynthEdit] Synced {r_id} in {time.monotonic() - t0:.1f}s")
+            done_c = 0
+            def _dl_one(rel: str) -> None:
+                hf_hub_download(r_id, rel, repo_type="dataset", local_dir=str(r_local), token=tok or None)
+            with ThreadPoolExecutor(max_workers=48) as ex:
+                for _ in ex.map(_dl_one, missing):
+                    done_c += 1
+                    if done_c % 1000 == 0 or done_c == len(missing):
+                        dt = max(time.monotonic() - t0, 1e-3)
+                        print(f"  [DL {r_id}] {done_c:,}/{len(missing):,} ({done_c/dt:.1f} img/s)", flush=True)
+            print(f"[SynthEdit] Synced {len(missing):,} clean WebPs from {r_id} in {time.monotonic() - t0:.1f}s", flush=True)
         repo_dirs[r_id] = r_local
 
     if not dry_run:
@@ -620,7 +619,33 @@ def publish_synth_edit(
     )
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
 
-    if not dry_run:
+    if not dry_run and not skip_metadata:
+        # Include any already-published splits not in active_splits so README & manifest reflect the full repo!
+        if only_splits:
+            all_remote = list(api.list_repo_files(target_repo, repo_type="dataset"))
+            for sp in ATOMIC_SPLITS:
+                if sp in atomic_counts:
+                    continue
+                rem_pqs = sorted(f for f in all_remote if f.startswith(f"data/{sp}/") and f.endswith(".parquet"))
+                if rem_pqs:
+                    atomic_counts[sp] = len(atomic_by_split.get(sp, []))
+                    atomic_shards[sp] = rem_pqs
+            manifest["total_atomic_rows"] = sum(atomic_counts.values())
+            manifest["atomic_counts_by_split"] = atomic_counts
+            (out_dir / "SYNTH_EDIT_MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            readme = _render_synth_edit_readme(
+                atomic_counts=atomic_counts,
+                atomic_shards=atomic_shards,
+                graph_counts=graph_counts,
+                total_atomic_rows=sum(atomic_counts.values()),
+                total_directed_rows=len(clean_all_directed),
+                total_scenes=len(scene_list),
+                quarantined_refused=quarantined_refused,
+                base_origin_breakdown=dict(base_origin_breakdown),
+                prep_sha=prep_sha,
+            )
+            (out_dir / "README.md").write_text(readme, encoding="utf-8")
+
         meta_ops = [
             CommitOperationAdd(path_in_repo="graph/all_directed_pairs.parquet", path_or_fileobj=str(graph_dir / "all_directed_pairs.parquet")),
             CommitOperationAdd(path_in_repo="graph/cross_facet_camera.parquet", path_or_fileobj=str(graph_dir / "cross_facet_camera.parquet")),
@@ -653,6 +678,7 @@ def main() -> int:
     ap.add_argument("--max-shard-mb", type=int, default=240)
     ap.add_argument("--max-rows-per-split", type=int, default=0, help="Non-zero for smoke tests.")
     ap.add_argument("--synthetic-bases-only", action="store_true")
+    ap.add_argument("--skip-metadata", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force-upload", action="store_true")
     args = ap.parse_args()
@@ -665,6 +691,7 @@ def main() -> int:
         max_shard_mb=args.max_shard_mb,
         max_rows_per_split=args.max_rows_per_split,
         synthetic_bases_only=args.synthetic_bases_only,
+        skip_metadata=args.skip_metadata,
         dry_run=args.dry_run,
         force_upload=args.force_upload,
     )
