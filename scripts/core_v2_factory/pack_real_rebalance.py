@@ -171,7 +171,7 @@ def pxhere_passes_anti_ai_meta(meta: Dict[str, Any], *, max_upload_year: int = 2
     if not isinstance(exif, dict):
         return False
     cam = str(exif.get("camera_model") or exif.get("camera") or "").strip()
-    if len(cam) < 2 or cam.lower() in ("unknown", "none", "n/a", "null"):
+    if len(cam) < 2 or "unknown" in cam.lower() or cam.lower() in ("none", "n/a", "null"):
         return False
     return True
 
@@ -942,11 +942,12 @@ def pack_pxhere_cc0_v3(
 
     # Disjoint untouched strides: v2 used strides 0 and 4 mod 8.
     # Batch 1 uses strides 1, 2, 3, 5 (interleaved); Batch 2 uses strides 6, 7.
+    # PxHere tars are ordered reverse-chronologically (000002..000074 are 2024..2019; 000075..001100 are <=2018).
     if batch == 1:
-        tars = [ti for ti in range(1101) if (ti % 8) in (1, 2, 3, 5)]
+        tars = [ti for ti in range(75, 1101) if (ti % 8) in (1, 2, 3, 5)]
     else:
-        tars = [ti for ti in range(1101) if (ti % 8) in (6, 7)]
-    per_tar_cap = max(80, (new_quota // max(1, min(len(tars), 120))) + 40)
+        tars = [ti for ti in range(75, 1101) if (ti % 8) in (6, 7)]
+    per_tar_cap = max(140, (new_quota // max(1, min(len(tars), 100))) + 40)
     tars_done = 0
 
     for ti in tars:
@@ -973,8 +974,7 @@ def pack_pxhere_cc0_v3(
                     elif low.endswith((".jpg", ".jpeg", ".png", ".webp")):
                         img_members.append(m)
 
-                step = max(1, len(img_members) // max(1, per_tar_cap * 3))
-                for m in img_members[::step]:
+                for m in img_members:
                     if wr.new_rows >= new_quota or taken >= per_tar_cap:
                         break
                     stem = Path(m.name).stem

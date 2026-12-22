@@ -537,107 +537,117 @@ def publish_single_split(
             skipped_remote += 1
             continue
 
-        tbl = pq.read_table(pq_p)
-        schema_names = set(tbl.schema.names)
+        pf = pq.ParquetFile(pq_p)
+        schema_names = set(pf.schema.names)
         is_pair_pq = ("src_sample_id" in schema_names and "src_image_webp" in schema_names)
-        raw_rows: List[Dict[str, Any]] = []
-        for r in tbl.to_pylist():
-            if is_pair_pq:
-                pid = str(r.get("pair_id") or "")
-                base_meta = {
-                    "split": str(r.get("split") or "train"),
-                    "source": str(r.get("source") or split_name),
-                    "source_url": str(r.get("source_url") or ""),
-                    "dhash64": str(r.get("dhash64") or ""),
-                    "gap_bucket": str(r.get("gap_bucket") or ""),
-                    "helper_caption": str(r.get("instruction") or ""),
-                }
-                raw_rows.append({
-                    **base_meta,
-                    "sample_id": str(r.get("src_sample_id") or ""),
-                    "source_id": f"{pid}-src" if pid else str(r.get("source_id") or ""),
-                    "image_webp": r.get("src_image_webp"),
-                    "width": int(r.get("src_width") or r.get("width") or 1024),
-                    "height": int(r.get("src_height") or r.get("height") or 1024),
-                })
-                raw_rows.append({
-                    **base_meta,
-                    "sample_id": str(r.get("dst_sample_id") or ""),
-                    "source_id": f"{pid}-dst" if pid else str(r.get("source_id") or ""),
-                    "image_webp": r.get("dst_image_webp"),
-                    "width": int(r.get("dst_width") or r.get("width") or 1024),
-                    "height": int(r.get("dst_height") or r.get("height") or 1024),
-                })
-            else:
-                raw_rows.append(r)
-        del tbl
-
-        part_batches: List[List[Dict[str, Any]]] = []
+        part_idx = 0
         cur: List[Dict[str, Any]] = []
         cur_b = 0
-        for r in raw_rows:
-            sid = str(r.get("sample_id") or "")
-            cap_rec = caps.get(sid)
-            if cap_rec is None:
-                if not allow_uncaptioned:
-                    skipped_uncap += 1
-                    continue
-                cap_rec = {
-                    "prompt": str(r.get("helper_caption") or ""),
-                    "caption": str(r.get("helper_caption") or ""),
-                    "scenedoc": "",
-                    "wd_tags": "",
-                    "pass1_qwen_text": "",
-                    "caption_model": "pending_lucia_9b",
-                }
-            webp_b = r.get("image_webp")
-            if not webp_b:
-                continue
-            w = int(r.get("width") or 1024)
-            h = int(r.get("height") or 1024)
-            rec = {
-                "sample_id": sid,
-                "image": {"bytes": bytes(webp_b), "path": f"{sid}.webp"},
-                "split_name": split_name,
-                "domain_group": spec["domain_group"],
-                "split_partition": str(r.get("split") or "train"),
-                "upstream_repo": spec["upstream_repo"],
-                "source": str(r.get("source") or split_name),
-                "source_id": str(r.get("source_id") or ""),
-                "source_url": str(r.get("source_url") or ""),
-                "license": spec["license"],
-                "license_tier": spec["license_tier"],
-                "prompt": cap_rec["prompt"],
-                "caption": cap_rec["caption"],
-                "scenedoc": cap_rec["scenedoc"],
-                "wd_tags": cap_rec["wd_tags"],
-                "pass1_qwen_text": cap_rec["pass1_qwen_text"],
-                "caption_model": cap_rec["caption_model"],
-                "width": w,
-                "height": h,
-                "aspect_bucket": _aspect_bucket_label(w, h),
-                "dhash64": str(r.get("dhash64") or ""),
-                "gap_bucket": str(r.get("gap_bucket") or ""),
-            }
-            cur.append(rec)
-            cur_b += len(webp_b) + 1200
-            total_written += 1
-            if cur_b >= max_bytes:
-                part_batches.append(cur)
-                cur = []
-                cur_b = 0
-        if cur:
-            part_batches.append(cur)
-        del raw_rows
 
-        for pi, batch_rows in enumerate(part_batches):
-            fname = f"{stem}.parquet" if len(part_batches) == 1 else f"{stem}_p{pi:02d}.parquet"
+        def _write_cur_part() -> None:
+            nonlocal part_idx, cur, cur_b
+            if not cur:
+                return
+            fname = f"{stem}_p{part_idx:02d}.parquet"
             fp = sp_out / fname
-            pq.write_table(build_train_set_arrow_table(batch_rows), fp, compression="zstd", compression_level=3)
+            tbl_out = build_train_set_arrow_table(cur)
+            pq.write_table(tbl_out, fp, compression="zstd", compression_level=3)
+            del tbl_out
+            cur = []
+            cur_b = 0
+            part_idx += 1
             pending_ops.append((f"data/{split_name}/{fname}", fp))
-            if len(pending_ops) >= 10:
+            if len(pending_ops) >= 3:
                 _flush_remote_batch()
-        del part_batches
+            gc.collect()
+
+        for rb in pf.iter_batches(batch_size=250):
+            batch_in = rb.to_pylist()
+            del rb
+            expanded: List[Dict[str, Any]] = []
+            for r in batch_in:
+                if is_pair_pq:
+                    pid = str(r.get("pair_id") or "")
+                    base_meta = {
+                        "split": str(r.get("split") or "train"),
+                        "source": str(r.get("source") or split_name),
+                        "source_url": str(r.get("source_url") or ""),
+                        "dhash64": str(r.get("dhash64") or ""),
+                        "gap_bucket": str(r.get("gap_bucket") or ""),
+                        "helper_caption": str(r.get("instruction") or ""),
+                    }
+                    expanded.append({
+                        **base_meta,
+                        "sample_id": str(r.get("src_sample_id") or ""),
+                        "source_id": f"{pid}-src" if pid else str(r.get("source_id") or ""),
+                        "image_webp": r.get("src_image_webp"),
+                        "width": int(r.get("src_width") or r.get("width") or 1024),
+                        "height": int(r.get("src_height") or r.get("height") or 1024),
+                    })
+                    expanded.append({
+                        **base_meta,
+                        "sample_id": str(r.get("dst_sample_id") or ""),
+                        "source_id": f"{pid}-dst" if pid else str(r.get("source_id") or ""),
+                        "image_webp": r.get("dst_image_webp"),
+                        "width": int(r.get("dst_width") or r.get("width") or 1024),
+                        "height": int(r.get("dst_height") or r.get("height") or 1024),
+                    })
+                else:
+                    expanded.append(r)
+            del batch_in
+
+            for r in expanded:
+                sid = str(r.get("sample_id") or "")
+                cap_rec = caps.get(sid)
+                if cap_rec is None:
+                    if not allow_uncaptioned:
+                        skipped_uncap += 1
+                        continue
+                    cap_rec = {
+                        "prompt": str(r.get("helper_caption") or ""),
+                        "caption": str(r.get("helper_caption") or ""),
+                        "scenedoc": "",
+                        "wd_tags": "",
+                        "pass1_qwen_text": "",
+                        "caption_model": "pending_lucia_9b",
+                    }
+                webp_b = r.get("image_webp")
+                if not webp_b:
+                    continue
+                w = int(r.get("width") or 1024)
+                h = int(r.get("height") or 1024)
+                rec = {
+                    "sample_id": sid,
+                    "image": {"bytes": bytes(webp_b), "path": f"{sid}.webp"},
+                    "split_name": split_name,
+                    "domain_group": spec["domain_group"],
+                    "split_partition": str(r.get("split") or "train"),
+                    "upstream_repo": spec["upstream_repo"],
+                    "source": str(r.get("source") or split_name),
+                    "source_id": str(r.get("source_id") or ""),
+                    "source_url": str(r.get("source_url") or ""),
+                    "license": spec["license"],
+                    "license_tier": spec["license_tier"],
+                    "prompt": cap_rec["prompt"],
+                    "caption": cap_rec["caption"],
+                    "scenedoc": cap_rec["scenedoc"],
+                    "wd_tags": cap_rec["wd_tags"],
+                    "pass1_qwen_text": cap_rec["pass1_qwen_text"],
+                    "caption_model": cap_rec["caption_model"],
+                    "width": w,
+                    "height": h,
+                    "aspect_bucket": _aspect_bucket_label(w, h),
+                    "dhash64": str(r.get("dhash64") or ""),
+                    "gap_bucket": str(r.get("gap_bucket") or ""),
+                }
+                cur.append(rec)
+                cur_b += len(webp_b) + 1200
+                total_written += 1
+                if cur_b >= max_bytes:
+                    _write_cur_part()
+            del expanded
+        _write_cur_part()
+        del pf
         gc.collect()
 
     _flush_remote_batch()
