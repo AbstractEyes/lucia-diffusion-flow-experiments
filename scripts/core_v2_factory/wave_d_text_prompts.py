@@ -544,11 +544,12 @@ def build_wave_d_text_plan(
     total = int(count) + int(extra_headroom)
     items: List[WaveDTextItem] = []
 
-    # First 26 + 10 items guarantee explicit full A-Z + 0-9 coverage even on tiny smoke slices!
-    pangram_boost = (
+    # First 10 single-line items guarantee explicit full A-Z + 0-9 coverage even on tiny smoke slices!
+    pangram_boost = list((
         "QUARTZ JAZZ", "ZEPHYR VORTEX", "BOXING WAX", "FJORD LYNX", "QUICK FOX 01",
         "ZINC & OXYGEN", "OPEN 24/7", "GATE 389", "SCORE 560", "STUDIO 42",
-    )
+    ))
+    p_cursor = 0
 
     for idx in range(total):
         cat = CATEGORY_LIST[idx % len(CATEGORY_LIST)]
@@ -557,11 +558,13 @@ def build_wave_d_text_plan(
         w, h = BUCKETS_1024_WH[bname]
 
         phrase, lines, prompt, style_hint = _sample_category_phrase_and_prompt(cat, rng, idx)
-        if idx < len(pangram_boost):
-            p_ov = pangram_boost[idx]
+        if p_cursor < len(pangram_boost) and len(lines) == 1 and f"\"{phrase}\"" in prompt:
+            p_ov = pangram_boost[p_cursor]
             prompt = prompt.replace(f"\"{phrase}\"", f"\"{p_ov}\"")
             phrase = p_ov
             lines = (p_ov,)
+            p_cursor += 1
+        assert all(f"\"{ln}\"" in prompt for ln in lines), f"Prompt/target desync on {cat}: {lines!r} not in {prompt!r}"
 
         sid = f"{pool}_{idx:06d}"
         item_seed = int(seed) + idx * 97 + 13
@@ -684,6 +687,13 @@ def ocr_passes_strict_gate(target_text: str, ocr_text: str) -> Tuple[bool, Dict[
     # Reject severe extra-text gibberish hallucinations while allowing short decorative sub-details
     if p_len > max(55, t_len * 5):
         return False, {**m, "gate_reason": "ocr_overflow_gibberish"}
+
+    # Reject accidental consecutive word duplication (e.g. "STUDIO 42 42" when target is "STUDIO 42")
+    t_words = m["t_norm"].split()
+    p_words = m["p_norm"].split()
+    t_has_dup = any(t_words[i] == t_words[i + 1] for i in range(len(t_words) - 1))
+    if not t_has_dup and any(p_words[i] == p_words[i + 1] and p_words[i] in t_words for i in range(len(p_words) - 1)):
+        return False, {**m, "gate_reason": "ocr_duplicate_token"}
 
     if t_len <= 6:
         ok = bool(m["exact"])

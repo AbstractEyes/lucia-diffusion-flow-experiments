@@ -309,7 +309,8 @@ def render_glyph_card(
         m = int(min(W, H) * 0.08)
         # Bold asymmetric geometric color field
         band_h = int(H * rng.uniform(0.24, 0.34))
-        if rng.random() < 0.5:
+        bottom_bar = rng.random() < 0.5
+        if bottom_bar:
             draw.rectangle([m, H - m - band_h, W - m, H - m], fill=acc)
             draw.ellipse([W - m - int(band_h * 0.85), H - m - band_h + 16, W - m - 16, H - m - 16], fill=bg)
             tbox = (m, m + 36, W - m, H - m - band_h - 32)
@@ -320,8 +321,13 @@ def render_glyph_card(
         f_main = rng.choice(fonts["sans"] + fonts["display"])
         _draw_centered_lines(draw, lines, f_main, tbox, fg, max_size=164, align="left")
         sub = f"NO. {(item.index % 99) + 1:02d}  /  2026"
-        f_sub = _fit_font(rng.choice(fonts["mono"]), sub, W - 2 * m, 36, max_size=32)
-        draw.text((m, H - m - 38), sub, font=f_sub, fill=bg if tbox[1] < H // 3 else fg)
+        f_sub = _fit_font(rng.choice(fonts["mono"]), sub, W - 2 * m - 40, 36, max_size=32)
+        if bottom_bar:
+            acc_luma = 0.299 * acc[0] + 0.587 * acc[1] + 0.114 * acc[2]
+            sub_col = (250, 248, 242) if acc_luma < 148 else (20, 22, 26)
+            draw.text((m + 20, H - m - 46), sub, font=f_sub, fill=sub_col)
+        else:
+            draw.text((m, H - m - 40), sub, font=f_sub, fill=fg)
         exact = f"{title} {sub}"
         desc = f"A crisp Swiss modernist graphic design poster in {pal_name} with clean geometric accent blocks and bold sans-serif typography reading \"{title}\" and \"{sub}\"."
         return im, exact, desc
@@ -592,8 +598,25 @@ def _render_and_pack_one(args_tuple: Tuple[WaveDTextItem, int, str, str, float])
 
 
 def _render_audit_sheet(rows: Sequence[Dict[str, Any]], out_path: Path, title: str) -> None:
-    step = max(1, len(rows) // 24)
-    picked = list(rows[::step][:24])
+    # Stratify round-robin across all 10 layouts so every graphic archetype is inspected!
+    by_layout: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for r in rows:
+        lay = str(r.get("source_id") or "unknown").split(":")[0]
+        by_layout[lay].append(r)
+    picked: List[Dict[str, Any]] = []
+    keys = [l for l in _LAYOUTS if l in by_layout] + [k for k in sorted(by_layout) if k not in _LAYOUTS]
+    round_i = 0
+    while len(picked) < 24 and keys:
+        progressed = False
+        for k in keys:
+            if round_i < len(by_layout[k]):
+                picked.append(by_layout[k][round_i])
+                progressed = True
+                if len(picked) >= 24:
+                    break
+        if not progressed:
+            break
+        round_i += 1
     cols = 6
     nrows = (len(picked) + cols - 1) // cols
     tw, th = 320, 320
@@ -609,7 +632,8 @@ def _render_audit_sheet(rows: Sequence[Dict[str, Any]], out_path: Path, title: s
             im = im0.convert("RGB").copy()
         im.thumbnail((tw, th), Image.Resampling.LANCZOS)
         canvas.paste(im, (x + (tw - im.width) // 2, y + (th - im.height) // 2))
-        lbl = f"{r['rendered_text'][:34]} ({r['width']}x{r['height']})"
+        lay = str(r.get("source_id") or "").split(":")[0][:14]
+        lbl = f"{lay} | {r['rendered_text'][:24]}"
         draw.text((x + 2, y + th + 2), lbl[:44], fill=(195, 208, 224))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path, format="PNG")
@@ -623,6 +647,7 @@ def build_glyph_cards_dataset(
     rows_per_shard: int = 500,
     workers: int = 8,
     webp_quality: int = 94,
+    overwrite: bool = False,
     audit_path: Optional[Path] = None,
     hf_audit_repo: str = "",
     hf_audit_prefix: str = "audits/wave_d_text",
@@ -656,7 +681,7 @@ def build_glyph_cards_dataset(
         for sh_i in range(n_shards):
             sh_name = f"shard_{sh_i:04d}.parquet"
             rp = ds_dir / sh_name
-            if rp.is_file() and rp.stat().st_size > 1024:
+            if (not overwrite) and rp.is_file() and rp.stat().st_size > 1024:
                 pf = pq.ParquetFile(rp)
                 shard_recs.append({"file": sh_name, "rows": pf.metadata.num_rows, "size_bytes": rp.stat().st_size, "sha256": _sha256_file(rp)})
                 continue
@@ -667,7 +692,7 @@ def build_glyph_cards_dataset(
 
             if sh_i == 0:
                 ap = audit_path or (tmp_dir / f"wave_d_{pool}_shard0000_audit.png")
-                _render_audit_sheet(rows, ap, f"WAVE D AUDIT — {pool} (OFL/Apache Programmatic Typography | 0.00% WER | {len(rows)} rows)")
+                _render_audit_sheet(rows, ap, f"WAVE D AUDIT — {pool} (10 Layouts | OFL/Apache Typography | 0.00% WER)")
                 tok = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
                 if tok and hf_audit_repo:
                     from huggingface_hub import HfApi
@@ -676,7 +701,7 @@ def build_glyph_cards_dataset(
                         path_in_repo=f"{hf_audit_prefix.rstrip('/')}/{ap.name}",
                         repo_id=hf_audit_repo,
                         repo_type="dataset",
-                        commit_message=f"Wave D audit sheet: {ap.name}",
+                        commit_message=f"Wave D audit sheet (all 10 layouts): {ap.name}",
                     )
 
             lp = tmp_dir / f"{pool}_{sh_name}"
@@ -714,6 +739,7 @@ def main() -> int:
     ap.add_argument("--rows-per-shard", type=int, default=500)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--webp-quality", type=int, default=94)
+    ap.add_argument("--overwrite", action="store_true", help="Regenerate shards even if already present")
     ap.add_argument("--audit-path", default="")
     ap.add_argument("--hf-audit-repo", default="AbstractPhil/qwen-image-edit-extractions-prep")
     ap.add_argument("--hf-audit-prefix", default="audits/wave_d_text")
@@ -726,6 +752,7 @@ def main() -> int:
         rows_per_shard=int(args.rows_per_shard),
         workers=int(args.workers),
         webp_quality=int(args.webp_quality),
+        overwrite=bool(args.overwrite),
         audit_path=Path(args.audit_path) if args.audit_path else None,
         hf_audit_repo=args.hf_audit_repo,
         hf_audit_prefix=args.hf_audit_prefix,
