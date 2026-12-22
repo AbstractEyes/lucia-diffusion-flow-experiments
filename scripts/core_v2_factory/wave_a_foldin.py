@@ -223,6 +223,10 @@ def build_wave_a_manifests(
     seen_sids: set[str] = set()
     for i in range(t_w7b.num_rows):
         orig_sid = str(t_w7b["sample_id"][i].as_py() or "")
+        orig_ds = str(t_w7b["dataset"][i].as_py() or "wave7_unseen")
+        sfid_b = str(t_w7b["scene_family_id"][i].as_py() or "")
+        if any(k in f"{orig_sid} {orig_ds} {sfid_b}".lower() for k in ("omniedit", "flickr2k", "cosxl")):
+            continue
         sid = f"w7base_v2__{orig_sid}"
         if sid in seen_sids:
             continue
@@ -236,7 +240,7 @@ def build_wave_a_manifests(
         row = _parse_scenedoc_to_canonical_row(
             sample_id=sid,
             dataset="wave7_apache_unseen_bases_v2",
-            source=str(t_w7b["dataset"][i].as_py() or "wave7_unseen"),
+            source=orig_ds,
             source_id=orig_sid,
             split=str(t_w7b["split"][i].as_py() or "train"),
             license_tier=tier,
@@ -248,7 +252,7 @@ def build_wave_a_manifests(
             width=int(t_w7b["width"][i].as_py() or 1024),
             height=int(t_w7b["height"][i].as_py() or 1024),
             image_spec={"kind": "hf_file", "repo": srepo, "path": rpath},
-            extra={"scene_family_id": str(t_w7b["scene_family_id"][i].as_py() or "")},
+            extra={"scene_family_id": sfid_b},
         )
         if row is not None:
             seen_sids.add(sid)
@@ -302,6 +306,9 @@ def build_wave_a_manifests(
         if sfid in val_families:
             continue
         dpath = str(cols["dst_image_repo_path"][i] or "")
+        stag = str(cols["source_tag"][i] or "")
+        if any(k in f"{sfid} {dpath} {stag}".lower() for k in ("omniedit", "flickr2k", "cosxl")):
+            continue
         if not dpath or dpath in seen_dst_paths:
             continue
         seen_dst_paths.add(dpath)

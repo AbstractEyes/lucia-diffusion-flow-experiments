@@ -56,11 +56,30 @@ def test_core_v2_license_firewall_and_zero_v1_overlap():
         assert ds in APACHE_BASE_DATASETS and ds in SOURCE_TO_INT
     assert "bsd_3_clause" in APACHE_BASE_TIERS
 
-    # Quarantined Emi-2 dataset MUST NOT be in active Wave B or Core v2 training registries!
+    # Quarantined Emi-2 + OmniEdit + Flickr2K MUST NOT be in active Wave B or Core v2 training registries!
     assert "anime_emi2_cc0_v2" not in wb.WAVE_B_SPECS
     assert "anime_emi2_cc0_v2" not in CORE_V2_WAVE_B_DATASETS
+    from lucia_flow_exp.chicken_run.corpus import (
+        QUARANTINED_NON_COMMERCIAL_DATASETS,
+        row_has_quarantined_nc_lineage,
+    )
+    assert not (set(wb.WAVE_B_SPECS.keys()) & QUARANTINED_NON_COMMERCIAL_DATASETS)
+    assert not (set(CORE_V2_WAVE_B_DATASETS) & QUARANTINED_NON_COMMERCIAL_DATASETS)
+    assert not (set(APACHE_BASE_DATASETS) & QUARANTINED_NON_COMMERCIAL_DATASETS)
+    assert row_has_quarantined_nc_lineage({"dataset": "omniedit_style_cartoon_v2"})
+    assert row_has_quarantined_nc_lineage({"dataset": "flickr2k_apache"})
+    assert row_has_quarantined_nc_lineage({
+        "dataset": "wave7_apache_unseen_bases_v2",
+        "source": "omniedit_tier_a",
+        "sample_id": "w7base_v2__oe_00123",
+    })
+    assert not row_has_quarantined_nc_lineage({
+        "dataset": "wave7_apache_unseen_bases_v2",
+        "source": "pd12m_modern_w2",
+        "sample_id": "w7base_v2__pd12m_00123",
+    })
 
-    # Hard zero-overlap against v1 OmniEdit pinned shards
+    # Hard zero-overlap against v1 OmniEdit pinned shards (historical index helper)
     assert not (set(wb.WAVE_B_OMNIEDIT_GENERAL_INDICES) & wb.V1_USED_OMNIEDIT_INDICES)
     assert not (set(wb.WAVE_B_OMNIEDIT_STYLE_INDICES) & wb.V1_USED_OMNIEDIT_INDICES)
     assert not (set(wb.WAVE_B_OMNIEDIT_STYLE_INDICES) & set(wb.WAVE_B_OMNIEDIT_GENERAL_INDICES))

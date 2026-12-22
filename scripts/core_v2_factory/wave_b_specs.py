@@ -110,16 +110,10 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
         "val_fraction": 0.03,
         "is_edit_pair": False,
     },
-    "omniedit_general_v2": {
-        "repo": "TIGER-Lab/OmniEdit-Filtered-1.2M",
-        "license_tier": "mit",
-        "license": "MIT",
-        "pillar": "real_semireal",
-        "target_rows": 16000,  # 8,000 src + 8,000 dst pairs
-        "pack_quota": 8000,    # pairs!
-        "val_fraction": 0.03,
-        "is_edit_pair": True,
-    },
+    # QUARANTINED 2026-12-22 (Upstream Provenance Audit):
+    # - `omniedit_general_v2` (LAION-5B + OpenImages V6 + undisclosed SD specialists per arXiv:2411.07199v2)
+    # - `omniedit_style_cartoon_v2` & `omniedit_style_anime_v2` (CosXL-Edit `cosxl-nc-community` Non-Commercial!)
+    # - `anime_emi2_cc0_v2` (quarantined 2026-12-21 on visual anatomy audit)
     "megalith_cc0_v2": {
         "repo": "Spawning/pd-extended",
         "license_tier": "cc0_cdla",
@@ -127,18 +121,6 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
         "pillar": "real_semireal",
         "target_rows": 10000,
         "pack_quota": 11000,
-        "val_fraction": 0.03,
-        "is_edit_pair": False,
-    },
-    # QUARANTINED ON VISUAL AUDIT: `alfredplpl/anime-with-caption-cc0` (Emi-2) rejected for pervasive
-    # extra limbs (3 legs), mangled hands, broken weapons, and overlapping fused bodies even post-filter.
-    "omniedit_style_cartoon_v2": {
-        "repo": "TIGER-Lab/OmniEdit-Filtered-1.2M",
-        "license_tier": "mit",
-        "license": "MIT",
-        "pillar": "cartoon_storybook",
-        "target_rows": 7000,
-        "pack_quota": 7400,
         "val_fraction": 0.03,
         "is_edit_pair": False,
     },
@@ -162,16 +144,6 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
         "val_fraction": 0.03,
         "is_edit_pair": False,
     },
-    "omniedit_style_anime_v2": {
-        "repo": "TIGER-Lab/OmniEdit-Filtered-1.2M",
-        "license_tier": "mit",
-        "license": "MIT",
-        "pillar": "anime",
-        "target_rows": 4000,
-        "pack_quota": 4300,
-        "val_fraction": 0.03,
-        "is_edit_pair": False,
-    },
     "flux2_klein_stock_cc0_v2": {
         "repo": "agentlans/FLUX.2-klein-4B-stock-photos",
         "license_tier": "cc0_cdla",
@@ -185,7 +157,7 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
     "koala_stock_cc0_v2": {
         "repo": "KoalaAI/StockImages-CC0",
         "license_tier": "cc0_cdla",
-        "license": "CC0-1.0",
+        "license": "CC0-1.0 (review advised: single HF tag without upstream provenance prose)",
         "pillar": "real_semireal",
         "target_rows": 2000,
         "pack_quota": 2300,
@@ -205,7 +177,7 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
     "bw_lineart_apache_v2": {
         "repo": "anokimchen/100k_BW_illustrations_i2i",
         "license_tier": "apache_2_0",
-        "license": "Apache-2.0",
+        "license": "Apache-2.0 (verified FLUX.2-klein-4B Apache-2.0 + Kaggle rturley CC0)",
         "pillar": "cartoon_storybook",
         "target_rows": 1500,
         "pack_quota": 1550,
@@ -273,9 +245,12 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
 
 WAVE_D_TEXT_DATASETS: frozenset[str] = frozenset({"z_text_scenes_v2", "synth_glyph_cards_v2"})
 
-# Hard license firewall invariant at module import time
+# Hard license & quarantine firewall invariant at module import time
 for _ds_name, _sp in WAVE_B_SPECS.items():
     assert _sp["license_tier"] in PURE_COMMERCIAL_TIERS, f"Illegal tier in {_ds_name}: {_sp['license_tier']!r}"
+    assert "omniedit" not in _ds_name.lower() and "flickr2k" not in _ds_name.lower(), (
+        f"Quarantined NC dataset leaked into WAVE_B_SPECS: {_ds_name!r}"
+    )
 
 
 # --------------------------------------------------------------------------- Deterministic Split & Safety / Quality Regex Gates

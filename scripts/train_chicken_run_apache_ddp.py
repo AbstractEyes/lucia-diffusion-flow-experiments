@@ -80,6 +80,7 @@ from lucia_flow_exp.chicken_run.corpus import (  # noqa: E402
     MAX_DOC_TOKENS,
     MAX_SCENE_SECTIONS,
     MAX_SEQ_LEN,
+    QUARANTINED_NON_COMMERCIAL_DATASETS,
     STAGE_BUCKETS,
     _expand_32_to_128,
     _ParquetImageReader,
@@ -130,19 +131,15 @@ def resolve_stage_defaults(stage: str, world: int) -> Dict[str, Any]:
     return dict(base[stage])
 
 
-# Balanced pure Apache/MIT/CC0 domain mix (auto-renormalized to whichever datasets are available!
-# Note: `nhr_edit` / `nhr_edit_w2` are omitted by default via --exclude-datasets until edit training!)
+# Balanced pure Apache/CC0/BSD-3-Clause domain mix (auto-renormalized to whichever datasets are available;
+# OmniEdit & Flickr2K permanently quarantined 2026-12-22; nhr_edit* omitted by default until edit training!)
 TARGET_APACHE_WEIGHTS: Dict[str, float] = {
-    "qwen_deepfashion_fused": 0.22,
-    "qwen_synth_characters_fused": 0.12,
-    "sdxl_qwen_phase0": 0.16,
-    "omniedit_humans_w3": 0.14,
-    "omniedit_3d": 0.09,
-    "omniedit_w2": 0.09,
-    "pd12m_modern_w2": 0.10,
-    "pd12m_highres": 0.03,
-    "flickr2k_apache": 0.04,
-    "apply_texture_qwen": 0.01,
+    "qwen_deepfashion_fused": 0.28,
+    "qwen_synth_characters_fused": 0.16,
+    "sdxl_qwen_phase0": 0.24,
+    "pd12m_modern_w2": 0.22,
+    "pd12m_highres": 0.08,
+    "apply_texture_qwen": 0.02,
     # Parked for dedicated edit-mode training (excluded by default via --exclude-datasets)
     "nhr_edit": 0.10,
     "nhr_edit_w2": 0.10,
@@ -160,67 +157,55 @@ TARGET_APACHE_WEIGHTS: Dict[str, float] = {
     "relational_edit_v1_apache": 0.06,
 }
 
-# Track A v1.1 Surgical Pure-Apache Polish weights (56% targeted weakness boosters + 44% core Apache replay!)
+# Track A v1.1 Surgical Pure-Apache Polish weights (quarantined NC datasets removed 2026-12-22)
 TARGET_APACHE_V11_POLISH_WEIGHTS: Dict[str, float] = {
-    "apache_v11_stilllife": 0.13,
-    "apache_v11_anime_storybook": 0.13,
-    "apache_v11_hands_anatomy": 0.11,
-    "apache_v11_diverse_portraits": 0.07,
-    "relational_edit_v1_apache": 0.12,
-    # Rebalanced core Apache replay (cuts deepfashion 22% -> 8%, prevents human over-weighting!)
-    "qwen_deepfashion_fused": 0.08,
-    "qwen_synth_characters_fused": 0.05,
-    "sdxl_qwen_phase0": 0.08,
-    "omniedit_humans_w3": 0.06,
-    "omniedit_3d": 0.05,
-    "omniedit_w2": 0.05,
-    "pd12m_modern_w2": 0.04,
-    "pd12m_highres": 0.01,
-    "flickr2k_apache": 0.015,
-    "apply_texture_qwen": 0.005,
+    "apache_v11_stilllife": 0.15,
+    "apache_v11_anime_storybook": 0.15,
+    "apache_v11_hands_anatomy": 0.13,
+    "apache_v11_diverse_portraits": 0.09,
+    "relational_edit_v1_apache": 0.14,
+    # Rebalanced pure Apache/CC0 core replay
+    "qwen_deepfashion_fused": 0.10,
+    "qwen_synth_characters_fused": 0.06,
+    "sdxl_qwen_phase0": 0.10,
+    "pd12m_modern_w2": 0.05,
+    "pd12m_highres": 0.02,
+    "apply_texture_qwen": 0.01,
 }
 
-# Core v2 Balanced Clean-Room Pretrain Mix (all v1 + all 17 Core v2 Wave A/B/C pools + optional Wave D text pools)
-# Auto-renormalized cleanly across whichever datasets exist in the cached bucket store.
+# Core v2 Balanced Clean-Room Commercial Pretrain Mix (100% pure Apache-2.0 / CC0-1.0 / BSD-3-Clause;
+# ZERO OmniEdit, ZERO Flickr2K, ZERO CosXL-Edit NC! Auto-renormalized cleanly across cached pools.)
 TARGET_CORE_V2_WEIGHTS: Dict[str, float] = {
-    # Real photography & general natural scenes (~42%)
-    "pxhere_cc0_v2": 0.110,
+    # Real photography & general natural scenes (44.0%)
+    "pxhere_cc0_v2": 0.145,
+    "megalith_cc0_v2": 0.075,
+    "pd12m_modern_w2": 0.070,
     "sdxl_qwen_phase0": 0.055,
     "sdxl_qwen_phase0_v2": 0.045,
-    "pd12m_modern_w2": 0.055,
-    "megalith_cc0_v2": 0.050,
     "flux2_klein_stock_cc0_v2": 0.030,
-    "koala_stock_cc0_v2": 0.020,
-    "flickr2k_apache": 0.020,
-    "pd12m_highres": 0.015,
-    "wave7_apache_unseen_bases_v2": 0.020,
-    # Humans, portraits & hands/anatomy (~19%)
+    "pd12m_highres": 0.020,
+    "koala_stock_cc0_v2": 0.015,
+    "wave7_apache_unseen_bases_v2": 0.015,
+    # Humans, portraits, hands/anatomy & tabletop structure (20.5%)
     "qwen_deepfashion_fused": 0.065,
     "qwen_synth_characters_fused": 0.045,
-    "omniedit_humans_w3": 0.045,
-    "apache_v11_hands_anatomy": 0.020,
-    "apache_v11_diverse_portraits": 0.015,
-    # Structural multi-object scenes (~12%)
-    "omniedit_general_v2": 0.045,
-    "omniedit_3d": 0.030,
-    "omniedit_w2": 0.030,
-    "apache_v11_stilllife": 0.015,
-    # Anime & 2D Western Cartoons (~14.5%)
-    "z_anime_distill8_v2": 0.040,
-    "z_anime_clear_v2": 0.040,
-    "z_cartoon_saturday_v2": 0.030,
-    "omniedit_style_cartoon_v2": 0.015,
-    "omniedit_style_anime_v2": 0.010,
-    "apache_v11_anime_storybook": 0.010,
-    # 3D renders, fine art & style diversity (~7%)
-    "arb_objaverse_cc0_v2": 0.028,
-    "infinigen_3d_v2": 0.014,
+    "apache_v11_hands_anatomy": 0.035,
+    "apache_v11_diverse_portraits": 0.025,
+    "apache_v11_stilllife": 0.025,
+    "relational_edit_v1_apache": 0.010,
+    # Anime & 2D Western Cartoons (17.5%)
+    "z_anime_distill8_v2": 0.060,
+    "z_anime_clear_v2": 0.060,
+    "z_cartoon_saturday_v2": 0.040,
+    "apache_v11_anime_storybook": 0.015,
+    # 3D PBR renders, procedural worlds, fine art & style diversity (9.0%)
+    "arb_objaverse_cc0_v2": 0.035,
+    "infinigen_3d_v2": 0.020,
     "wave7_style9_apache_v2": 0.018,
     "cc0_museum_art_color_v2": 0.008,
     "apply_texture_qwen": 0.005,
-    "relational_edit_v1_apache": 0.008,
     "bw_lineart_apache_v2": 0.004,
-    # Wave D pure-Apache rendered typography / in-image text (auto-active if present!)
+    # Wave D pure-Apache / OFL rendered typography / in-image text (6.0%)
     "z_text_scenes_v2": 0.045,
     "synth_glyph_cards_v2": 0.015,
 }
@@ -721,11 +706,18 @@ def build_step_schedule_weights(
     weights_preset: str = "base",
     *,
     strict_coverage: bool = True,
+    allow_quarantined_nc: bool = False,
 ) -> Tuple[List[Tuple[str, str]], List[float]]:
     if str(weights_preset) not in WEIGHT_PRESETS:
         raise ValueError(f"Unknown weights_preset={weights_preset!r}; expected one of {sorted(WEIGHT_PRESETS.keys())}")
     w_table = WEIGHT_PRESETS[str(weights_preset)]
     cached_sources = sorted({sname for (_bname, sname), idx_list in store.index_by_bucket_source.items() if idx_list})
+    quarantined_cached = [s for s in cached_sources if s in QUARANTINED_NON_COMMERCIAL_DATASETS]
+    if quarantined_cached and not allow_quarantined_nc:
+        raise RuntimeError(
+            f"Quarantined non-commercial dataset(s) found in cached store: {quarantined_cached}! "
+            f"Re-stage/re-cache without OmniEdit/Flickr2K (or explicitly pass allow_quarantined_nc=True for NC runs)."
+        )
     unweighted = [s for s in cached_sources if float(w_table.get(s, 0.0)) <= 0.0]
     if strict_coverage and unweighted:
         raise RuntimeError(
@@ -735,6 +727,8 @@ def build_step_schedule_weights(
     pairs: List[Tuple[str, str]] = []
     weights: List[float] = []
     for sname, sw in w_table.items():
+        if not allow_quarantined_nc and sname in QUARANTINED_NON_COMMERCIAL_DATASETS:
+            continue
         avail = store.available_source_buckets(sname)
         if not avail or sw <= 0.0:
             continue
@@ -1279,11 +1273,8 @@ def select_stratified_eval_rows(eval_rows: Sequence[Dict[str, Any]], k: int = 6)
         "infinigen_3d_v2",
         "qwen_synth_characters_fused",
         "sdxl_qwen_phase0",
-        "omniedit_humans_w3",
+        "megalith_cc0_v2",
         "pd12m_modern_w2",
-        "flickr2k_apache",
-        "omniedit_3d",
-        "omniedit_w2",
         "pd12m_highres",
         "apply_texture_qwen",
     ]

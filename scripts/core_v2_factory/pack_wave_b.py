@@ -63,7 +63,7 @@ from wave_b_specs import (
     text_has_safety_block,
 )
 
-# Optimal packing order (fastest/cleanest diversity pools first; OmniEdit style anime+cartoon in ONE shared pass!)
+# Optimal packing order (pure commercial-clean diversity pools only; OmniEdit permanently quarantined 2026-12-22)
 DEFAULT_WAVE_B_ORDER: Tuple[str, ...] = (
     "koala_stock_cc0_v2",
     "flux2_klein_stock_cc0_v2",
@@ -71,8 +71,6 @@ DEFAULT_WAVE_B_ORDER: Tuple[str, ...] = (
     "infinigen_3d_v2",
     "sdxl_qwen_phase0_v2",
     "arb_objaverse_cc0_v2",
-    "omniedit_style_pair_pass",  # packs BOTH omniedit_style_anime_v2 + omniedit_style_cartoon_v2 in ONE pass!
-    "omniedit_general_v2",
     "megalith_cc0_v2",
     "pxhere_cc0_v2",
 )

@@ -334,8 +334,8 @@ def test_8gpu_defaults_pet_bus_showcase_and_stratified_eval():
         {"sample_id": "df-0", "dataset": "qwen_deepfashion_fused"},
         {"sample_id": "sc-0", "dataset": "qwen_synth_characters_fused"},
         {"sample_id": "sd-0", "dataset": "sdxl_qwen_phase0"},
-        {"sample_id": "oh-0", "dataset": "omniedit_humans_w3"},
-        {"sample_id": "fl-0", "dataset": "flickr2k_apache"},
+        {"sample_id": "px-0", "dataset": "pxhere_cc0_v2"},
+        {"sample_id": "mg-0", "dataset": "megalith_cc0_v2"},
     ]
     picked = trainer.select_stratified_eval_rows(fake_eval, k=6)
     assert len(picked) == 6
@@ -343,7 +343,8 @@ def test_8gpu_defaults_pet_bus_showcase_and_stratified_eval():
 
     active, note = trainer._build_active_dataset_metadata(False, ["nhr_edit", "nhr_edit_w2"])
     assert "nhr_edit" not in active and "nhr_edit_w2" not in active
-    assert "qwen_deepfashion_fused" in active and "omniedit_humans_w3" in active
+    assert "qwen_deepfashion_fused" in active and "pxhere_cc0_v2" in active
+    assert "omniedit_humans_w3" not in active and "flickr2k_apache" not in active
     assert "excluded: nhr_edit, nhr_edit_w2" in note
 
 

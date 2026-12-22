@@ -345,12 +345,18 @@ def test_chunked_bucket_store_cm_l0_and_microbatch_guards(tmp_path: Path) -> Non
 # --------------------------------------------------------------------------- 4. Core v2 Weight Coverage, Polish Cutoff & CLI
 
 def test_core_v2_weights_cover_all_active_apache_datasets() -> None:
+    from lucia_flow_exp.chicken_run.corpus import QUARANTINED_NON_COMMERCIAL_DATASETS
+
     excluded_default = {"nhr_edit", "nhr_edit_w2"}
     active = [d for d in APACHE_BASE_DATASETS if d not in excluded_default]
     missing = [d for d in active if d not in tr.TARGET_CORE_V2_WEIGHTS]
     assert not missing, f"Active APACHE_BASE_DATASETS missing from TARGET_CORE_V2_WEIGHTS: {missing}"
     for td in CORE_V2_WAVE_D_TEXT_DATASETS:
         assert td in tr.TARGET_CORE_V2_WEIGHTS and td in SOURCE_TO_INT
+    # Quarantine regression gate: ZERO OmniEdit or Flickr2K in any active preset or APACHE_BASE_DATASETS!
+    assert not (set(tr.TARGET_CORE_V2_WEIGHTS.keys()) & QUARANTINED_NON_COMMERCIAL_DATASETS)
+    assert not (set(tr.TARGET_APACHE_WEIGHTS.keys()) & QUARANTINED_NON_COMMERCIAL_DATASETS)
+    assert not (set(APACHE_BASE_DATASETS) & QUARANTINED_NON_COMMERCIAL_DATASETS)
 
 
 def test_patch_mask_end_frac_and_eval_stratification() -> None:
