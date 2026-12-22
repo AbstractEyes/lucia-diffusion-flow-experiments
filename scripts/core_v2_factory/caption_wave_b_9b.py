@@ -170,19 +170,23 @@ def _load_items_from_parquet(ds: str, local_pq: Path, is_edit: bool) -> List[Dic
             })
     else:
         has_rtxt = "rendered_text" in names
+        img_col = "image_webp" if "image_webp" in names else ("webp_bytes" if "webp_bytes" in names else "image_bytes")
+        spec_d = WAVE_B_SPECS.get(ds, {})
+        def_tier = str(spec_d.get("license_tier") or "apache_2_0")
+        def_lic = str(spec_d.get("license") or "Apache-2.0")
         for i in range(tbl.num_rows):
             items.append({
                 "sample_id": str(tbl["sample_id"][i].as_py()),
                 "dataset": ds,
-                "source": str(tbl["source"][i].as_py() or ds),
-                "source_id": str(tbl["source_id"][i].as_py() or ""),
-                "split": str(tbl["split"][i].as_py() or "train"),
-                "license_tier": str(tbl["license_tier"][i].as_py() or WAVE_B_SPECS[ds]["license_tier"]),
-                "license": str(tbl["license"][i].as_py() or WAVE_B_SPECS[ds]["license"]),
-                "width": int(tbl["width"][i].as_py() or 1024),
-                "height": int(tbl["height"][i].as_py() or 1024),
+                "source": str(tbl["source"][i].as_py() or ds) if "source" in names else ds,
+                "source_id": str(tbl["source_id"][i].as_py() or "") if "source_id" in names else "",
+                "split": str(tbl["split"][i].as_py() or "train") if "split" in names else "train",
+                "license_tier": str(tbl["license_tier"][i].as_py() or def_tier) if "license_tier" in names else def_tier,
+                "license": str(tbl["license"][i].as_py() or def_lic) if "license" in names else def_lic,
+                "width": int(tbl["width"][i].as_py() or 1024) if "width" in names else 1024,
+                "height": int(tbl["height"][i].as_py() or 1024) if "height" in names else 1024,
                 "rendered_text": str(tbl["rendered_text"][i].as_py() or "").strip() if has_rtxt else "",
-                "webp": tbl["image_webp"][i].as_py(),
+                "webp": tbl[img_col][i].as_py(),
             })
     return items
 
@@ -406,7 +410,7 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         meta_d["edit_diff_geometry"] = it["edit_diff_geometry"]
                 img_spec: Dict[str, Any] = {
                     "kind": "volume_webp_parquet",
-                    "volume_path": f"/workspace/datasets/commercial_highres_v2/{ds}",
+                    "volume_path": str(vol_dir / ds),
                     "shard": rem_pq.name,
                     "upstream_repo": up_repo,
                     "source_id": it["source_id"],
@@ -567,7 +571,8 @@ def merge_and_upload_completed_datasets(
 
     for ds in want:
         ds_dir = volume_v2_dir / ds
-        if not (ds_dir / "_DONE.json").is_file():
+        has_done = (ds_dir / "_DONE.json").is_file() or bool(list(ds_dir.glob("_receipt_*.json")))
+        if not has_done:
             continue
         is_edit = bool(WAVE_B_SPECS.get(ds, {}).get("is_edit_pair", False))
         pat = "pairs_*.parquet" if is_edit else "shard_*.parquet"

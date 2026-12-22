@@ -322,6 +322,8 @@ def grandfather_volume_dataset(
     rows_jsonl_path: Optional[Path] = None,
     max_rows: int = 0,
     dry_run: bool = False,
+    stream_shards: bool = False,
+    commit_every: int = 4,
 ) -> Dict[str, Any]:
     """Grandfather a volume-resident WebP Parquet dataset + Lucia 9B rows.jsonl into `AbstractPhil/synth-image`."""
     meta = SYNTH_IMAGE_SPLIT_REGISTRY.get(split_name)
@@ -356,13 +358,42 @@ def grandfather_volume_dataset(
                 if sid:
                     caption_by_id[sid] = rec
 
+    sp_dir = work_dir / "staged_synth_image" / "data" / split_name
+    if stream_shards:
+        sp_dir.mkdir(parents=True, exist_ok=True)
+        if not dry_run:
+            api.create_repo(repo_id=target_repo, repo_type="dataset", exist_ok=True, private=False)
+
     rows: List[Dict[str, Any]] = []
-    for pq_path in pqs:
+    pending_ops: List[CommitOperationAdd] = []
+    pending_files: List[Path] = []
+    stream_written = 0
+    stream_shards_n = 0
+
+    def _flush_stream() -> None:
+        nonlocal pending_ops, pending_files
+        if not pending_ops:
+            return
+        if not dry_run:
+            api.create_commit(
+                repo_id=target_repo,
+                repo_type="dataset",
+                operations=pending_ops,
+                commit_message=f"Update SynthImage split '{split_name}' ({len(pending_ops)} shard(s), verified Lucia 9B captions)",
+            )
+            print(f"[SynthImage] Flushed {len(pending_ops)} shard(s) to {target_repo} :: data/{split_name}/ (running total={stream_written:,} rows)", flush=True)
+        for fp in pending_files:
+            fp.unlink(missing_ok=True)
+        pending_ops = []
+        pending_files = []
+
+    for pq_idx, pq_path in enumerate(pqs):
         t = pq.read_table(pq_path)
         d = {c: t.column(c).to_pylist() for c in t.column_names}
         img_col = d.get("webp_bytes") or d.get("image_webp") or d.get("image_bytes")
         if img_col is None:
             raise KeyError(f"No WebP bytes column ('webp_bytes'/'image_webp'/'image_bytes') in {pq_path}; cols={t.column_names}")
+        shard_rows: List[Dict[str, Any]] = []
         for i in range(t.num_rows):
             sid = str(d["sample_id"][i] or "")
             if not sid or sid in rejected_ids:
@@ -405,7 +436,7 @@ def grandfather_volume_dataset(
             wd = str(cap.get("wd_tags") or d.get("wd_tags", [""] * t.num_rows)[i] or "")
             part = str(cap.get("split") or d.get("split", ["train"] * t.num_rows)[i] or "train")
             dh = str(d.get("dhash64", [""] * t.num_rows)[i] or "")
-            rows.append({
+            rec_row = {
                 "sample_id": sid,
                 "image": {"bytes": bytes(webp_b), "path": f"{sid}.webp"},
                 "split_name": split_name,
@@ -427,11 +458,34 @@ def grandfather_volume_dataset(
                 "dhash64": dh,
                 "license": "apache-2.0",
                 "license_tier": "apache_2_0",
-            })
-            if max_rows > 0 and len(rows) >= max_rows:
+            }
+            if stream_shards:
+                shard_rows.append(rec_row)
+            else:
+                rows.append(rec_row)
+            if max_rows > 0 and (stream_written + len(shard_rows) + len(rows)) >= max_rows:
                 break
-        if max_rows > 0 and len(rows) >= max_rows:
+        if stream_shards and shard_rows:
+            try:
+                sh_num = int(pq_path.stem.split("_")[-1])
+            except ValueError:
+                sh_num = pq_idx
+            fname = f"shard-{sh_num:05d}.parquet"
+            local_pq = sp_dir / fname
+            rel_pq = f"data/{split_name}/{fname}"
+            pq.write_table(build_synth_image_arrow_table(shard_rows), local_pq, compression="zstd")
+            stream_written += len(shard_rows)
+            stream_shards_n += 1
+            pending_ops.append(CommitOperationAdd(path_in_repo=rel_pq, path_or_fileobj=str(local_pq)))
+            pending_files.append(local_pq)
+            if len(pending_ops) >= max(1, int(commit_every)):
+                _flush_stream()
+        if max_rows > 0 and (stream_written + len(rows)) >= max_rows:
             break
+
+    if stream_shards:
+        _flush_stream()
+        return {"split_name": split_name, "rows": stream_written, "shards": stream_shards_n, "rejected_filtered": len(rejected_ids)}
 
     return upload_split_rows(
         api=api,
@@ -665,6 +719,7 @@ def main() -> int:
     ap.add_argument("--rows-jsonl", default=None, help="Optional explicit path to Lucia 9B rows.jsonl.")
     ap.add_argument("--refresh-readme", action="store_true", help="Regenerate README.md + manifest from live HF splits.")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--stream-shards", action="store_true", help="Stream 1-to-1 shards in 4-shard commits (low RAM, zero orphan shards).")
     ap.add_argument("--max-rows", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -708,6 +763,7 @@ def main() -> int:
             rows_jsonl_path=Path(args.rows_jsonl) if args.rows_jsonl else None,
             max_rows=args.max_rows,
             dry_run=args.dry_run,
+            stream_shards=args.stream_shards,
         )
     if args.refresh_readme:
         res["manifest"] = refresh_synth_image_readme(api=api, target_repo=args.target_repo, work_dir=work_dir, dry_run=args.dry_run)

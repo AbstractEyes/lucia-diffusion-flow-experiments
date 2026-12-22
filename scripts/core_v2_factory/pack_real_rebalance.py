@@ -677,6 +677,11 @@ def pack_megalith_cc0_v3(
                     if cid and cid in excluded_crop_ids:
                         rejected["v2_crop_dedup"] += 1
                         continue
+                    rid_pre = str(r.get("id") or r.get("hash") or "")
+                    sid_pre = cid or rid_pre
+                    if sid_pre and sid_pre in wr.seen_source_ids:
+                        rejected["resume_skip"] += 1
+                        continue
                     h_val = str(r.get("hash") or "")
                     if h_val and h_val in seen_hashes:
                         rejected["hash_dup"] += 1
