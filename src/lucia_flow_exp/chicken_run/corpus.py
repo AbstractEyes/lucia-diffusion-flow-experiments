@@ -60,6 +60,7 @@ CC_BY_TIERS: frozenset[str] = frozenset({"apache_2_0", "mit", "cc0_cdla", "bsd_3
 # - TIGER-Lab/OmniEdit-Filtered-1.2M (HF-badged MIT): source photos from LAION-5B + OpenImages V6
 #   (arXiv:2411.07199v2), undisclosed SD specialists, and CosXL-Edit (`cosxl-nc-community` NC) on `style` shards.
 # - yangtao9009/Flickr2K (HF-badged Apache-2.0): collected via Flickr API (`EDSR-PyTorch`), Flickr photo licenses.
+# - KoalaAI/StockImages-CC0 (HF-badged CC0): zero source URLs or upstream provenance documentation (dropped by Phil).
 QUARANTINED_NON_COMMERCIAL_DATASETS: frozenset[str] = frozenset({
     "omniedit_3d",
     "omniedit_w2",
@@ -68,24 +69,39 @@ QUARANTINED_NON_COMMERCIAL_DATASETS: frozenset[str] = frozenset({
     "omniedit_style_cartoon_v2",
     "omniedit_style_anime_v2",
     "flickr2k_apache",
+    "koala_stock_cc0_v2",
 })
 
+# Legally Apache-2.0 synthetic edit pairs held OUT of T2I pretraining due to counterfactual limb defects;
+# reserved strictly for opt-in edit-offset / defect-invariance experiments (`allow_edit_offset_datasets=True`).
+EDIT_OFFSET_ONLY_DATASETS: frozenset[str] = frozenset({
+    "nhr_edit",
+    "nhr_edit_w2",
+})
+
+# Matches real OmniEdit / Flickr2K / CosXL photo roots (including Wave 7 `w7a_oe_*`, `w7b_flickr2k_*`,
+# and bare `omniedit-task_*` / `flickr2k-*` IDs) while NOT false-positiving on Wave 1-6 text-caption-only synthetic renders
+# where the Lucia caption ID is embedded inside `RE_apache_*` / `RE_wave[1-6]*` synthetic IDs.
 _QUARANTINED_LINEAGE_RE = re.compile(
-    r"(omniedit|cosxl|flickr2k|tier_a_omniedit|\bw\d+[ab]?_(?:oe|omniedit|flickr2k)|_oe_\d|^oe_\d|oestyle_)",
+    r"(cosxl|tier_a_omniedit|oestyle_|omniedit_unseen|omniedit_tier_a|"
+    r"TIGER-Lab/OmniEdit|yangtao9009/Flickr2K|KoalaAI/StockImages|"
+    r"^(?:omniedit-task_|flickr2k-)|"
+    r"(?:^|[^a-z0-9])w\d+[ab]_(?:oe|omniedit|flickr2k)(?:$|[^a-z0-9])|"
+    r"w7base_v2__(?:oe_|omniedit|flickr2k))",
     re.IGNORECASE,
 )
 
 
 def row_has_quarantined_nc_lineage(row: Dict[str, Any]) -> bool:
-    """Return True if a row belongs to a quarantined NC dataset or carries OmniEdit/Flickr2K lineage."""
+    """Return True if a row belongs to a quarantined dataset or carries real OmniEdit/Flickr2K/CosXL photo lineage."""
     ds = str(row.get("dataset") or "").strip()
     if ds in QUARANTINED_NON_COMMERCIAL_DATASETS:
         return True
-    # Every `mit`-tiered row in the pretrain hub is OmniEdit (LAION-5B + OpenImages V6)
+    # Every `mit`-tiered row in the pretrain hub & Wave 7 edit prep is OmniEdit (LAION-5B + OpenImages V6)
     tier = str(row.get("license_tier") or "").strip().lower()
     if tier == "mit":
         return True
-    for key in ("source", "source_id", "sample_id", "scene_family_id", "source_tag", "source_repo"):
+    for key in ("source", "source_id", "sample_id", "scene_family_id", "pair_id", "source_tag", "source_repo"):
         val = row.get(key)
         if val and _QUARANTINED_LINEAGE_RE.search(str(val)):
             return True
@@ -109,7 +125,6 @@ CORE_V2_WAVE_B_DATASETS: Tuple[str, ...] = (
     "sdxl_qwen_phase0_v2",
     "arb_objaverse_cc0_v2",
     "flux2_klein_stock_cc0_v2",
-    "koala_stock_cc0_v2",
     "infinigen_3d_v2",
     "bw_lineart_apache_v2",
 )
@@ -126,8 +141,6 @@ CORE_V2_WAVE_D_TEXT_DATASETS: Tuple[str, ...] = (
 )
 
 APACHE_BASE_DATASETS: Tuple[str, ...] = (
-    "nhr_edit",
-    "nhr_edit_w2",
     "qwen_deepfashion_fused",
     "qwen_synth_characters_fused",
     "sdxl_qwen_phase0",
@@ -145,9 +158,12 @@ APACHE_BASE_DATASETS: Tuple[str, ...] = (
     *CORE_V2_WAVE_D_TEXT_DATASETS,
 )
 
-# Import-time quarantine invariant: ZERO OmniEdit or Flickr2K in commercial clean-room registries!
+# Import-time quarantine invariants: ZERO OmniEdit/Flickr2K/Koala AND ZERO nhr_edit* in T2I base registry!
 assert not (set(APACHE_BASE_DATASETS) & QUARANTINED_NON_COMMERCIAL_DATASETS), (
-    "Quarantined NC datasets must NEVER appear in APACHE_BASE_DATASETS!"
+    "Quarantined datasets must NEVER appear in APACHE_BASE_DATASETS!"
+)
+assert not (set(APACHE_BASE_DATASETS) & EDIT_OFFSET_ONLY_DATASETS), (
+    "Edit-offset-only datasets (nhr_edit*) must NEVER appear in T2I APACHE_BASE_DATASETS!"
 )
 
 CC_BY_EXTRA_DATASETS: Tuple[str, ...] = (
@@ -200,7 +216,7 @@ SOURCE_TO_INT: Dict[str, int] = {
     "arb_objaverse_cc0_v2": 31,
     "omniedit_style_anime_v2": 32,     # quarantined CosXL-Edit NC 2026-12-22
     "flux2_klein_stock_cc0_v2": 33,
-    "koala_stock_cc0_v2": 34,
+    "koala_stock_cc0_v2": 34,          # dropped unverified source 2026-12-22
     "infinigen_3d_v2": 35,
     "bw_lineart_apache_v2": 36,
     "z_anime_distill8_v2": 37,
@@ -465,6 +481,7 @@ def stage_apache_base_manifest(
     stage: str = "256",
     allow_cc_by: bool = False,
     allow_quarantined_nc: bool = False,
+    allow_edit_offset_datasets: bool = False,
     exclude_datasets: Optional[Sequence[str]] = None,
     dataset_repo: str = "AbstractPhil/qwen-thinking-images",
     prefix: str = "extractions/commercial_highres_v1/",
@@ -481,11 +498,15 @@ def stage_apache_base_manifest(
 
     allowed_tiers = CC_BY_TIERS if allow_cc_by else APACHE_BASE_TIERS
     raw_allowed = (APACHE_BASE_DATASETS + CC_BY_EXTRA_DATASETS) if allow_cc_by else APACHE_BASE_DATASETS
+    if allow_edit_offset_datasets:
+        raw_allowed = raw_allowed + tuple(sorted(EDIT_OFFSET_ONLY_DATASETS))
     if allow_quarantined_nc:
         raw_allowed = raw_allowed + tuple(sorted(QUARANTINED_NON_COMMERCIAL_DATASETS))
     excl_set = {str(x).strip() for x in (exclude_datasets or ()) if str(x).strip()}
     if not allow_quarantined_nc:
         excl_set = excl_set | set(QUARANTINED_NON_COMMERCIAL_DATASETS)
+    if not allow_edit_offset_datasets:
+        excl_set = excl_set | set(EDIT_OFFSET_ONLY_DATASETS)
     allowed_datasets = tuple(ds for ds in raw_allowed if ds not in excl_set)
     allowed_ds_set = set(allowed_datasets)
 

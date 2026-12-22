@@ -91,12 +91,24 @@ def test_stage_apache_manifest_enforces_zero_ccby_and_zero_leak(tmp_path):
     ]
     rows_j.write_text("\n".join(json.dumps(r) for r in sample_rows) + "\n", encoding="utf-8")
 
+    out_t2i = tmp_path / "man_t2i"
+    msum_t2i = stage_apache_base_manifest(
+        volume_dir=vol,
+        out_dir=out_t2i,
+        stage="256",
+        allow_cc_by=False,
+        local_jsonl_paths=[rows_j],
+    )
+    assert msum_t2i["train_joined"] == 0, "nhr_edit must stay out of T2I pretraining by default!"
+    assert msum_t2i["val_joined"] == 1
+
     out = tmp_path / "man"
     msum = stage_apache_base_manifest(
         volume_dir=vol,
         out_dir=out,
         stage="256",
         allow_cc_by=False,
+        allow_edit_offset_datasets=True,
         local_jsonl_paths=[rows_j],
     )
     assert msum["train_joined"] == 2

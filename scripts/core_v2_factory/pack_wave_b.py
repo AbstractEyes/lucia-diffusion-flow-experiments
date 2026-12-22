@@ -63,9 +63,8 @@ from wave_b_specs import (
     text_has_safety_block,
 )
 
-# Optimal packing order (pure commercial-clean diversity pools only; OmniEdit permanently quarantined 2026-12-22)
+# Optimal packing order (pure commercial-clean diversity pools only; OmniEdit & Koala dropped 2026-12-22)
 DEFAULT_WAVE_B_ORDER: Tuple[str, ...] = (
-    "koala_stock_cc0_v2",
     "flux2_klein_stock_cc0_v2",
     "bw_lineart_apache_v2",
     "infinigen_3d_v2",
@@ -617,12 +616,11 @@ def pack_infinigen_3d(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
     tok = _hf_token()
     api = HfApi(token=tok or None)
 
-    # Pull from curvatura-v1 (Apache-2.0) + curvatura-v2 (BSD-3-Clause), rgb/ ONLY (no rgb_bruto dupes!),
-    # grouping by scene prefix before '__' and keeping up to 3 maximally distinct frames per scene!
+    # Pull exclusively from curvatura-v2 (BSD-3-Clause, moving rrt_camera_fast interiors + desert/forest exteriors);
+    # static-camera v1 is excluded per upstream author notice. Keep up to 6 maximally distinct frames per scene!
     recent_hashes: List[int] = []
     batch_dl = tmp_root / "dl_inf"
     for repo_id, tier, lic in (
-        ("juliadollis/infinigen-curvatura-v1", "apache_2_0", "Apache-2.0"),
         ("juliadollis/infinigen-curvatura-v2", "bsd_3_clause", "BSD-3-Clause"),
     ):
         if wr.total_rows >= quota:
@@ -639,13 +637,14 @@ def pack_infinigen_3d(dst_root: Path, tmp_root: Path, quota: int) -> Dict[str, A
         picks: List[str] = []
         for sk in sorted(by_scene.keys()):
             arr = sorted(by_scene[sk])
-            if len(arr) <= 2:
+            if len(arr) <= 6:
                 picks.extend(arr)
             else:
-                picks.extend([arr[0], arr[len(arr) // 2], arr[-1]])
+                idxs = sorted({int(round(i * (len(arr) - 1) / 5.0)) for i in range(6)})
+                picks.extend(arr[j] for j in idxs)
         rng = random.Random(20261221)
         rng.shuffle(picks)
-        per_repo_cap = quota // 2 if repo_id.endswith("v1") else quota
+        per_repo_cap = quota
 
         def _dl_inf(rp_path: str) -> Tuple[str, Optional[Image.Image]]:
             try:

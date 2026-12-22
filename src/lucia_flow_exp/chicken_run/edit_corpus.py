@@ -182,10 +182,12 @@ def build_relational_edit_manifest(
     local_repo_dir: Path,
     val_frac: float = 0.04,
     max_pairs: int = 0,
+    allow_quarantined_nc: bool = False,
     hf_token: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Download `compound/directed_pairs.parquet` + `scenes.parquet` and assign buckets & train/val split."""
     from huggingface_hub import hf_hub_download, snapshot_download
+    from .corpus import row_has_quarantined_nc_lineage
 
     local_repo_dir = Path(local_repo_dir)
     local_repo_dir.mkdir(parents=True, exist_ok=True)
@@ -226,10 +228,13 @@ def build_relational_edit_manifest(
     ptbl = pq.read_table(pairs_pq)
     cols = {c: ptbl.column(c).to_pylist() for c in ptbl.column_names}
     n_raw = ptbl.num_rows
+    has_lt = "license_tier" in cols
+    has_stag = "source_tag" in cols
 
     train_pairs: List[Dict[str, Any]] = []
     val_pairs: List[Dict[str, Any]] = []
     missing_imgs = 0
+    skipped_quarantined_nc = 0
     op_counts: Dict[str, int] = collections.Counter()
     dir_counts: Dict[str, int] = collections.Counter()
     bkt_counts: Dict[str, int] = collections.Counter()
@@ -244,9 +249,20 @@ def build_relational_edit_manifest(
         return p_abs, ok
 
     for i in range(n_raw):
+        fam_id = str(cols["scene_family_id"][i] or "")
+        pid_str = str(cols["pair_id"][i] or "")
         src_rel = str(cols["src_image_repo_path"][i] or "")
         dst_rel = str(cols["dst_image_repo_path"][i] or "")
         if not src_rel or not dst_rel:
+            continue
+        if not allow_quarantined_nc and row_has_quarantined_nc_lineage({
+            "license_tier": str(cols["license_tier"][i] or "") if has_lt else "",
+            "pair_id": pid_str,
+            "scene_family_id": fam_id,
+            "source_id": src_rel,
+            "source_tag": str(cols["source_tag"][i] or "") if has_stag else "",
+        }):
+            skipped_quarantined_nc += 1
             continue
         src_abs, src_ok = _is_file_cached(src_rel)
         dst_abs, dst_ok = _is_file_cached(dst_rel)
@@ -254,7 +270,6 @@ def build_relational_edit_manifest(
             missing_imgs += 1
             continue
 
-        fam_id = str(cols["scene_family_id"][i] or "")
         ow, oh = sc_aspect.get(fam_id, (1024, 1024))
         spec = assign_stage_bucket(ow, oh, stage=stage)
         if spec is None:
@@ -272,7 +287,7 @@ def build_relational_edit_manifest(
             cam_vec = [math.sin(az_rad), math.cos(az_rad), math.sin(el_rad), math.cos(el_rad), math.log(df)]
 
         row_dict = {
-            "pair_id": str(cols["pair_id"][i]),
+            "pair_id": pid_str,
             "scene_family_id": fam_id,
             "direction": str(cols["direction"][i] or "forward"),
             "op_type": str(cols["op_type"][i] or "style_spectrum"),
@@ -313,6 +328,7 @@ def build_relational_edit_manifest(
         "prep_repo": prep_repo,
         "stage": stage,
         "raw_pairs": n_raw,
+        "skipped_quarantined_nc": skipped_quarantined_nc,
         "train_pairs": len(train_pairs),
         "val_pairs": len(val_pairs),
         "missing_images": missing_imgs,

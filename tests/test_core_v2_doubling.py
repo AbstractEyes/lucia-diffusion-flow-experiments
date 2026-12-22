@@ -56,18 +56,23 @@ def test_core_v2_license_firewall_and_zero_v1_overlap():
         assert ds in APACHE_BASE_DATASETS and ds in SOURCE_TO_INT
     assert "bsd_3_clause" in APACHE_BASE_TIERS
 
-    # Quarantined Emi-2 + OmniEdit + Flickr2K MUST NOT be in active Wave B or Core v2 training registries!
+    # Quarantined Emi-2 + OmniEdit + Flickr2K + Koala + edit-offset-only NHR MUST NOT be in active T2I registries!
     assert "anime_emi2_cc0_v2" not in wb.WAVE_B_SPECS
     assert "anime_emi2_cc0_v2" not in CORE_V2_WAVE_B_DATASETS
+    assert "koala_stock_cc0_v2" not in wb.WAVE_B_SPECS
+    assert "koala_stock_cc0_v2" not in CORE_V2_WAVE_B_DATASETS
     from lucia_flow_exp.chicken_run.corpus import (
+        EDIT_OFFSET_ONLY_DATASETS,
         QUARANTINED_NON_COMMERCIAL_DATASETS,
         row_has_quarantined_nc_lineage,
     )
     assert not (set(wb.WAVE_B_SPECS.keys()) & QUARANTINED_NON_COMMERCIAL_DATASETS)
     assert not (set(CORE_V2_WAVE_B_DATASETS) & QUARANTINED_NON_COMMERCIAL_DATASETS)
     assert not (set(APACHE_BASE_DATASETS) & QUARANTINED_NON_COMMERCIAL_DATASETS)
+    assert not (set(APACHE_BASE_DATASETS) & EDIT_OFFSET_ONLY_DATASETS)
     assert row_has_quarantined_nc_lineage({"dataset": "omniedit_style_cartoon_v2"})
     assert row_has_quarantined_nc_lineage({"dataset": "flickr2k_apache"})
+    assert row_has_quarantined_nc_lineage({"dataset": "koala_stock_cc0_v2"})
     assert row_has_quarantined_nc_lineage({
         "dataset": "wave7_apache_unseen_bases_v2",
         "source": "omniedit_tier_a",
@@ -82,6 +87,38 @@ def test_core_v2_license_firewall_and_zero_v1_overlap():
         "dataset": "wave7_style9_apache_v2",
         "license_tier": "apache_2_0",
         "scene_family_id": "w7b_flickr2k_0042",
+    })
+    assert row_has_quarantined_nc_lineage({
+        "license_tier": "apache_2_0",
+        "pair_id": "RE_wave7_apache_w00_c00__w7a_oe_0_task_1",
+    })
+    assert row_has_quarantined_nc_lineage({
+        "license_tier": "apache_2_0",
+        "sample_id": "omniedit-task_obj_swap_12345",
+    })
+    assert row_has_quarantined_nc_lineage({
+        "license_tier": "apache_2_0",
+        "sample_id": "flickr2k-000123",
+    })
+    # Wave 1-6 caption-only synthetic renders (zero source photos) MUST NOT false-positive!
+    assert not row_has_quarantined_nc_lineage({
+        "dataset": "wave7_style9_apache_v2",
+        "license_tier": "apache_2_0",
+        "source_id": "fwd__RE_wave5_x__w5s9_apache_w5_style9_spec_omniedit_omniedit-task_83",
+    })
+    assert not row_has_quarantined_nc_lineage({
+        "license_tier": "apache_2_0",
+        "pair_id": "fwd__RE_wave3_omniedit_humans_3d_01__sc_omniedit-task_obj_swap_joint_mask_199813-dst__char_ethni",
+        "scene_family_id": "RE_wave3_omniedit_humans_3d_01__sc_omniedit-task_obj_swap_joint_mask_199813-dst",
+    })
+    assert not row_has_quarantined_nc_lineage({
+        "license_tier": "apache_2_0",
+        "pair_id": "fwd__RE_apache_scenedoc_wave1_03_flickr2k__sd_flickr2k-000001__optics_blue_hour",
+        "scene_family_id": "RE_apache_scenedoc_wave1_03_flickr2k__sd_flickr2k-000001",
+    })
+    assert not row_has_quarantined_nc_lineage({
+        "license_tier": "apache_2_0",
+        "scene_family_id": "RE_wave6D_body_mobility_01__w6d_oe_omniedit-task_attr_mod_color_92244-src",
     })
     assert not row_has_quarantined_nc_lineage({
         "dataset": "wave7_apache_unseen_bases_v2",
