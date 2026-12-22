@@ -57,22 +57,39 @@ from z_image_fast_engine import (
 )
 
 
+import queue
+
+
 class _RapidOCRRunner:
-    """Thread-safe lazy RapidOCR wrapper (Apache-2.0 PP-OCRv4 on ONNXRuntime CPU)."""
+    """Thread-safe parallel RapidOCR wrapper (Apache-2.0 PP-OCRv4 on ONNXRuntime CPU).
 
-    def __init__(self) -> None:
-        try:
-            from rapidocr_onnxruntime import RapidOCR  # type: ignore
-            self._engine = RapidOCR()
-            self.backend = "rapidocr_onnxruntime"
-        except Exception:
-            from rapidocr import RapidOCR  # type: ignore
-            self._engine = RapidOCR()
-            self.backend = "rapidocr"
+    Caps ONNXRuntime intra/inter threads per instance (avoiding 256-512 thread futex
+    thrashing on container cgroups) and runs a dedicated pool of workers for batch OCR.
+    """
 
-    def read_text(self, im: Image.Image) -> str:
-        arr = np.asarray(im.convert("RGB"))
-        res = self._engine(arr)
+    def __init__(self, num_workers: int = 4, intra_threads: int = 2) -> None:
+        self._num_workers = max(1, int(num_workers))
+        self._pool: queue.Queue[Any] = queue.Queue()
+        self._executor = ThreadPoolExecutor(max_workers=self._num_workers)
+        self.backend = "rapidocr_onnxruntime"
+
+        def _make_engine() -> Any:
+            try:
+                from rapidocr_onnxruntime import RapidOCR  # type: ignore
+                try:
+                    return RapidOCR(intra_op_num_threads=int(intra_threads), inter_op_num_threads=1)
+                except TypeError:
+                    return RapidOCR()
+            except Exception:
+                from rapidocr import RapidOCR  # type: ignore
+                self.backend = "rapidocr"
+                return RapidOCR()
+
+        for _ in range(self._num_workers):
+            self._pool.put(_make_engine())
+
+    @staticmethod
+    def _extract_text(res: Any) -> str:
         # rapidocr_onnxruntime returns (list_of_[box, txt, score], elapse)
         if isinstance(res, tuple):
             items = res[0]
@@ -84,6 +101,25 @@ class _RapidOCRRunner:
         if txts:
             return " ".join(str(t) for t in txts if t)
         return ""
+
+    def read_text(self, im: Image.Image) -> str:
+        arr = np.asarray(im.convert("RGB"))
+        eng = self._pool.get()
+        try:
+            res = eng(arr)
+        finally:
+            self._pool.put(eng)
+        return self._extract_text(res)
+
+    def read_batch(self, imgs: Sequence[Image.Image]) -> List[str]:
+        if not imgs:
+            return []
+        if len(imgs) == 1 or self._num_workers <= 1:
+            return [self.read_text(im) for im in imgs]
+        return list(self._executor.map(self.read_text, imgs))
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False)
 
 
 def _sha256_file(path: Path) -> str:
@@ -495,11 +531,16 @@ def synthesize_ztext_pool(
                 sh_pass_first, sh_pass_retry, sh_fail = 0, 0, 0
 
                 for (w, h), bucket_items in sorted(by_wh.items()):
-                    # Generate in sub-batches of 16 so we can stop early once shard target is met!
-                    for bi in range(0, len(bucket_items), 16):
+                    if len(accepted) >= target_sh:
+                        for it in bucket_items:
+                            embed_map.pop(it.index, None)
+                        continue
+                    retry_queue: List[WaveDTextItem] = []
+                    # First pass in sub-batches of 32 so we can stop early once shard target is met!
+                    for bi in range(0, len(bucket_items), 32):
                         if len(accepted) >= target_sh:
                             break
-                        sub = bucket_items[bi : bi + 16]
+                        sub = bucket_items[bi : bi + 32]
                         b_embs = [embed_map[it.index] for it in sub]
                         b_seeds = [it.seed for it in sub]
                         imgs, _ = runner.generate_from_embeds(
@@ -507,12 +548,14 @@ def synthesize_ztext_pool(
                             num_inference_steps=steps, batch_size=batch_size,
                             pad_bucket_cap=pad_bucket_cap if pad_bucket_cap > 0 else None,
                         )
-                        retry_queue: List[WaveDTextItem] = []
-                        for it, im in zip(sub, imgs):
-                            if not _passes_pixel_health(im):
+                        healthy_idx = [i for i, im in enumerate(imgs) if _passes_pixel_health(im)]
+                        healthy_dets = ocr_runner.read_batch([imgs[i] for i in healthy_idx])
+                        det_by_idx = dict(zip(healthy_idx, healthy_dets))
+                        for i, (it, im) in enumerate(zip(sub, imgs)):
+                            if i not in det_by_idx:
                                 retry_queue.append(it)
                                 continue
-                            det = ocr_runner.read_text(im)
+                            det = det_by_idx[i]
                             ok, sc = ocr_passes_strict_gate(it.target_text, det)
                             if ok:
                                 accepted.append((it, im, det, sc))
@@ -520,32 +563,42 @@ def synthesize_ztext_pool(
                             else:
                                 retry_queue.append(it)
 
-                        # Batched retry rounds for any failed items
-                        for r_attempt in range(1, int(max_retries) + 1):
-                            if not retry_queue or len(accepted) >= target_sh:
-                                break
-                            r_embs = [embed_map[it.index] for it in retry_queue]
-                            r_seeds = [it.seed + r_attempt * 10_000_000 for it in retry_queue]
-                            r_imgs, _ = runner.generate_from_embeds(
-                                r_embs, r_seeds, height=h, width=w,
-                                num_inference_steps=steps, batch_size=min(batch_size, len(retry_queue)),
-                                pad_bucket_cap=pad_bucket_cap if pad_bucket_cap > 0 else None,
-                            )
-                            next_retry: List[WaveDTextItem] = []
-                            for it, im in zip(retry_queue, r_imgs):
-                                if not _passes_pixel_health(im):
-                                    next_retry.append(it)
-                                    continue
-                                det = ocr_runner.read_text(im)
-                                ok, sc = ocr_passes_strict_gate(it.target_text, det)
-                                if ok:
-                                    accepted.append((it, im, det, sc))
-                                    sh_pass_retry += 1
-                                else:
-                                    next_retry.append(it)
-                            retry_queue = next_retry
-                        sh_fail += len(retry_queue)
+                    # Bucket-level batched retry rounds (keeps full batch_size=4, avoids B=1/2/3 churn)
+                    for r_attempt in range(1, int(max_retries) + 1):
+                        if not retry_queue or len(accepted) >= target_sh:
+                            break
+                        need = target_sh - len(accepted)
+                        r_batch = retry_queue[: max(need + 16, batch_size)]
+                        r_embs = [embed_map[it.index] for it in r_batch]
+                        r_seeds = [it.seed + r_attempt * 10_000_000 for it in r_batch]
+                        r_imgs, _ = runner.generate_from_embeds(
+                            r_embs, r_seeds, height=h, width=w,
+                            num_inference_steps=steps, batch_size=min(batch_size, len(r_batch)),
+                            pad_bucket_cap=pad_bucket_cap if pad_bucket_cap > 0 else None,
+                        )
+                        healthy_idx = [i for i, im in enumerate(r_imgs) if _passes_pixel_health(im)]
+                        healthy_dets = ocr_runner.read_batch([r_imgs[i] for i in healthy_idx])
+                        det_by_idx = dict(zip(healthy_idx, healthy_dets))
+                        next_retry: List[WaveDTextItem] = []
+                        for i, (it, im) in enumerate(zip(r_batch, r_imgs)):
+                            if i not in det_by_idx:
+                                next_retry.append(it)
+                                continue
+                            det = det_by_idx[i]
+                            ok, sc = ocr_passes_strict_gate(it.target_text, det)
+                            if ok:
+                                accepted.append((it, im, det, sc))
+                                sh_pass_retry += 1
+                            else:
+                                next_retry.append(it)
+                        retry_queue = next_retry
+                    sh_fail += len(retry_queue)
 
+                    print(
+                        f"  [{pool}] shard_{sh_i:04d} {w}x{h}: acc={min(len(accepted), target_sh)}/{target_sh} "
+                        f"(1st={sh_pass_first}, retry={sh_pass_retry}, rej={sh_fail}) | {time.monotonic()-t_sh0:.1f}s",
+                        flush=True,
+                    )
                     for it in bucket_items:
                         embed_map.pop(it.index, None)
 
@@ -619,6 +672,7 @@ def synthesize_ztext_pool(
                 )
         finally:
             encode_pool.shutdown(wait=True)
+            ocr_runner.close()
             del runner
             gc.collect()
             if torch.cuda.is_available():
