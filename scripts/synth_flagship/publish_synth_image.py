@@ -335,6 +335,7 @@ def grandfather_volume_dataset(
 
     # Load optional Lucia 9B SceneDoc captions sidecar
     caption_by_id: Dict[str, Dict[str, Any]] = {}
+    rejected_ids: set[str] = set()
     jsonl_cand = rows_jsonl_path if rows_jsonl_path else (ds_dir / "rows.jsonl")
     if jsonl_cand.is_file():
         with jsonl_cand.open("r", encoding="utf-8") as fh:
@@ -343,11 +344,15 @@ def grandfather_volume_dataset(
                 if not s:
                     continue
                 rec = json.loads(s)
+                sid = str(rec.get("sample_id") or "")
                 if rec.get("rejected") is not None:
+                    if sid:
+                        rejected_ids.add(sid)
                     continue
                 if row_has_quarantined_nc_lineage(rec):
+                    if sid:
+                        rejected_ids.add(sid)
                     continue
-                sid = str(rec.get("sample_id") or "")
                 if sid:
                     caption_by_id[sid] = rec
 
@@ -355,9 +360,12 @@ def grandfather_volume_dataset(
     for pq_path in pqs:
         t = pq.read_table(pq_path)
         d = {c: t.column(c).to_pylist() for c in t.column_names}
+        img_col = d.get("webp_bytes") or d.get("image_webp") or d.get("image_bytes")
+        if img_col is None:
+            raise KeyError(f"No WebP bytes column ('webp_bytes'/'image_webp'/'image_bytes') in {pq_path}; cols={t.column_names}")
         for i in range(t.num_rows):
             sid = str(d["sample_id"][i] or "")
-            if not sid:
+            if not sid or sid in rejected_ids:
                 continue
             row_check = {
                 "dataset": dataset_name,
@@ -367,15 +375,33 @@ def grandfather_volume_dataset(
             }
             if row_has_quarantined_nc_lineage(row_check):
                 continue
-            webp_b = d["webp_bytes"][i]
+            webp_b = img_col[i]
             if not webp_b:
                 continue
             cap = caption_by_id.get(sid, {})
+            wordings = cap.get("wordings") if isinstance(cap.get("wordings"), dict) else {}
             w = int(d.get("width", [1024] * t.num_rows)[i] or 1024)
             h = int(d.get("height", [1024] * t.num_rows)[i] or 1024)
-            gen_p = str(d.get("prompt", [""] * t.num_rows)[i] or d.get("generation_prompt", [""] * t.num_rows)[i] or cap.get("prompt") or "")
-            sdoc = str(cap.get("lucia_scenedoc") or d.get("scenedoc", [""] * t.num_rows)[i] or "")
-            simp = str(d.get("simple_prompt", [""] * t.num_rows)[i] or _derive_simple_prompt(sdoc, gen_p))
+            gen_p = str(
+                d.get("prompt", [""] * t.num_rows)[i]
+                or d.get("generation_prompt", [""] * t.num_rows)[i]
+                or d.get("prompt_hint", [""] * t.num_rows)[i]
+                or d.get("helper_caption", [""] * t.num_rows)[i]
+                or cap.get("prompt")
+                or cap.get("pass1_qwen_text")
+                or ""
+            )
+            sdoc = str(
+                cap.get("lucia_scenedoc")
+                or cap.get("text")
+                or d.get("scenedoc", [""] * t.num_rows)[i]
+                or ""
+            )
+            simp = str(
+                d.get("simple_prompt", [""] * t.num_rows)[i]
+                or wordings.get("caption")
+                or _derive_simple_prompt(sdoc, gen_p)
+            )
             wd = str(cap.get("wd_tags") or d.get("wd_tags", [""] * t.num_rows)[i] or "")
             part = str(cap.get("split") or d.get("split", ["train"] * t.num_rows)[i] or "train")
             dh = str(d.get("dhash64", [""] * t.num_rows)[i] or "")
