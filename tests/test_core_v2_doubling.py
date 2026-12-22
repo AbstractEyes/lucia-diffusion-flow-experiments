@@ -73,8 +73,19 @@ def test_core_v2_license_firewall_and_zero_v1_overlap():
         "source": "omniedit_tier_a",
         "sample_id": "w7base_v2__oe_00123",
     })
+    assert row_has_quarantined_nc_lineage({
+        "dataset": "wave7_style9_apache_v2",
+        "license_tier": "mit",
+        "sample_id": "w7style9_v2__abcdef",
+    })
+    assert row_has_quarantined_nc_lineage({
+        "dataset": "wave7_style9_apache_v2",
+        "license_tier": "apache_2_0",
+        "scene_family_id": "w7b_flickr2k_0042",
+    })
     assert not row_has_quarantined_nc_lineage({
         "dataset": "wave7_apache_unseen_bases_v2",
+        "license_tier": "cc0_cdla",
         "source": "pd12m_modern_w2",
         "sample_id": "w7base_v2__pd12m_00123",
     })

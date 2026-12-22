@@ -71,7 +71,7 @@ QUARANTINED_NON_COMMERCIAL_DATASETS: frozenset[str] = frozenset({
 })
 
 _QUARANTINED_LINEAGE_RE = re.compile(
-    r"(omniedit|cosxl|flickr2k|tier_a_omniedit|\bw7_oe_|_oe_\d|^oe_\d|oestyle_)",
+    r"(omniedit|cosxl|flickr2k|tier_a_omniedit|\bw\d+[ab]?_(?:oe|omniedit|flickr2k)|_oe_\d|^oe_\d|oestyle_)",
     re.IGNORECASE,
 )
 
@@ -80,6 +80,10 @@ def row_has_quarantined_nc_lineage(row: Dict[str, Any]) -> bool:
     """Return True if a row belongs to a quarantined NC dataset or carries OmniEdit/Flickr2K lineage."""
     ds = str(row.get("dataset") or "").strip()
     if ds in QUARANTINED_NON_COMMERCIAL_DATASETS:
+        return True
+    # Every `mit`-tiered row in the pretrain hub is OmniEdit (LAION-5B + OpenImages V6)
+    tier = str(row.get("license_tier") or "").strip().lower()
+    if tier == "mit":
         return True
     for key in ("source", "source_id", "sample_id", "scene_family_id", "source_tag", "source_repo"):
         val = row.get(key)
