@@ -33,6 +33,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -976,6 +977,11 @@ def pack_pxhere_cc0_v3(
                     elif low.endswith((".jpg", ".jpeg", ".png", ".webp")):
                         img_members.append(m)
 
+                # Deterministic per-tar shuffle breaks sequential single-photographer upload bursts
+                # inside pxhere tars (observed on Batch 1 tar 105: 14 consecutive fabric swatches).
+                random.Random(ti * 2654435761 + int(batch)).shuffle(img_members)
+                tag_burst_counts: collections.Counter[Tuple[str, ...]] = collections.Counter()
+
                 for m in img_members:
                     if wr.new_rows >= new_quota or taken >= per_tar_cap:
                         break
@@ -998,6 +1004,13 @@ def pack_pxhere_cc0_v3(
                     if not caption_passes_modern_photo_text_gate(tag_str, reject_bw=True):
                         rejected["text_gate"] += 1
                         continue
+                    if isinstance(tags_list, list) and len(tags_list) >= 3:
+                        tag_sig = tuple(sorted(str(x).strip().lower() for x in tags_list[:6] if str(x).strip())[:4])
+                        if len(tag_sig) >= 3 and tag_burst_counts[tag_sig] >= 2:
+                            rejected["tag_burst"] += 1
+                            continue
+                    else:
+                        tag_sig = ()
                     fh = tf.extractfile(m)
                     if fh is None:
                         continue
@@ -1043,6 +1056,8 @@ def pack_pxhere_cc0_v3(
                         external_dhashes=ext_dhashes,
                     ):
                         taken += 1
+                        if len(tag_sig) >= 3:
+                            tag_burst_counts[tag_sig] += 1
                     else:
                         rejected["dhash_dup"] += 1
         except Exception as e:
