@@ -1208,5 +1208,17 @@ RECOMMENDED_WAVE_C_PRESETS: Dict[str, Dict[str, Any]] = {
         "batch_size": 4,
         "measured_rtx5090_sec_per_img": 1.327,
     },
+    "z_text_scenes_v2": {
+        "base_repo_id": "Tongyi-MAI/Z-Image-Turbo",
+        "base_only": True,
+        "license": "Apache-2.0",
+        "fp8_mode": "native_rowwise",
+        "attn_backend": "sage",  # Verified via --compare-smoke against bf16+SDPA on exact RapidOCR WER
+        "steps": 9,
+        "shift": 3.0,
+        "use_beta_sigmas": False,
+        "batch_size": 4,
+        "measured_rtx5090_sec_per_img": 1.40,
+    },
 }
 

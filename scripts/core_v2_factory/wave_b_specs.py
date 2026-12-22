@@ -246,7 +246,32 @@ WAVE_B_SPECS: Dict[str, Dict[str, Any]] = {
         "is_edit_pair": False,
         "is_wave_c_synth": True,
     },
+    # ---- Wave D Pure Apache-2.0 / OFL Rendered-Text Pools (10,000 native 1024px multi-aspect) ----
+    "z_text_scenes_v2": {
+        "repo": "Tongyi-MAI/Z-Image-Turbo",
+        "license_tier": "apache_2_0",
+        "license": "Apache-2.0 (synthetic OCR-gated scenes via Tongyi-MAI/Z-Image-Turbo)",
+        "pillar": "rendered_text",
+        "target_rows": 8000,
+        "pack_quota": 8000,
+        "val_fraction": 0.03,
+        "is_edit_pair": False,
+        "is_wave_d_text": True,
+    },
+    "synth_glyph_cards_v2": {
+        "repo": "AbstractPowered/synth-glyph-cards-ofl",
+        "license_tier": "apache_2_0",
+        "license": "Apache-2.0 / SIL OFL-1.1 (programmatic typography cards, 0.00% WER)",
+        "pillar": "rendered_text",
+        "target_rows": 2000,
+        "pack_quota": 2000,
+        "val_fraction": 0.03,
+        "is_edit_pair": False,
+        "is_wave_d_text": True,
+    },
 }
+
+WAVE_D_TEXT_DATASETS: frozenset[str] = frozenset({"z_text_scenes_v2", "synth_glyph_cards_v2"})
 
 # Hard license firewall invariant at module import time
 for _ds_name, _sp in WAVE_B_SPECS.items():

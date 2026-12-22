@@ -43,6 +43,7 @@ from wave_b_specs import (
     ANIME_BOORU_DATASETS,
     PURE_COMMERCIAL_TIERS,
     WAVE_B_SPECS,
+    WAVE_D_TEXT_DATASETS,
     format_booru_then_english_prompt,
     is_anime_booru_target,
     text_has_anime_vision_defect,
@@ -50,6 +51,7 @@ from wave_b_specs import (
     wd14_tags_have_anime_sheet_block,
     wd14_tags_have_safety_block,
 )
+from wave_d_text_prompts import normalize_ocr_text
 
 EXTRACTION_REPO = "AbstractPhil/qwen-thinking-images"
 V2_HF_PREFIX = "extractions/commercial_highres_v2"
@@ -161,6 +163,7 @@ def _load_items_from_parquet(ds: str, local_pq: Path, is_edit: bool) -> List[Dic
                 "webp": tbl["dst_image_webp"][i].as_py(),
             })
     else:
+        has_rtxt = "rendered_text" in names
         for i in range(tbl.num_rows):
             items.append({
                 "sample_id": str(tbl["sample_id"][i].as_py()),
@@ -172,9 +175,48 @@ def _load_items_from_parquet(ds: str, local_pq: Path, is_edit: bool) -> List[Dic
                 "license": str(tbl["license"][i].as_py() or WAVE_B_SPECS[ds]["license"]),
                 "width": int(tbl["width"][i].as_py() or 1024),
                 "height": int(tbl["height"][i].as_py() or 1024),
+                "rendered_text": str(tbl["rendered_text"][i].as_py() or "").strip() if has_rtxt else "",
                 "webp": tbl["image_webp"][i].as_py(),
             })
     return items
+
+
+def _ensure_verbatim_rendered_text(
+    prompt_txt: str,
+    caption_txt: str,
+    raw_doc: str,
+    rendered_text: str,
+) -> Tuple[str, str, str]:
+    """Guarantee verified rendered text appears verbatim inside prompt, caption, and Lucia SceneDoc."""
+    rt = " ".join(str(rendered_text or "").strip().split())
+    if not rt:
+        return prompt_txt, caption_txt, raw_doc
+    rt_norm = normalize_ocr_text(rt)
+    if not rt_norm:
+        return prompt_txt, caption_txt, raw_doc
+
+    def _append_if_missing(s: str) -> str:
+        s_clean = s.strip()
+        if rt_norm in normalize_ocr_text(s_clean):
+            return s_clean
+        sep = "" if (not s_clean or s_clean.endswith((".", "!", "?"))) else "."
+        return f"{s_clean}{sep} The visible text clearly reads \"{rt}\".".strip()
+
+    out_prompt = _append_if_missing(prompt_txt)
+    out_caption = _append_if_missing(caption_txt)
+    out_doc = raw_doc.strip()
+    if out_doc and (rt_norm not in normalize_ocr_text(out_doc)):
+        lines = out_doc.splitlines()
+        patched = False
+        for idx, ln in enumerate(lines):
+            if ln.strip().lower().startswith("check:"):
+                lines[idx] = f"{ln.rstrip()} ; exact legible text \"{rt}\""
+                patched = True
+                break
+        if not patched:
+            lines.append(f"check: exact legible text \"{rt}\"")
+        out_doc = "\n".join(lines)
+    return out_prompt, out_caption, out_doc
 
 
 def _caption_worker(args: argparse.Namespace) -> int:
@@ -370,6 +412,14 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         prompt_txt = plain_prompt_txt
                         final_tags = comb_tags or tg
                         meta_d["prompt_format"] = "plain_english"
+
+                    rtxt_gt = str(it.get("rendered_text") or "").strip()
+                    if ds in WAVE_D_TEXT_DATASETS and rtxt_gt:
+                        prompt_txt, caption_txt, raw_doc = _ensure_verbatim_rendered_text(
+                            prompt_txt, caption_txt, raw_doc, rtxt_gt
+                        )
+                        meta_d["rendered_text"] = rtxt_gt
+                        meta_d["prompt_format"] = "rendered_text_verbatim"
 
                     if not doc.is_well_formed:
                         why = "malformed_lucia_doc"
