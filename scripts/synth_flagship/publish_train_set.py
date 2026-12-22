@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import gc
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -38,11 +40,54 @@ for _p in (str(_THIS_DIR), str(_SCRIPTS_DIR), str(_ROOT_DIR / "src"), "/home/ant
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from lucia_flow_exp.chicken_run.corpus import (
-    EDIT_OFFSET_ONLY_DATASETS,
-    QUARANTINED_NON_COMMERCIAL_DATASETS,
-    row_has_quarantined_nc_lineage,
-)
+try:
+    from lucia_flow_exp.chicken_run.corpus import (
+        EDIT_OFFSET_ONLY_DATASETS,
+        QUARANTINED_NON_COMMERCIAL_DATASETS,
+        row_has_quarantined_nc_lineage,
+    )
+except ModuleNotFoundError:
+    # Zero-torch CPU pod fallback — kept 1-to-1 identical with lucia_flow_exp.chicken_run.corpus
+    QUARANTINED_NON_COMMERCIAL_DATASETS: frozenset[str] = frozenset({
+        "omniedit_3d",
+        "omniedit_w2",
+        "omniedit_humans_w3",
+        "omniedit_general_v2",
+        "omniedit_style_cartoon_v2",
+        "omniedit_style_anime_v2",
+        "flickr2k_apache",
+        "koala_stock_cc0_v2",
+    })
+    EDIT_OFFSET_ONLY_DATASETS: frozenset[str] = frozenset({
+        "nhr_edit",
+        "nhr_edit_w2",
+    })
+    _QUARANTINED_LINEAGE_RE = re.compile(
+        r"(cosxl|tier_a_omniedit|oestyle_|omniedit_unseen|omniedit_tier_a|"
+        r"TIGER-Lab/OmniEdit|yangtao9009/Flickr2K|KoalaAI/StockImages|"
+        r"^(?:omniedit-task_|flickr2k-)|"
+        r"(?:^|[^a-z0-9])w\d+[ab]_(?:oe|omniedit|flickr2k)(?:$|[^a-z0-9])|"
+        r"w7base_v2__(?:oe_|omniedit|flickr2k))",
+        re.IGNORECASE,
+    )
+
+    def row_has_quarantined_nc_lineage(row: Dict[str, Any]) -> bool:
+        ds = str(row.get("dataset") or "").strip()
+        if ds in QUARANTINED_NON_COMMERCIAL_DATASETS:
+            return True
+        tier = str(row.get("license_tier") or "").strip().lower()
+        if tier == "mit":
+            return True
+        for key in ("source", "source_id", "sample_id", "scene_family_id", "pair_id", "source_tag", "source_repo"):
+            val = row.get(key)
+            if val and _QUARANTINED_LINEAGE_RE.search(str(val)):
+                return True
+        spec = row.get("image_spec_json") or row.get("image_spec")
+        if spec:
+            spec_s = spec if isinstance(spec, str) else json.dumps(spec, sort_keys=True)
+            if _QUARANTINED_LINEAGE_RE.search(spec_s):
+                return True
+        return False
 
 TARGET_REPO = "AbstractPhil/lucia-diffusion-train-set"
 CAPTION_HUB_REPO = "AbstractPowered/lucia-9b-synth-scene-pretrain"
@@ -346,38 +391,55 @@ def _load_captions_for_split(
     if caption_hub_cache is not None and split_name in caption_hub_cache:
         return caption_hub_cache[split_name]
 
-    api = HfApi(token=hf_token or None)
-    try:
-        hub_files = [
-            f for f in api.list_repo_files(CAPTION_HUB_REPO, repo_type="dataset")
-            if f.startswith("data/apache_mit_cc0_t2i/") and f.endswith(".parquet")
-        ]
-        for hf_f in sorted(hub_files):
-            lp = hf_hub_download(CAPTION_HUB_REPO, hf_f, repo_type="dataset", token=hf_token or None)
-            pf = pq.ParquetFile(lp)
-            cols = [c for c in ("sample_id", "dataset", "prompt", "caption", "scenedoc", "text", "wd_tags", "pass1_qwen_text") if c in pf.schema.names]
-            t = pf.read(columns=cols)
-            for row in t.to_pylist():
-                if str(row.get("dataset") or "") != split_name:
-                    continue
-                sid = str(row.get("sample_id") or "")
-                if not sid:
-                    continue
-                tags = row.get("wd_tags") or ""
-                if isinstance(tags, list):
-                    tags = ", ".join(str(x) for x in tags)
-                out[sid] = {
-                    "prompt": str(row.get("prompt") or ""),
-                    "caption": str(row.get("caption") or ""),
-                    "scenedoc": str(row.get("scenedoc") or row.get("text") or ""),
-                    "wd_tags": str(tags),
-                    "pass1_qwen_text": str(row.get("pass1_qwen_text") or ""),
-                    "caption_model": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
-                }
-        if caption_hub_cache is not None:
-            caption_hub_cache[split_name] = out
-    except Exception as e:
-        print(f"  [caption hub fallback warn] {split_name}: {e}", flush=True)
+    if caption_hub_cache is None or "__hub_loaded__" not in caption_hub_cache:
+        api = HfApi(token=hf_token or None)
+        try:
+            hub_files = [
+                f for f in api.list_repo_files(CAPTION_HUB_REPO, repo_type="dataset")
+                if f.startswith("data/apache_mit_cc0_t2i/") and f.endswith(".parquet")
+            ]
+            allowed_v1 = {k for k, v in SOURCED_SPLIT_REGISTRY.items() if v.get("vol_root") == "v1"}
+            target_set = allowed_v1 | {split_name}
+            loaded_by_ds: Dict[str, Dict[str, Any]] = {k: {} for k in target_set}
+            for hf_f in sorted(hub_files):
+                lp = hf_hub_download(CAPTION_HUB_REPO, hf_f, repo_type="dataset", token=hf_token or None)
+                pf = pq.ParquetFile(lp)
+                cols = [
+                    c for c in (
+                        "sample_id", "dataset", "prompt", "caption",
+                        "lucia_scenedoc", "scenedoc", "text", "wd_tags",
+                        "pass1_visual_notes", "pass1_qwen_text",
+                    )
+                    if c in pf.schema.names
+                ]
+                t = pf.read(columns=cols)
+                for row in t.to_pylist():
+                    rds = str(row.get("dataset") or "")
+                    if rds not in loaded_by_ds:
+                        continue
+                    sid = str(row.get("sample_id") or "")
+                    if not sid:
+                        continue
+                    tags = row.get("wd_tags") or ""
+                    if isinstance(tags, list):
+                        tags = ", ".join(str(x) for x in tags)
+                    loaded_by_ds[rds][sid] = {
+                        "prompt": str(row.get("prompt") or ""),
+                        "caption": str(row.get("caption") or ""),
+                        "scenedoc": str(row.get("lucia_scenedoc") or row.get("scenedoc") or row.get("text") or ""),
+                        "wd_tags": str(tags),
+                        "pass1_qwen_text": str(row.get("pass1_visual_notes") or row.get("pass1_qwen_text") or ""),
+                        "caption_model": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+                    }
+                del t
+            if caption_hub_cache is not None:
+                caption_hub_cache.update(loaded_by_ds)
+                caption_hub_cache["__hub_loaded__"] = {}
+            out = loaded_by_ds.get(split_name, {})
+        except Exception as e:
+            print(f"  [caption hub fallback warn] {split_name}: {e}", flush=True)
+    elif caption_hub_cache is not None:
+        out = caption_hub_cache.get(split_name, {})
     return out
 
 
@@ -407,6 +469,8 @@ def publish_single_split(
         return {"split": split_name, "status": "missing_on_volume", "rows": 0}
 
     pqs = sorted(ds_dir.glob("shard_*.parquet"))
+    if not pqs:
+        pqs = sorted(ds_dir.glob("pairs_*.parquet"))
     if not pqs:
         return {"split": split_name, "status": "no_parquets", "rows": 0}
 
@@ -464,7 +528,7 @@ def publish_single_split(
         pending_ops = []
 
     for pq_p in pqs:
-        stem = pq_p.stem  # e.g., shard_00000
+        stem = pq_p.stem  # e.g., shard_00000 or pairs_0000
         # If any remote shard for this exact volume shard already exists, skip cleanly (100% idempotent Batch 1 -> Batch 2!)
         if skip_existing and any(
             rf.startswith(f"data/{split_name}/{stem}_p") or rf == f"data/{split_name}/{stem}.parquet"
@@ -474,10 +538,44 @@ def publish_single_split(
             continue
 
         tbl = pq.read_table(pq_p)
+        schema_names = set(tbl.schema.names)
+        is_pair_pq = ("src_sample_id" in schema_names and "src_image_webp" in schema_names)
+        raw_rows: List[Dict[str, Any]] = []
+        for r in tbl.to_pylist():
+            if is_pair_pq:
+                pid = str(r.get("pair_id") or "")
+                base_meta = {
+                    "split": str(r.get("split") or "train"),
+                    "source": str(r.get("source") or split_name),
+                    "source_url": str(r.get("source_url") or ""),
+                    "dhash64": str(r.get("dhash64") or ""),
+                    "gap_bucket": str(r.get("gap_bucket") or ""),
+                    "helper_caption": str(r.get("instruction") or ""),
+                }
+                raw_rows.append({
+                    **base_meta,
+                    "sample_id": str(r.get("src_sample_id") or ""),
+                    "source_id": f"{pid}-src" if pid else str(r.get("source_id") or ""),
+                    "image_webp": r.get("src_image_webp"),
+                    "width": int(r.get("src_width") or r.get("width") or 1024),
+                    "height": int(r.get("src_height") or r.get("height") or 1024),
+                })
+                raw_rows.append({
+                    **base_meta,
+                    "sample_id": str(r.get("dst_sample_id") or ""),
+                    "source_id": f"{pid}-dst" if pid else str(r.get("source_id") or ""),
+                    "image_webp": r.get("dst_image_webp"),
+                    "width": int(r.get("dst_width") or r.get("width") or 1024),
+                    "height": int(r.get("dst_height") or r.get("height") or 1024),
+                })
+            else:
+                raw_rows.append(r)
+        del tbl
+
         part_batches: List[List[Dict[str, Any]]] = []
         cur: List[Dict[str, Any]] = []
         cur_b = 0
-        for r in tbl.to_pylist():
+        for r in raw_rows:
             sid = str(r.get("sample_id") or "")
             cap_rec = caps.get(sid)
             if cap_rec is None:
@@ -530,7 +628,7 @@ def publish_single_split(
                 cur_b = 0
         if cur:
             part_batches.append(cur)
-        del tbl
+        del raw_rows
 
         for pi, batch_rows in enumerate(part_batches):
             fname = f"{stem}.parquet" if len(part_batches) == 1 else f"{stem}_p{pi:02d}.parquet"
@@ -539,8 +637,14 @@ def publish_single_split(
             pending_ops.append((f"data/{split_name}/{fname}", fp))
             if len(pending_ops) >= 10:
                 _flush_remote_batch()
+        del part_batches
+        gc.collect()
 
     _flush_remote_batch()
+    if caption_hub_cache is not None and split_name in caption_hub_cache:
+        caption_hub_cache.pop(split_name, None)
+    del caps
+    gc.collect()
     print(
         f"  [DONE] {target_repo} :: data/{split_name}/ "
         f"(new_rows={total_written:,}, uploaded_shards={shards_uploaded}, skipped_remote={skipped_remote}, skipped_uncap={skipped_uncap:,})",

@@ -351,6 +351,69 @@ class _AppendableShardWriter:
             self.flush()
         return True
 
+    def add_encoded(
+        self,
+        *,
+        sample_id: str,
+        source: str,
+        source_id: str,
+        source_url: str,
+        license_tier: str,
+        license_str: str,
+        webp_b: bytes,
+        w: int,
+        h: int,
+        dh: int,
+        thumb: Optional[Image.Image] = None,
+        val_fraction: float = 0.02,
+        helper_caption: str = "",
+        gap_bucket: str = "",
+        external_dhashes: Optional[Set[int]] = None,
+    ) -> bool:
+        assert license_tier in PURE_COMMERCIAL_TIERS, f"Illegal tier {license_tier!r}"
+        if source_id and source_id in self.seen_source_ids:
+            if thumb is not None:
+                thumb.close()
+            return False
+        if dh in self.dhashes:
+            if thumb is not None:
+                thumb.close()
+            return False
+        if external_dhashes is not None and dh in external_dhashes:
+            if thumb is not None:
+                thumb.close()
+            return False
+        self.dhashes.add(dh)
+        if source_id:
+            self.seen_source_ids.add(source_id)
+
+        sp = assign_v2_split(sample_id, val_fraction=val_fraction)
+        self.buf.append({
+            "sample_id": sample_id,
+            "dataset": self.ds,
+            "source": source,
+            "source_id": source_id,
+            "source_url": source_url,
+            "split": sp,
+            "license_tier": license_tier,
+            "license": license_str,
+            "width": int(w),
+            "height": int(h),
+            "dhash64": f"{dh:016x}",
+            "helper_caption": str(helper_caption or "")[:2000],
+            "gap_bucket": str(gap_bucket or ""),
+            "image_webp": webp_b,
+        })
+        if thumb is not None and len(self.audit_tiles) < 24 and not (self.dst_dir / "_audit_sheet_24.png").is_file():
+            lbl = f"{w}x{h} {gap_bucket}" if gap_bucket else f"{w}x{h}"
+            self.audit_tiles.append((thumb, lbl))
+        elif thumb is not None:
+            thumb.close()
+        self.new_rows += 1
+        if len(self.buf) >= self.rows_per_shard:
+            self.flush()
+        return True
+
     def _write_audit_sheet_if_ready(self) -> None:
         sheet_p = self.dst_dir / "_audit_sheet_24.png"
         if sheet_p.is_file() or not self.audit_tiles:
@@ -482,10 +545,12 @@ def _fetch_s3_image(url: str, *, timeout: int = 18) -> Optional[Image.Image]:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "AbstractPowered-DatasetBuilder/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            raw = resp.read(48 * 1024 * 1024 + 1)
+        if len(raw) > 48 * 1024 * 1024:
+            return None
         with Image.open(io.BytesIO(raw)) as im0:
             ow, oh = im0.size
-            if ow * oh > 120_000_000:
+            if ow * oh > 80_000_000:
                 return None
             if min(ow, oh) >= 2048 and im0.format == "JPEG":
                 im0.draft("RGB", (2688, 2688))
@@ -493,6 +558,68 @@ def _fetch_s3_image(url: str, *, timeout: int = 18) -> Optional[Image.Image]:
             return im0.convert("RGB")
     except Exception:
         return None
+
+
+def _fetch_and_prepare_s3_photo(
+    url: str,
+    *,
+    min_short_side: int = 1024,
+    max_aspect: float = 2.0,
+    reject_white_document: bool = True,
+    min_sharpness: float = 4.5,
+    max_side: int = 1344,
+    webp_q: int = 94,
+    make_thumb: bool = False,
+    timeout: int = 18,
+) -> Tuple[bool, str, Optional[bytes], int, int, int, Optional[Image.Image]]:
+    """Worker-thread fetch + visual gate + dHash + WebP encode (frees full-res PIL immediately to prevent OOM)."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "AbstractPowered-DatasetBuilder/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(48 * 1024 * 1024 + 1)
+        if not raw or len(raw) > 48 * 1024 * 1024:
+            return False, "http_or_decode", None, 0, 0, 0, None
+        with Image.open(io.BytesIO(raw)) as im0:
+            ow, oh = im0.size
+            short_s, long_s = min(ow, oh), max(ow, oh)
+            if short_s < int(min_short_side):
+                return False, "vis_res", None, 0, 0, 0, None
+            if float(long_s) / max(1.0, float(short_s)) > float(max_aspect):
+                return False, "vis_aspect", None, 0, 0, 0, None
+            if ow * oh > 80_000_000:
+                return False, "http_or_decode", None, 0, 0, 0, None
+            if short_s >= 2048 and im0.format == "JPEG":
+                im0.draft("RGB", (2688, 2688))
+            im0.load()
+            im = im0.convert("RGB")
+        del raw
+    except Exception:
+        return False, "http_or_decode", None, 0, 0, 0, None
+
+    try:
+        ok, why = passes_real_photo_visual_gate(
+            im,
+            min_short_side=min_short_side,
+            max_aspect=max_aspect,
+            reject_white_document=reject_white_document,
+            min_sharpness=min_sharpness,
+        )
+        if not ok:
+            return False, f"vis_{why}", None, 0, 0, 0, None
+        dh = compute_dhash64(im)
+        webp_b, w, h = _encode_webp(im, max_side=max_side, quality=webp_q)
+        thumb: Optional[Image.Image] = None
+        if make_thumb:
+            thumb = im.copy()
+            thumb.thumbnail((320, 320), Image.LANCZOS)
+        return True, "ok", webp_b, w, h, dh, thumb
+    except Exception:
+        return False, "http_or_decode", None, 0, 0, 0, None
+    finally:
+        try:
+            im.close()
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- 1. Megalith-CC0 v3 Whole Photos
@@ -503,7 +630,7 @@ def pack_megalith_cc0_v3(
     *,
     batch: int,
     new_quota: int,
-    workers: int = 32,
+    workers: int = 16,
 ) -> Dict[str, Any]:
     ds = "megalith_cc0_v3"
     batch_tag = f"batch{batch}"
@@ -525,6 +652,7 @@ def pack_megalith_cc0_v3(
     parts = [f"megalith-cc0.part{i:02d}.parquet" for i in (range(0, 5) if batch == 1 else range(5, 9))]
     seen_hashes: Set[str] = set()
     want_cols = ["id", "url", "caption", "width", "height", "hash", "license", "aesthetic_score", "aesthetic_crop_id"]
+    chunk_sz = max(16, min(32, int(workers) * 2))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=int(workers)) as ex:
         for p_name in parts:
@@ -565,7 +693,6 @@ def pack_megalith_cc0_v3(
                         continue
                     bkt = classify_megalith_gap_bucket(cap_s)
                     if bucket_counts[bkt] >= bucket_caps[bkt]:
-                        # Allow spillover into general only once all non-general buckets are >= 90% full
                         continue
                     url = str(r.get("url") or "").strip()
                     if not url.startswith("http"):
@@ -577,36 +704,49 @@ def pack_megalith_cc0_v3(
 
                 if not candidates:
                     continue
-                # Fetch up to 256 candidates concurrently per micro-batch
-                for ci in range(0, len(candidates), 128):
+                for ci in range(0, len(candidates), chunk_sz):
                     if wr.new_rows >= new_quota:
                         break
-                    chunk = candidates[ci : ci + 128]
-                    futs = [ex.submit(_fetch_s3_image, r["url"]) for r, _ in chunk]
-                    for (r, bkt), fut in zip(chunk, futs):
-                        if wr.new_rows >= new_quota:
-                            break
-                        if bucket_counts[bkt] >= bucket_caps[bkt]:
-                            continue
-                        im = fut.result()
-                        if im is None:
-                            rejected["http_or_decode"] += 1
-                            continue
-                        ok, why = passes_real_photo_visual_gate(
-                            im, min_short_side=1024, max_aspect=2.0, reject_white_document=True, min_sharpness=4.5
+                    chunk = candidates[ci : ci + chunk_sz]
+                    need_thumb = len(wr.audit_tiles) < 24 and not (wr.dst_dir / "_audit_sheet_24.png").is_file()
+                    futs = [
+                        ex.submit(
+                            _fetch_and_prepare_s3_photo,
+                            r["url"],
+                            min_short_side=1024,
+                            max_aspect=2.0,
+                            reject_white_document=True,
+                            min_sharpness=4.5,
+                            max_side=wr.max_side,
+                            webp_q=wr.webp_q,
+                            make_thumb=need_thumb,
                         )
-                        if not ok:
-                            rejected[f"vis_{why}"] += 1
+                        for r, _ in chunk
+                    ]
+                    for (r, bkt), fut in zip(chunk, futs):
+                        ok, why, webp_b, w, h, dh, thumb = fut.result()
+                        if wr.new_rows >= new_quota or bucket_counts[bkt] >= bucket_caps[bkt]:
+                            if thumb is not None:
+                                thumb.close()
+                            continue
+                        if not ok or webp_b is None:
+                            rejected[why] += 1
+                            if thumb is not None:
+                                thumb.close()
                             continue
                         rid = str(r.get("id") or r.get("hash") or "")
-                        if wr.add_single(
+                        if wr.add_encoded(
                             sample_id=f"megacc0_v3_{rid[:20]}",
                             source="megalith_cc0_whole",
                             source_id=str(r.get("aesthetic_crop_id") or rid),
                             source_url=str(r.get("url") or ""),
                             license_tier="cc0_cdla",
                             license_str="CC0-1.0",
-                            im=im,
+                            webp_b=webp_b,
+                            w=w,
+                            h=h,
+                            dh=dh,
+                            thumb=thumb,
                             val_fraction=sp["val_fraction"],
                             helper_caption=str(r.get("caption") or ""),
                             gap_bucket=bkt,
@@ -614,6 +754,7 @@ def pack_megalith_cc0_v3(
                             bucket_counts[bkt] += 1
                         else:
                             rejected["dhash_dup"] += 1
+                del rows, candidates
             del pf
             _safe_rm(lp)
             _release_mem()
@@ -636,7 +777,7 @@ def pack_pd12m_source_cc0(
     target_source: str,
     batch: int,
     new_quota: int,
-    workers: int = 32,
+    workers: int = 16,
 ) -> Dict[str, Any]:
     """Select strictly in `Spawning/PD12M/metadata/*.parquet` (`source == target_source` & CC0-1.0 URL)."""
     batch_tag = f"batch{batch}"
@@ -657,6 +798,7 @@ def pack_pd12m_source_cc0(
     per_meta_cap = max(350, (new_quota // max(1, len(shard_range))) + 150)
     want_cols = ["id", "url", "caption", "width", "height", "hash", "license", "source"]
     is_inat = target_source.lower() == "inaturalist"
+    chunk_sz = max(16, min(32, int(workers) * 2))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=int(workers)) as ex:
         for si in shard_range:
@@ -708,38 +850,50 @@ def pack_pd12m_source_cc0(
                         seen_hashes.add(h_val)
                     candidates.append(r)
 
-                for ci in range(0, len(candidates), 128):
+                for ci in range(0, len(candidates), chunk_sz):
                     if wr.new_rows >= new_quota or meta_taken >= per_meta_cap:
                         break
-                    chunk = candidates[ci : ci + 128]
-                    futs = [ex.submit(_fetch_s3_image, r["url"]) for r in chunk]
-                    for r, fut in zip(chunk, futs):
-                        if wr.new_rows >= new_quota or meta_taken >= per_meta_cap:
-                            break
-                        im = fut.result()
-                        if im is None:
-                            rejected["http_or_decode"] += 1
-                            continue
-                        ok, why = passes_real_photo_visual_gate(
-                            im,
+                    chunk = candidates[ci : ci + chunk_sz]
+                    need_thumb = len(wr.audit_tiles) < 24 and not (wr.dst_dir / "_audit_sheet_24.png").is_file()
+                    futs = [
+                        ex.submit(
+                            _fetch_and_prepare_s3_photo,
+                            r["url"],
                             min_short_side=1024,
                             max_aspect=2.1,
                             reject_white_document=True,
                             min_sharpness=(5.5 if is_inat else 4.5),
+                            max_side=wr.max_side,
+                            webp_q=wr.webp_q,
+                            make_thumb=need_thumb,
                         )
-                        if not ok:
-                            rejected[f"vis_{why}"] += 1
+                        for r in chunk
+                    ]
+                    for r, fut in zip(chunk, futs):
+                        ok, why, webp_b, w, h, dh, thumb = fut.result()
+                        if wr.new_rows >= new_quota or meta_taken >= per_meta_cap:
+                            if thumb is not None:
+                                thumb.close()
+                            continue
+                        if not ok or webp_b is None:
+                            rejected[why] += 1
+                            if thumb is not None:
+                                thumb.close()
                             continue
                         rid = str(r.get("id") or r.get("hash") or "")
                         prefix = "pd12m_inat" if is_inat else "pd12m_wiki"
-                        if wr.add_single(
+                        if wr.add_encoded(
                             sample_id=f"{prefix}_cc0_{rid[:20]}",
                             source=f"pd12m:{target_source}",
                             source_id=rid,
                             source_url=str(r.get("url") or ""),
                             license_tier="cc0_cdla",
                             license_str="CC0-1.0",
-                            im=im,
+                            webp_b=webp_b,
+                            w=w,
+                            h=h,
+                            dh=dh,
+                            thumb=thumb,
                             val_fraction=sp["val_fraction"],
                             helper_caption=str(r.get("caption") or ""),
                             gap_bucket=("wildlife_flora" if is_inat else "wikimedia_real"),
@@ -748,6 +902,7 @@ def pack_pd12m_source_cc0(
                             meta_taken += 1
                         else:
                             rejected["dhash_dup"] += 1
+                del candidates
             del pf
             _safe_rm(lp)
             _release_mem()
@@ -918,17 +1073,51 @@ def pack_infinigen_3d_v2_clean(dst_root: Path, tmp_root: Path, quota: int) -> Di
     dst_dir = dst_root / ds
     dst_dir.mkdir(parents=True, exist_ok=True)
     # Rewrite dataset name inside parquets cleanly to `infinigen_3d_v2_clean`
+    audit_tiles: List[Tuple[Image.Image, str]] = []
+    sheet_p = dst_dir / "_audit_sheet_24.png"
     for pq_p in sorted(src_dir.glob("shard_*.parquet")):
         tbl = pq.read_table(pq_p)
         rows = tbl.to_pylist()
         for r in rows:
             r["dataset"] = ds
-            r["sample_id"] = str(r["sample_id"]).replace("infinigen3d_v2_", "infinigen3d_v2clean_")
-            r["source_url"] = f"https://huggingface.co/datasets/juliadollis/infinigen-curvatura-v2"
+            sid = str(r["sample_id"])
+            if "infinigen3d_v2_" in sid:
+                sid = sid.replace("infinigen3d_v2_", "infinigen_v2clean_")
+            elif "infinigen_v2_" in sid:
+                sid = sid.replace("infinigen_v2_", "infinigen_v2clean_")
+            r["sample_id"] = sid
+            r["source_url"] = "https://huggingface.co/datasets/juliadollis/infinigen-curvatura-v2"
+            if len(audit_tiles) < 24 and not sheet_p.is_file() and r.get("image_webp"):
+                try:
+                    with Image.open(io.BytesIO(bytes(r["image_webp"]))) as im0:
+                        th = im0.convert("RGB")
+                        th.thumbnail((320, 320), Image.LANCZOS)
+                        audit_tiles.append((th, f"{r.get('width', 0)}x{r.get('height', 0)} 3d"))
+                except Exception:
+                    pass
         out_lp = tmp_root / pq_p.name
         pq.write_table(pa.Table.from_pylist(rows), out_lp, compression="zstd", compression_level=3)
         _mirror_verified(out_lp, dst_dir / pq_p.name)
         _safe_rm(out_lp)
+        del tbl, rows
+        _release_mem()
+    if audit_tiles and not sheet_p.is_file():
+        cols, rows_n = 6, 4
+        tw, th_px = 320, 344
+        canvas = Image.new("RGB", (cols * tw, rows_n * th_px), (18, 18, 22))
+        draw = ImageDraw.Draw(canvas)
+        for idx, (tile, lbl) in enumerate(audit_tiles[:24]):
+            rr, cc = divmod(idx, cols)
+            ox, oy = cc * tw, rr * th_px
+            px = ox + (tw - tile.size[0]) // 2
+            py = oy + (320 - tile.size[1]) // 2
+            canvas.paste(tile, (px, py))
+            draw.text((ox + 8, oy + 324), f"#{idx:02d} {lbl[:30]}", fill=(225, 225, 235))
+        lp_sheet = tmp_root / f"{ds}_audit_sheet_24.png"
+        canvas.save(lp_sheet, format="PNG")
+        _mirror_verified(lp_sheet, sheet_p)
+        _safe_rm(lp_sheet)
+        print(f"  [AUDIT SHEET] {sheet_p}", flush=True)
     done_lp = tmp_root / "_DONE.json"
     done_lp.write_text(json.dumps({**rec, "dataset": ds}, indent=2) + "\n", encoding="utf-8")
     _mirror_verified(done_lp, marker)
@@ -969,7 +1158,7 @@ def main() -> int:
         help="Comma-separated Wave E datasets to pack",
     )
     ap.add_argument("--quota-scale", type=float, default=1.0)
-    ap.add_argument("--workers", type=int, default=32)
+    ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
 
     dst_root = Path(args.volume_v2_dir)
