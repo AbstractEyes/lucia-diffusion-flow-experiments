@@ -170,3 +170,60 @@ def test_train_set_registry_and_firewall() -> None:
     bad_nc = dict(good_row, sample_id="w7a_oe_1234", license_tier="mit")
     with pytest.raises(ValueError, match="HARD FIREWALL"):
         build_train_set_arrow_table([bad_nc])
+
+
+def test_multilingual_ocr_script_detection_and_grounding() -> None:
+    from core_v2_factory.multilingual_ocr_gate import (
+        detect_text_scripts,
+        ensure_multilingual_ocr_grounding,
+        format_ocr_helper_context,
+        format_scripts_human,
+        parse_rapidocr_result,
+    )
+
+    assert detect_text_scripts("仰仪 Paleolithic") == ["chinese_cjk", "latin"]
+    assert format_scripts_human(["chinese_cjk", "latin"]) == "Chinese and English"
+    assert detect_text_scripts("氷河期の日本列島") == ["chinese_cjk", "japanese_kana"]
+    assert format_scripts_human(["chinese_cjk", "japanese_kana"]) == "Japanese"
+    assert detect_text_scripts("서울특별시") == ["korean_hangul"]
+
+    # Simulate RapidOCR tuple output: high-confidence Chinese + English plaque + low-confidence noise
+    raw = (
+        [
+            [[[100, 100], [420, 100], [420, 180], [100, 180]], "仰仪", 0.94],
+            [[[100, 200], [560, 200], [560, 260], [100, 260]], "Paleolithic Period", 0.91],
+            [[[10, 10], [20, 10], [20, 20], [10, 20]], "x", 0.99],         # stray 1-char Latin noise -> dropped
+            [[[50, 50], [300, 50], [300, 100], [50, 100]], "blurry", 0.41], # low score -> dropped
+        ],
+        0.11,
+    )
+    rec = parse_rapidocr_result(raw, img_w=1024, img_h=1024)
+    assert rec["has_non_latin_text"] is True
+    assert rec["ocr_lines"] == ["仰仪", "Paleolithic Period"]
+    assert rec["ocr_scripts"] == ["chinese_cjk", "latin"]
+
+    hint = format_ocr_helper_context(rec)
+    assert 'Visible Chinese and English text (OCR): "仰仪", "Paleolithic Period".' == hint
+
+    p, c, d = ensure_multilingual_ocr_grounding(
+        "A stone museum plaque outdoors.",
+        "A gray stone museum plaque with carved lettering.",
+        "SEE: gray stone museum plaque\ncheck: outdoor daylight",
+        rec,
+    )
+    assert 'Visible Chinese and English text reads "仰仪", "Paleolithic Period".' in p
+    assert 'Visible Chinese and English text reads "仰仪", "Paleolithic Period".' in c
+    assert "仰仪" in d and "check:" in d
+
+    # Idempotency: calling twice must NOT duplicate the OCR clause!
+    p2, c2, d2 = ensure_multilingual_ocr_grounding(p, c, d, rec)
+    assert p2 == p and c2 == c and d2 == d
+
+    # Pure text-free image: zero modification
+    empty = parse_rapidocr_result(([], 0.05), img_w=1024, img_h=1024)
+    assert empty["has_non_latin_text"] is False
+    assert format_ocr_helper_context(empty) == ""
+    assert ensure_multilingual_ocr_grounding("A forest trail.", "A forest trail.", "SEE: forest", empty) == (
+        "A forest trail.", "A forest trail.", "SEE: forest",
+    )
+

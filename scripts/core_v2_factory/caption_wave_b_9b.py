@@ -51,6 +51,12 @@ from wave_b_specs import (
     wd14_tags_have_anime_sheet_block,
     wd14_tags_have_safety_block,
 )
+from multilingual_ocr_gate import (
+    MultilingualOCRBatchRunner,
+    empty_ocr_record,
+    ensure_multilingual_ocr_grounding,
+    format_ocr_helper_context,
+)
 from wave_d_text_prompts import normalize_ocr_text
 
 EXTRACTION_REPO = "AbstractPhil/qwen-thinking-images"
@@ -258,8 +264,13 @@ def _caption_worker(args: argparse.Namespace) -> int:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     t_global = time.monotonic()
     total_done = 0
+    ocr_runner = MultilingualOCRBatchRunner(num_workers=2, intra_threads=2)
+    print(f"[CAP-V2 r{args.rank}/{args.world}] Multilingual OCR ready: available={ocr_runner.available} backend={ocr_runner.backend}", flush=True)
+    from concurrent.futures import ThreadPoolExecutor as _BgExec
+    ocr_bg = _BgExec(max_workers=1)
 
-    for sh_idx, (ds, rem_pq) in enumerate(my_shards):
+    try:
+      for sh_idx, (ds, rem_pq) in enumerate(my_shards):
         t_sh = time.monotonic()
         is_edit = bool(WAVE_B_SPECS.get(ds, {}).get("is_edit_pair", False))
         local_pq = work_dir / f"{ds}_{rem_pq.name}"
@@ -302,13 +313,18 @@ def _caption_worker(args: argparse.Namespace) -> int:
             pass1_reject.append(None)
             surviving_idx.append(i)
 
-        # --- PASS 2: Base Qwen3.5-9B Plain English (`disable_adapter()`) on survivors ---
+        # --- PASS 1.5 (CPU async) + PASS 2 (GPU): Overlap Multilingual OCR with Base Qwen3.5-9B ---
         p2_imgs = [imgs_all[i] for i in surviving_idx]
+        run_ocr_here = bool(ocr_runner.available and p2_imgs and ds not in WAVE_D_TEXT_DATASETS)
+        ocr_fut = ocr_bg.submit(ocr_runner.read_batch, p2_imgs) if run_ocr_here else None
         p2_caps = (
             writer.generate_plain_captions_batch(p2_imgs, preset="detailed", max_new_tokens=160, batch_size=bs)
             if p2_imgs
             else []
         )
+        ocr_list = ocr_fut.result() if ocr_fut is not None else [empty_ocr_record() for _ in p2_imgs]
+        ocr_map: Dict[int, Dict[str, Any]] = {idx_orig: rec for idx_orig, rec in zip(surviving_idx, ocr_list)}
+
         plain_map: Dict[int, str] = {}
         pass2_survivors: List[int] = []
         for idx_orig, pc in zip(surviving_idx, p2_caps):
@@ -328,7 +344,10 @@ def _caption_worker(args: argparse.Namespace) -> int:
                 writer.model.merge_adapter()
                 writer._merged = True
             p3_imgs = [imgs_all[i] for i in pass2_survivors]
-            p3_caps = [plain_map[i] for i in pass2_survivors]
+            p3_caps = []
+            for i in pass2_survivors:
+                hint = format_ocr_helper_context(ocr_map.get(i))
+                p3_caps.append(f"{plain_map[i]} {hint}".strip() if hint else plain_map[i])
             p3_tags = [tags_all[i] for i in pass2_survivors]
             docs = writer.generate_lucia_docs_batch(
                 p3_imgs,
@@ -355,6 +374,7 @@ def _caption_worker(args: argparse.Namespace) -> int:
         n_kept = 0
         n_p3 = 0
         n_wf = 0
+        n_ocr_nonlatin = 0
         rej_counts = collections.Counter()
         up_repo = str(WAVE_B_SPECS.get(ds, {}).get("repo") or "")
         with local_out.open("w", encoding="utf-8") as fh:
@@ -365,12 +385,18 @@ def _caption_worker(args: argparse.Namespace) -> int:
                 tg = tags_all[i]
                 pc = plain_map.get(i, "")
                 doc = docs_map.get(i)
+                ocr_rec = ocr_map.get(i) or empty_ocr_record()
                 meta_d: Dict[str, Any] = {
                     "width": it["width"],
                     "height": it["height"],
                     "shard": rem_pq.name,
                     "upstream_repo": up_repo,
                 }
+                if ocr_rec.get("ocr_lines"):
+                    meta_d["ocr_text"] = ocr_rec["ocr_text"]
+                    meta_d["ocr_scripts"] = ocr_rec["ocr_scripts"]
+                    meta_d["has_non_latin_text"] = bool(ocr_rec["has_non_latin_text"])
+                    meta_d["ocr_boxes"] = ocr_rec["ocr_boxes"]
                 if is_edit:
                     meta_d["pair_id"] = it["pair_id"]
                     meta_d["pair_role"] = "source" if it["pair_role"] == "src" else "edited"
@@ -420,6 +446,16 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         )
                         meta_d["rendered_text"] = rtxt_gt
                         meta_d["prompt_format"] = "rendered_text_verbatim"
+                    elif ocr_rec.get("ocr_lines"):
+                        prompt_txt, caption_txt, raw_doc = ensure_multilingual_ocr_grounding(
+                            prompt_txt, caption_txt, raw_doc, ocr_rec
+                        )
+                        if ocr_rec.get("has_non_latin_text"):
+                            n_ocr_nonlatin += 1
+                            extra_script_tags = ["visible_text_ocr", "has_non_latin_text"] + [
+                                f"script:{sc}" for sc in ocr_rec.get("ocr_scripts", [])
+                            ]
+                            final_tags = ", ".join(merge_helper_tags(final_tags, extra_script_tags))
 
                     if not doc.is_well_formed:
                         why = "malformed_lucia_doc"
@@ -452,6 +488,9 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         "rejected": why,
                         "pass1_qwen_text": pc,
                         "wd_tags": final_tags,
+                        "ocr_text": ocr_rec.get("ocr_text", ""),
+                        "ocr_scripts": ocr_rec.get("ocr_scripts", []),
+                        "has_non_latin_text": bool(ocr_rec.get("has_non_latin_text", False)),
                         "image": {"width": it["width"], "height": it["height"]},
                         "image_spec": img_spec,
                         "metadata": meta_d,
@@ -479,6 +518,9 @@ def _caption_worker(args: argparse.Namespace) -> int:
                         "rejected": why,
                         "pass1_qwen_text": pc,
                         "wd_tags": tg,
+                        "ocr_text": ocr_rec.get("ocr_text", ""),
+                        "ocr_scripts": ocr_rec.get("ocr_scripts", []),
+                        "has_non_latin_text": bool(ocr_rec.get("has_non_latin_text", False)),
                         "image": {"width": it["width"], "height": it["height"]},
                         "image_spec": img_spec,
                         "metadata": meta_d,
@@ -496,10 +538,13 @@ def _caption_worker(args: argparse.Namespace) -> int:
         print(
             f"[CAP-V2 r{args.rank} {sh_idx+1}/{len(my_shards)}] {ds}/{rem_pq.name}: "
             f"{len(items):,} imgs | kept={n_kept:,} ({100.0*n_kept/max(1,len(items)):.1f}%) | "
-            f"wf_p3={n_wf:,}/{n_p3:,} ({100.0*n_wf/max(1,n_p3):.1f}%) | "
+            f"wf_p3={n_wf:,}/{n_p3:,} ({100.0*n_wf/max(1,n_p3):.1f}%) | nonlatin_ocr={n_ocr_nonlatin:,} | "
             f"{dt_sh:.1f}s ({rate_hr:.0f} img/hr/GPU) | rej={dict(rej_counts)}",
             flush=True,
         )
+    finally:
+        ocr_bg.shutdown(wait=False)
+        ocr_runner.shutdown()
 
     dt_tot = time.monotonic() - t_global
     print(f"[CAP-V2 r{args.rank} COMPLETE] {total_done:,} imgs in {dt_tot/60:.1f} min ({total_done/max(dt_tot,1)*3600:.0f} img/hr/GPU)", flush=True)

@@ -82,8 +82,10 @@ BW_MONOCHROME_RE = re.compile(
 
 ARCHIVAL_DOCUMENT_RE = re.compile(
     r"\b(manuscript|newspaper|page\s+of|sheet\s+music|map\s+of|blueprint|diagram|chart|graph|table\s+of|"
-    r"engraving|lithograph|woodcut|etching|postcard|stamp|seal|coat\s+of\s+arms|flag\s+of|logo\s+of|"
-    r"herbarium|specimen\s+sheet|museum\s+label|microscope\s+slide|petri\s+dish|x-ray|radiograph|"
+    r"engraving|lithograph|woodcut|etching|caricature|editorial\s+cartoon|hand-colored\s+print|"
+    r"postcard|stamp|seal|coat\s+of\s+arms|flag\s+of|logo\s+of|"
+    r"herbarium|specimen\s+sheet|museum\s+label|microscope\s+slide|micrograph|histology|cell\s+wall|"
+    r"cross\s+section\s+of|petri\s+dish|x-ray|radiograph|µm|micrometer\s+scale|"
     r"archival\s+scan|book\s+cover|title\s+page|scanned\s+page|vintage\s+photo|19th\s+century|18\d\d|19[0-4]\d)\b",
     re.IGNORECASE,
 )
