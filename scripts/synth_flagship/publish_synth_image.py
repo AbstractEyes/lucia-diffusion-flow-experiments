@@ -573,10 +573,12 @@ def grandfather_all_volume_datasets(
     target_repo: str = TARGET_REPO,
     work_dir: Path,
     skip_existing_remote: bool = True,
+    exclude_splits: Optional[Sequence[str]] = None,
     max_rows: int = 0,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     existing_splits: set[str] = set()
+    excl = {str(x).strip() for x in (exclude_splits or ()) if str(x).strip()}
     if skip_existing_remote and not dry_run:
         try:
             for f in api.list_repo_files(target_repo, repo_type="dataset"):
@@ -587,6 +589,10 @@ def grandfather_all_volume_datasets(
 
     results: Dict[str, Any] = {}
     for ds_name, sp_name in VOLUME_GRANDFATHER_MAP:
+        if sp_name in excl or ds_name in excl:
+            print(f"[SynthImage] Excluding volume split '{sp_name}' by request")
+            results[sp_name] = {"skipped": "excluded"}
+            continue
         if skip_existing_remote and sp_name in existing_splits:
             print(f"[SynthImage] Skipping already-published volume split '{sp_name}'")
             results[sp_name] = {"skipped": "already_on_hf"}
@@ -623,6 +629,7 @@ def main() -> int:
     ap.add_argument("--from-re-bases", action="store_true", help="Grandfather clean synthetic RE base scenes.")
     ap.add_argument("--from-volume-dataset", default=None, help="Volume dataset folder name under --volume-dir.")
     ap.add_argument("--grandfather-all-volume", action="store_true", help="Scan volume roots and grandfather all synthetic splits.")
+    ap.add_argument("--exclude-splits", nargs="*", default=None, help="Splits/datasets to skip during --grandfather-all-volume.")
     ap.add_argument("--volume-dir", default="/workspace/datasets/commercial_highres_v2")
     ap.add_argument("--extra-volume-dirs", nargs="*", default=[
         "/workspace/datasets/commercial_highres_v1",
@@ -659,6 +666,7 @@ def main() -> int:
             target_repo=args.target_repo,
             work_dir=work_dir,
             skip_existing_remote=(not args.force),
+            exclude_splits=args.exclude_splits,
             max_rows=args.max_rows,
             dry_run=args.dry_run,
         )
