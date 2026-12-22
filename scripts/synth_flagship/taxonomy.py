@@ -588,6 +588,14 @@ _IP_BRAND_WATERMARK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_LOW_VALUE_OR_PII_DOC_RE = re.compile(
+    r"\b(medical\s+report|mri\s+scan|an\s+mri|x-?ray|radiograph|ct\s+scan|ultrasound|"
+    r"patient\s+[A-Z][a-z]+|clinical\s+chart|lab\s+report|prescription\s+label|"
+    r"passport|driver'?s\s+license|birth\s+certificate|social\s+security|"
+    r"screenshot\s+of|spreadsheet|invoice\s+document|tax\s+form)\b",
+    re.IGNORECASE,
+)
+
 _SECTION_TAG_RE = re.compile(r"^\s*\[([A-Z0-9_ -]+)\]\s*(.*)$")
 
 
@@ -656,6 +664,8 @@ def sanitize_scenedoc_for_translation(
     if _SAFETY_BLOCK_RE.search(raw_blob):
         return None
     if _IP_BRAND_WATERMARK_RE.search(raw_blob):
+        return None
+    if _LOW_VALUE_OR_PII_DOC_RE.search(raw_blob):
         return None
 
     secs = parse_scenedoc_sections(scenedoc)
