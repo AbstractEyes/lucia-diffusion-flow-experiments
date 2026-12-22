@@ -211,8 +211,7 @@ def grandfather_re_synthetic_bases(
         check_obj = {
             "license_tier": srow.get("license_tier") or "",
             "scene_family_id": srow.get("scene_family_id") or "",
-            "source_id": srow.get("source_sample_id") or "",
-            "source": srow.get("source_dataset") or "",
+            "source_id": srow.get("base_image_repo_path") or "",
             "source_tag": srow.get("canonical_base_tag") or "",
         }
         if row_has_quarantined_nc_lineage(check_obj):
