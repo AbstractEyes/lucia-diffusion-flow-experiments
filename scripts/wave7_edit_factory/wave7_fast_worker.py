@@ -1051,17 +1051,34 @@ def run_generate_mode(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    # 1. Harvest ALL pure-Apache bases (60% Tier-A UNSEEN + 40% Tier-B Already-Lucia-9B Captioned!)
+    # 1. Harvest pure-Apache bases (either SynthImage Wave 10 splits OR legacy Wave 7 Tier-A/B)
     t_h0 = time.monotonic()
-    blueprints = w7bp.build_worker_blueprints(
-        work_dir=work_dir,
-        worker_idx=int(args.worker_idx),
-        num_workers=int(args.num_workers),
-        total_scenes_this_worker=int(args.total_scenes),
-        edits_per_scene=int(args.edits_per_scene),
-        hf_token=tok,
-        seed=int(args.seed),
-    )
+    if getattr(args, "synth_image_splits", None):
+        _sf_dir = str(_SCRIPTS_DIR / "synth_flagship")
+        if _sf_dir not in sys.path:
+            sys.path.insert(0, _sf_dir)
+        from synth_edit_wave10 import build_wave10_blueprints_from_synth_image
+        blueprints = build_wave10_blueprints_from_synth_image(
+            synth_image_root=Path(args.synth_image_root),
+            split_names=list(args.synth_image_splits),
+            out_img_dir=work_dir / "base_images",
+            worker_idx=int(args.worker_idx),
+            num_workers=int(args.num_workers),
+            total_scenes=int(args.total_scenes),
+            edits_per_scene=int(args.edits_per_scene),
+            thin_task_boost=(not bool(getattr(args, "no_thin_task_boost", False))),
+            seed=int(args.seed),
+        )
+    else:
+        blueprints = w7bp.build_worker_blueprints(
+            work_dir=work_dir,
+            worker_idx=int(args.worker_idx),
+            num_workers=int(args.num_workers),
+            total_scenes_this_worker=int(args.total_scenes),
+            edits_per_scene=int(args.edits_per_scene),
+            hf_token=tok,
+            seed=int(args.seed),
+        )
     print(f"[HARVEST DONE] w{args.worker_idx}: {len(blueprints)} scenes ready in {time.monotonic()-t_h0:.1f}s", flush=True)
     if not blueprints:
         raise RuntimeError(f"Worker {args.worker_idx} harvested 0 base scenes!")
@@ -1724,6 +1741,9 @@ def main() -> int:
     ap.add_argument("--edit-steps", type=int, default=8)
     ap.add_argument("--caption-batch-size", type=int, default=12)
     ap.add_argument("--seed", type=int, default=20261220)
+    ap.add_argument("--synth-image-root", type=str, default="/workspace/datasets/synth_image")
+    ap.add_argument("--synth-image-splits", nargs="*", default=None, help="Optional SynthImage splits for pure-Apache Wave 10 edit generation.")
+    ap.add_argument("--no-thin-task-boost", action="store_true")
     ap.add_argument("--do-ship", action="store_true")
     ap.add_argument("--force-rerun", action="store_true")
     args = ap.parse_args()

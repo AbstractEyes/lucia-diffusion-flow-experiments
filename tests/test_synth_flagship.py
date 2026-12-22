@@ -202,3 +202,59 @@ def test_hf_viewer_arrow_tables_and_zero_source_pixels_invariant():
     emeta = json.loads(etbl.schema.metadata[b"huggingface"].decode("utf-8"))
     assert emeta["info"]["features"]["src_image"]["_type"] == "Image"
     assert emeta["info"]["features"]["dst_image"]["_type"] == "Image"
+
+
+def test_wave10_synth_edit_blueprint_builder_over_synth_image(tmp_path: Path):
+    from synth_edit_wave10 import build_wave10_blueprints_from_synth_image
+    from lucia_flow_exp.chicken_run.corpus import row_has_quarantined_nc_lineage
+
+    sp_dir = tmp_path / "synth_image" / "scenedoc_translated_w7_replacement"
+    sp_dir.mkdir(parents=True)
+    wb = _tiny_webp_bytes()
+    rows = [
+        {
+            "sample_id": "w7rep__hand_01",
+            "prompt": "An adult ceramicist shaping clay with both hands on a pottery wheel.",
+            "simple_prompt": "Adult hands shaping clay.",
+            "scenedoc": "see: An adult ceramicist holding a wet clay bowl with both hands.",
+            "webp_bytes": wb,
+        },
+        {
+            "sample_id": "w7rep__sign_02",
+            "prompt": "A sunny bakery storefront with a wooden sign above the doorway.",
+            "simple_prompt": "Bakery storefront sign.",
+            "scenedoc": "see: A sunlit wooden storefront sign reading BAKERY above a blue door.",
+            "webp_bytes": wb,
+        },
+        {
+            "sample_id": "w7rep__table_03",
+            "prompt": "A ceramic mug and brass lamp resting on a clean walnut tabletop.",
+            "simple_prompt": "Ceramic mug on wooden desk.",
+            "scenedoc": "see: A ceramic mug and brass lamp on a clean walnut tabletop.",
+            "webp_bytes": wb,
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), sp_dir / "shard_00000.parquet")
+
+    bps = build_wave10_blueprints_from_synth_image(
+        synth_image_root=tmp_path / "synth_image",
+        split_names=["scenedoc_translated_w7_replacement"],
+        out_img_dir=tmp_path / "out_imgs",
+        total_scenes=3,
+        edits_per_scene=4,
+        thin_task_boost=True,
+        seed=42,
+    )
+    assert len(bps) == 3
+    all_ops = set()
+    for b in bps:
+        assert b["license"] == "apache-2.0"
+        assert b["license_tier"] == "apache_2_0"
+        assert not row_has_quarantined_nc_lineage(b)
+        assert Path(b["base_local_path"]).is_file()
+        assert len(b["edits"]) == 4
+        for e in b["edits"]:
+            all_ops.add(e["op_type"])
+    assert "hand_repair" in all_ops
+    assert "text_edit" in all_ops
+
