@@ -626,12 +626,21 @@ def run_synthesis(args: argparse.Namespace) -> Dict[str, Any]:
                     sheet_p = local_dir / f"{split_name}_shard{g_idx:05d}_audit.png"
                     _make_audit_sheet(audit_tiles, sheet_p)
                     ops.append(CommitOperationAdd(path_in_repo=f"audits/{sheet_p.name}", path_or_fileobj=str(sheet_p)))
-                api.create_commit(
-                    repo_id=args.target_repo,
-                    repo_type="dataset",
-                    operations=ops,
-                    commit_message=f"Add {split_name} shard {g_idx:05d} ({len(hf_rows)} imgs, Apache-2.0)",
-                )
+                for _att in range(6):
+                    try:
+                        api.create_commit(
+                            repo_id=args.target_repo,
+                            repo_type="dataset",
+                            operations=ops,
+                            commit_message=f"Add {split_name} shard {g_idx:05d} ({len(hf_rows)} imgs, Apache-2.0)",
+                        )
+                        break
+                    except Exception as _ce:
+                        if _att == 5:
+                            raise
+                        _wait = 3.0 * (2 ** _att) + (g_idx % 5)
+                        print(f"  [HF COMMIT RETRY {_att+1}/6] {type(_ce).__name__}: {_ce} -> sleeping {_wait:.1f}s", flush=True)
+                        time.sleep(_wait)
                 uploaded_shards.append(hf_rel)
                 local_hf_pq.unlink(missing_ok=True)
             local_vol_pq.unlink(missing_ok=True)
