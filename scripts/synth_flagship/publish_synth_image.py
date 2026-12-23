@@ -22,7 +22,10 @@ import hashlib
 import io
 import json
 import os
+import random
+import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -38,11 +41,70 @@ for _p in (str(_THIS_DIR), str(_SCRIPTS_DIR), str(_ROOT_DIR / "src"), "/home/ant
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from lucia_flow_exp.chicken_run.corpus import row_has_quarantined_nc_lineage
+try:
+    from lucia_flow_exp.chicken_run.corpus import row_has_quarantined_nc_lineage
+except ImportError:
+    _QUARANTINED_DS_FALLBACK = frozenset({
+        "omniedit_3d", "omniedit_w2", "omniedit_humans_w3", "omniedit_general_v2",
+        "omniedit_style_cartoon_v2", "omniedit_style_anime_v2", "flickr2k_apache", "koala_stock_cc0_v2",
+    })
+    _QUARANTINED_RE_FALLBACK = re.compile(
+        r"(cosxl|tier_a_omniedit|oestyle_|omniedit_unseen|omniedit_tier_a|"
+        r"TIGER-Lab/OmniEdit|yangtao9009/Flickr2K|KoalaAI/StockImages|"
+        r"^(?:omniedit-task_|flickr2k-)|"
+        r"(?:^|[^a-z0-9])w\d+[ab]_(?:oe|omniedit|flickr2k)(?:$|[^a-z0-9])|"
+        r"w7base_v2__(?:oe_|omniedit|flickr2k))",
+        re.IGNORECASE,
+    )
+
+    def row_has_quarantined_nc_lineage(row: Dict[str, Any]) -> bool:
+        ds = str(row.get("dataset") or "").strip()
+        if ds in _QUARANTINED_DS_FALLBACK:
+            return True
+        if str(row.get("license_tier") or "").strip().lower() == "mit":
+            return True
+        for key in ("source", "source_id", "sample_id", "scene_family_id", "pair_id", "source_tag", "source_repo"):
+            val = row.get(key)
+            if val and _QUARANTINED_RE_FALLBACK.search(str(val)):
+                return True
+        spec = row.get("image_spec_json") or row.get("image_spec")
+        if spec:
+            spec_s = spec if isinstance(spec, str) else json.dumps(spec, sort_keys=True)
+            if _QUARANTINED_RE_FALLBACK.search(spec_s):
+                return True
+        return False
+
 from synth_flagship.taxonomy import SYNTH_IMAGE_SPLIT_REGISTRY, parse_scenedoc_sections
 
 TARGET_REPO = "AbstractPhil/synth-image"
 PREP_REPO = "AbstractPhil/qwen-image-edit-extractions-prep"
+
+
+def _commit_with_retry(
+    api: HfApi,
+    *,
+    repo_id: str,
+    operations: List[CommitOperationAdd],
+    commit_message: str,
+    attempts: int = 6,
+) -> Any:
+    last_exc: Optional[Exception] = None
+    for att in range(1, max(1, attempts) + 1):
+        try:
+            return api.create_commit(
+                repo_id=repo_id,
+                repo_type="dataset",
+                operations=operations,
+                commit_message=commit_message,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if att >= attempts:
+                raise
+            sleep_s = min(60.0, (2.0 ** att) + random.uniform(0.5, 3.0))
+            print(f"[SynthImage] HF commit attempt {att}/{attempts} failed ({type(exc).__name__}: {exc}); retrying in {sleep_s:.1f}s", flush=True)
+            time.sleep(sleep_s)
+    raise RuntimeError(f"Unreachable commit retry failure: {last_exc}")
 
 
 def _get_hf_token() -> str:
@@ -375,9 +437,9 @@ def grandfather_volume_dataset(
         if not pending_ops:
             return
         if not dry_run:
-            api.create_commit(
+            _commit_with_retry(
+                api,
                 repo_id=target_repo,
-                repo_type="dataset",
                 operations=pending_ops,
                 commit_message=f"Update SynthImage split '{split_name}' ({len(pending_ops)} shard(s), verified Lucia 9B captions)",
             )
@@ -619,9 +681,9 @@ print(ds[0]["scenedoc"])
     (out_dir / "SYNTH_IMAGE_MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     if not dry_run:
-        api.create_commit(
+        _commit_with_retry(
+            api,
             repo_id=target_repo,
-            repo_type="dataset",
             operations=[
                 CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=str(out_dir / "README.md")),
                 CommitOperationAdd(path_in_repo="SYNTH_IMAGE_MANIFEST.json", path_or_fileobj=str(out_dir / "SYNTH_IMAGE_MANIFEST.json")),
