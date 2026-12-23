@@ -195,6 +195,13 @@ class HTTPRangeFile(io.RawIOBase):
         return k
 
 
+_SCENEDOC_FACET_SET = frozenset(SCENEDOC_FACETS)
+HAS_3D_RE = re.compile(
+    r"\b(depth of field|perspective|vanishing point|contact shadow|reflection|refraction|foreground|midground)\b",
+    re.I,
+)
+
+
 def _extract_scenedoc_facets(sd: str) -> Dict[str, str]:
     out: Dict[str, str] = {}
     if not sd:
@@ -205,12 +212,14 @@ def _extract_scenedoc_facets(sd: str) -> Dict[str, str]:
         ln = raw_ln.strip()
         if not ln:
             continue
-        m = re.match(r"^(see|hold|place|light|feel|check)\s*:\s*(.*)$", ln, re.I)
-        if m:
+        head, sep, tail = ln.partition(":")
+        hk = head.strip().lower() if sep else ""
+        if sep and hk in _SCENEDOC_FACET_SET:
             if cur_k is not None:
                 out[cur_k] = " ".join(buf).strip()
-            cur_k = m.group(1).lower()
-            buf = [m.group(2).strip()] if m.group(2).strip() else []
+            cur_k = hk
+            t = tail.strip()
+            buf = [t] if t else []
         elif cur_k is not None:
             buf.append(ln)
     if cur_k is not None:
@@ -459,7 +468,7 @@ def _classify_row_systems(
         split_name in ("infinigen_3d_v2_clean", "arb_objaverse_cc0_v2", "apply_texture_qwen")
         or "3d_cgi_pbr" in media
         or "claymation_miniature" in media
-        or bool(re.search(r"\b(depth of field|perspective|vanishing point|contact shadow|reflection|refraction|foreground|midground)\b", joined, re.I))
+        or bool(HAS_3D_RE.search(joined))
     )
 
     is_real_photo = split_name in REAL_SPLIT_HINT
@@ -789,6 +798,7 @@ def embed_prompts_minilm_onnx(
             print(f"[MINILM] Loaded cached embeddings {arr.shape} ({arr.dtype}) from {cache_npy}", flush=True)
             return arr.astype(np.float32), {"cached": True, "onnx_file": "cached", "shape": list(arr.shape)}
 
+    import tokenizers as _tok_mod
     import onnxruntime as ort
     from huggingface_hub import hf_hub_download
     from tokenizers import Tokenizer
@@ -802,8 +812,13 @@ def embed_prompts_minilm_onnx(
         chosen_onnx = "onnx/model_O3.onnx"
         model_path = hf_hub_download(MINILM_REPO, chosen_onnx)
 
-    cpu_cnt = os.cpu_count() or 4
-    n_sess = int(num_sessions) if num_sessions else max(1, min(4, cpu_cnt // 2))
+    # Use cgroup-aware affinity count (os.cpu_count() reports 192 host threads inside an 8-vCPU container!)
+    try:
+        cpu_cnt = len(os.sched_getaffinity(0))
+    except Exception:
+        cpu_cnt = os.cpu_count() or 4
+    cpu_cnt = max(1, min(int(cpu_cnt), 32))
+    n_sess = int(num_sessions) if num_sessions else max(1, min(4, cpu_cnt // 4 if cpu_cnt >= 8 else max(1, cpu_cnt // 2)))
     intra = max(1, cpu_cnt // n_sess)
 
     print(
@@ -817,7 +832,7 @@ def embed_prompts_minilm_onnx(
     chunks: List[np.ndarray] = [order[i : i + batch_size] for i in range(0, n, batch_size)]
 
     sessions: List[ort.InferenceSession] = []
-    tokenizers: List[Tokenizer] = []
+    compiled_tokenizers: List[Any] = []
     for _ in range(n_sess):
         so = ort.SessionOptions()
         so.intra_op_num_threads = intra
@@ -825,10 +840,17 @@ def embed_prompts_minilm_onnx(
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess = ort.InferenceSession(model_path, sess_options=so, providers=["CPUExecutionProvider"])
         tk = Tokenizer.from_file(tok_path)
-        tk.enable_truncation(max_length=max_length)
-        tk.enable_padding(pad_id=0, pad_token="[PAD]")
+        if hasattr(tk, "enable_truncation"):
+            tk.enable_truncation(max_length=max_length)
+            tk.enable_padding(pad_id=0, pad_token="[PAD]")
+            compiled_tk = tk
+        else:
+            # tokenizers >= 1.0.0 API
+            tk.truncation = _tok_mod.Truncation(max_length=max_length)
+            tk.padding = _tok_mod.Padding(pad_id=0, pad_token="[PAD]", length=None)
+            compiled_tk = tk.compile()
         sessions.append(sess)
-        tokenizers.append(tk)
+        compiled_tokenizers.append(compiled_tk)
 
     input_names = {inp.name for inp in sessions[0].get_inputs()}
     need_tti = "token_type_ids" in input_names
@@ -839,7 +861,7 @@ def embed_prompts_minilm_onnx(
 
     def _worker(wid: int) -> None:
         sess = sessions[wid]
-        tk = tokenizers[wid]
+        tk = compiled_tokenizers[wid]
         my_chunks = chunks[wid::n_sess]
         for ci, idxs in enumerate(my_chunks):
             batch_txt = [texts[int(j)] or "empty" for j in idxs]
