@@ -910,6 +910,183 @@ _SIMPLE_ASPECTS: Tuple[Tuple[str, int, int], ...] = (
 )
 
 
+_SIMPLE_DOMAINS_WAVE2: Dict[str, Dict[str, Sequence[str]]] = {
+    "everyday_photo": {
+        "subjects": (
+            "a cast-iron skillet sizzling with charred peppers and rosemary on a gas stove",
+            "an adult potter's clay-dusted hands trimming a stoneware mug on a wooden bat",
+            "two ceramic bowls of homemade berry compote and thick yogurt on a sunny pine table",
+            "an adult violinist tuning a varnished wooden violin beside tall arched windows",
+            "a rainy city crosswalk reflecting amber headlights and red tail lights on wet asphalt",
+            "a cozy reading nook with a mustard velvet armchair, floor lamp, and wool throw",
+            "an adult cyclist adjusting a steel-frame road bike on a cobblestone alley",
+            "a rustic wooden cutting board piled with heirloom tomatoes, basil, and olive oil",
+            "an adult carpenter measuring dovetail joints with a brass try-square in a sunlit workshop",
+            "a misty outdoor farmers market table overflowing with woven baskets of peaches and figs",
+            "a glowing campfire surrounded by river stones beneath a deep starry twilight sky",
+            "an adult chef plating seared scallops with herbs in a warm stainless kitchen",
+            "a vintage dark-leather satchel resting on a worn oak bench in a quiet hallway",
+            "a rain-streaked train window overlooking rolling emerald hills at dusk",
+            "an adult runner striding along a wet seaside boardwalk at golden sunrise",
+            "a stoneware teapot pouring amber oolong tea into two hand-thrown cups",
+            "a sunlit laundry courtyard with crisp white linen sheets billowing in a coastal breeze",
+            "an adult gardener harvesting purple eggplants into a wire basket",
+            "a cozy timber-framed living room with a crackling brick fireplace and stacked birch logs",
+            "a wooden sailboat deck coiled with hemp ropes against sparkling turquoise water",
+        ),
+        "settings": (
+            "in crisp directional morning light",
+            "during rich golden-hour sunset glow",
+            "under soft moody overcast rain light",
+            "in warm candlelit evening ambience",
+            "at deep blue-hour twilight with glowing window reflections",
+            "with bright dappled afternoon sun through foliage",
+        ),
+        "cameras": (
+            "35mm natural candid photograph",
+            "50mm editorial lifestyle photo",
+            "85mm shallow-depth-of-field documentary shot",
+            "wide-angle environmental photograph",
+        ),
+    },
+    "animals_nature": {
+        "subjects": (
+            "a snow leopard resting calmly atop a granite ridge overlooking misty peaks",
+            "a pair of emperor penguins standing side by side on shimmering blue sea ice",
+            "a golden-mantled ground squirrel perched on weathered alpine driftwood",
+            "a vibrant blue kingfisher poised on a reed above still pond reflections",
+            "a pod of dolphins leaping through sunlit silver ocean swells",
+            "a sleek grey wolf trotting quietly across fresh powder snow in a spruce forest",
+            "a spotted fawn's adult doe grazing peacefully in a wildflower meadow",
+            "a giant sea turtle gliding gracefully over colorful sunlit coral heads",
+            "a fluffy red panda curled along a moss-draped cedar branch",
+            "a flock of white snow geese rising from a golden marsh at dawn",
+            "a sunlit dragonfly clinging to a beaded blade of tall marsh grass",
+            "an adult barn owl gliding low over frost-silvered pasture grass",
+            "a pair of playful harbor seals sunning on wet dark coastal rocks",
+            "a curious meerkat standing upright on red desert sandstone",
+            "a wild mustang galloping across a shallow silver mountain stream",
+        ),
+        "settings": (
+            "at crisp golden sunrise with drifting mist",
+            "in clear bright mountain daylight",
+            "under dramatic silver-edged storm clouds",
+            "in warm backlit late-afternoon haze",
+            "after a spring shower with glistening wet detail",
+        ),
+        "cameras": (
+            "telephoto wildlife photograph",
+            "macro natural history photo",
+            "wide scenic nature documentary shot",
+            "eye-level candid outdoor photograph",
+        ),
+    },
+    "claymation_3d_craft": {
+        "subjects": (
+            "a miniature sculpted clay greenhouse packed with tiny potted cacti and watering cans",
+            "a handcrafted wool-felt mouse baker pulling tiny golden loaves from a brick oven",
+            "an isometric 3D diorama of a snowy alpine ski lodge with glowing amber windows",
+            "a whimsical polymer-clay submarine floating among felt kelp and glass-bead bubbles",
+            "a stop-motion miniature clockmaker's bench covered in tiny brass gears and springs",
+            "a layered origami paper mountain range illuminated by warm concealed dusk light",
+            "a carved basswood fox rowing a miniature cedar canoe across resin ripples",
+            "a stylized 3D cutaway render of a cozy sunken pottery studio with kiln and shelves",
+            "a miniature glazed ceramic noodle bowl house tucked beneath sculpted bonsai branches",
+            "a needle-felted owl librarian perching beside stacks of tiny cloth-bound volumes",
+            "an isometric miniature botanical conservatory with brass arches and tiny glass panes",
+            "a handcrafted clay lantern festival boat drifting on painted turquoise waves",
+            "a playful stop-motion frog gardener pushing a tiny terracotta wheelbarrow",
+            "a miniature painted tin train crossing a carved stone viaduct over cotton clouds",
+            "a 3D studio render of a whimsical glass terrarium filled with glowing moss and tiny mushrooms",
+        ),
+        "settings": (
+            "under warm miniature practical tungsten lighting",
+            "with crisp tabletop macro studio light and gentle bokeh",
+            "lit by soft cool moonlit rim light and warm interior glow",
+            "with bright clean daylight bounce fill",
+            "against a deep atmospheric dusk studio backdrop",
+        ),
+        "cameras": (
+            "stop-motion miniature macro photo",
+            "clean 3D stylized diorama render",
+            "isometric three-quarter craft photograph",
+            "tilt-shift tabletop studio shot",
+        ),
+    },
+    "illustration_anime_cartoon": {
+        "subjects": (
+            "a painterly anime astronomer adjusting a brass refractor on a cliffside terrace",
+            "a storybook gouache fishing village clinging to misty emerald sea cliffs",
+            "a cheerful cartoon fox violinist playing beside a cozy stone bridge at autumn dusk",
+            "a crisp ligne-claire illustrated tramway gliding past terracotta roofs and cypress trees",
+            "a serene cel-shaded bathhouse courtyard steaming softly beneath falling cherry petals",
+            "a watercolor and ink mountain tea house perched beside a cascading silver waterfall",
+            "an expressive cartoon otter captain steering a wooden tugboat through calm harbor fog",
+            "a dramatic woodblock-inspired coastal wave curling beneath a bright harvest moon",
+            "an adult anime botanist sketching rare glowing orchids inside a glass conservatory",
+            "a whimsical storybook bakery kitchen floating in warm golden flour dust",
+            "a sleek cel-shaded airship moored to a sunlit stone clocktower dock",
+            "a cozy 2D animation courtyard with warm paper lanterns strung between timber balconies",
+            "a vibrant illustrated street flower stall overflowing with sunflowers and hydrangeas",
+            "a stylized gouache lighthouse beaming across indigo twilight swells",
+            "a tranquil anime riverside path lined with weeping willows and moored wooden skiffs",
+        ),
+        "settings": (
+            "under glowing coral and violet sunset clouds",
+            "during a soft rain shower with mirror-like puddles",
+            "in clear radiant spring morning sunbeams",
+            "under cool luminous silver moonlight",
+            "bathed in warm amber evening lantern light",
+        ),
+        "cameras": (
+            "crisp theatrical 2D animation keyframe",
+            "hand-painted storybook gouache illustration",
+            "clean cel-shaded widescreen artwork",
+            "rich watercolor and ink editorial illustration",
+        ),
+    },
+    "architecture_vehicles_objects": {
+        "subjects": (
+            "a sweeping curved cedar pavilion cantilevered above a misty basalt canyon",
+            "a restored emerald-green vintage coupe parked along a rain-slicked mountain pass",
+            "a sculptural travertine spiral staircase bathed in warm diagonal skylight",
+            "a sleek stainless-steel passenger ferry cutting cleanly across deep fjord waters",
+            "a weathered stone Roman aqueduct spanning a sunlit olive valley",
+            "a hand-forged Japanese carbon-steel chef knife resting on dark charred cedar",
+            "a minimalist whitewashed Aegean windmill overlooking deep sapphire sea",
+            "a gleaming copper alembic still arranged inside a sunlit botanical workshop",
+            "a cantilevered glass mountain refuge glowing warmly against snowy twilight cliffs",
+            "a classic mahogany speedboat moored beside a quiet timber boathouse",
+            "a pair of brushed-brass binoculars and leather field journal on mossy granite",
+            "a dramatic vaulted concrete train concourse filled with crisp shafts of morning sun",
+            "a handcrafted acoustic guitar leaning beside a woven rug and sunlit window",
+            "a vintage red double-decker tram curving through historic stone colonnades",
+            "a sleek matte-black espresso grinder paired with ceramic vessels on honed marble",
+        ),
+        "settings": (
+            "in crisp raking golden-hour sunlight",
+            "under moody silver-blue twilight clouds",
+            "in bright architectural daylight with sharp shadows",
+            "wrapped in delicate atmospheric morning mist",
+            "illuminated by warm architectural interior glow",
+        ),
+        "cameras": (
+            "editorial architectural photograph",
+            "clean studio commercial detail photo",
+            "wide scenic 35mm documentary photograph",
+            "crisp medium-format design shot",
+        ),
+    },
+}
+
+_SIMPLE_WAVE2_MODIFIERS: Tuple[str, ...] = (
+    "with rich tactile surface detail",
+    "framed cleanly with gentle foreground depth",
+    "captured from a composed three-quarter perspective",
+    "with balanced natural color and crisp focus",
+)
+
+
 def build_simple_prompt_bank(count: int = 2000, seed: int = 20261222) -> List[Dict[str, Any]]:
     """Deterministically build a diverse, de-duplicated bank of concise simple user prompts."""
     rng = random.Random(seed)
@@ -930,24 +1107,48 @@ def build_simple_prompt_bank(count: int = 2000, seed: int = 20261222) -> List[Di
     rng.shuffle(all_candidates)
     out: List[Dict[str, Any]] = []
     seen: set[str] = set()
-    for item in all_candidates:
-        key = item["simple_prompt"].lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        idx = len(out)
-        asp_name, w, h = _SIMPLE_ASPECTS[idx % len(_SIMPLE_ASPECTS)]
-        h_hex = hashlib.sha256(f"simple_t2i_v1:{idx}:{key}".encode("utf-8")).hexdigest()[:12]
-        out.append({
-            "sample_id": f"synthimg_simple_v1_{idx:06d}_{h_hex}",
-            "domain": item["domain"],
-            "simple_prompt": item["simple_prompt"],
-            "generation_prompt": item["generation_prompt"],
-            "aspect": asp_name,
-            "width": w,
-            "height": h,
-            "seed": (seed + idx * 7919) & 0x7FFFFFFF,
-        })
-        if len(out) >= count:
-            break
+
+    def _append_items(cands: Sequence[Dict[str, Any]]) -> None:
+        for item in cands:
+            key = item["simple_prompt"].lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            idx = len(out)
+            asp_name, w, h = _SIMPLE_ASPECTS[idx % len(_SIMPLE_ASPECTS)]
+            h_hex = hashlib.sha256(f"simple_t2i_v1:{idx}:{key}".encode("utf-8")).hexdigest()[:12]
+            out.append({
+                "sample_id": f"synthimg_simple_v1_{idx:06d}_{h_hex}",
+                "domain": item["domain"],
+                "simple_prompt": item["simple_prompt"],
+                "generation_prompt": item["generation_prompt"],
+                "aspect": asp_name,
+                "width": w,
+                "height": h,
+                "seed": (seed + idx * 7919) & 0x7FFFFFFF,
+            })
+            if len(out) >= count:
+                return
+
+    _append_items(all_candidates)
+
+    if len(out) < count:
+        rng2 = random.Random(seed + 9973)
+        w2_candidates: List[Dict[str, Any]] = []
+        for domain, pools in sorted(_SIMPLE_DOMAINS_WAVE2.items()):
+            for subj in pools["subjects"]:
+                for sett in pools["settings"]:
+                    for cam in pools["cameras"]:
+                        for mod in _SIMPLE_WAVE2_MODIFIERS:
+                            simple = f"{cam} of {subj}, {sett}, {mod}."
+                            simple = simple[0].upper() + simple[1:]
+                            if _SAFETY_BLOCK_RE.search(simple) or _IP_BRAND_WATERMARK_RE.search(simple):
+                                continue
+                            w2_candidates.append({
+                                "domain": domain,
+                                "simple_prompt": simple,
+                                "generation_prompt": simple,
+                            })
+        rng2.shuffle(w2_candidates)
+        _append_items(w2_candidates)
     return out
