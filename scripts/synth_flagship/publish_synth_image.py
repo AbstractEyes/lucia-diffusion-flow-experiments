@@ -398,6 +398,8 @@ def grandfather_volume_dataset(
         raise FileNotFoundError(f"No shard_*.parquet files found in {ds_dir}")
 
     # Load optional Lucia 9B SceneDoc captions sidecar
+    is_translated_synth = str(meta.get("split_group") or "") == "scenedoc_translated"
+    _cosxl_re = re.compile(r"(?:cosxl|oestyle_)", re.IGNORECASE)
     caption_by_id: Dict[str, Dict[str, Any]] = {}
     rejected_ids: set[str] = set()
     jsonl_cand = rows_jsonl_path if rows_jsonl_path else (ds_dir / "rows.jsonl")
@@ -413,7 +415,12 @@ def grandfather_volume_dataset(
                     if sid:
                         rejected_ids.add(sid)
                     continue
-                if row_has_quarantined_nc_lineage(rec):
+                if is_translated_synth:
+                    if _cosxl_re.search(f"{sid} {rec.get('source', '')}"):
+                        if sid:
+                            rejected_ids.add(sid)
+                        continue
+                elif row_has_quarantined_nc_lineage(rec):
                     if sid:
                         rejected_ids.add(sid)
                     continue
@@ -460,13 +467,17 @@ def grandfather_volume_dataset(
             sid = str(d["sample_id"][i] or "")
             if not sid or sid in rejected_ids:
                 continue
+            src_val = str(d.get("source", [""] * t.num_rows)[i] or "")
             row_check = {
                 "dataset": dataset_name,
                 "sample_id": sid,
-                "source": str(d.get("source", [""] * t.num_rows)[i] or ""),
+                "source": src_val,
                 "license_tier": str(d.get("license_tier", ["apache_2_0"] * t.num_rows)[i] or "apache_2_0"),
             }
-            if row_has_quarantined_nc_lineage(row_check):
+            if is_translated_synth:
+                if _cosxl_re.search(f"{sid} {src_val}"):
+                    continue
+            elif row_has_quarantined_nc_lineage(row_check):
                 continue
             webp_b = img_col[i]
             if not webp_b:
