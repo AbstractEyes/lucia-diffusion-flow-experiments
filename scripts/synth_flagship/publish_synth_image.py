@@ -559,6 +559,34 @@ def grandfather_volume_dataset(
     )
 
 
+def _remote_parquet_num_rows(repo_id: str, path_in_repo: str, token: str, work_dir: Path) -> int:
+    """Read Parquet row count via tiny HTTP Range request on the file footer (avoids downloading 35GB+ of shards)."""
+    import struct
+    import urllib.request
+
+    url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{path_in_repo}"
+    hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        req = urllib.request.Request(url, headers={**hdrs, "Range": "bytes=-8"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            tail = resp.read()
+            cr = resp.headers.get("Content-Range", "")
+        if len(tail) == 8 and tail[4:] == b"PAR1" and "/" in cr:
+            total_len = int(cr.rsplit("/", 1)[-1])
+            flen = struct.unpack("<I", tail[:4])[0]
+            start = max(0, total_len - flen - 8)
+            req2 = urllib.request.Request(url, headers={**hdrs, "Range": f"bytes={start}-{total_len - 1}"})
+            with urllib.request.urlopen(req2, timeout=30) as resp2:
+                fbytes = resp2.read()
+            # Build minimal valid in-memory Parquet buffer (PAR1 + footer + flen + PAR1) for pyarrow.read_metadata
+            buf = b"PAR1" + fbytes
+            return int(pq.read_metadata(io.BytesIO(buf)).num_rows)
+    except Exception:
+        pass
+    lp = hf_hub_download(repo_id, path_in_repo, repo_type="dataset", local_dir=str(work_dir / "meta_scan"))
+    return int(pq.read_metadata(lp).num_rows)
+
+
 def refresh_synth_image_readme(
     *,
     api: HfApi,
@@ -575,13 +603,13 @@ def refresh_synth_image_readme(
             if len(parts) >= 3:
                 by_split[parts[1]].append(f)
 
+    tok = _get_hf_token()
     split_stats: Dict[str, Dict[str, Any]] = {}
     total_rows = 0
     for sp, pqs in sorted(by_split.items()):
         sp_rows = 0
         for p in pqs:
-            lp = hf_hub_download(target_repo, p, repo_type="dataset", local_dir=str(work_dir / "meta_scan"))
-            sp_rows += pq.read_metadata(lp).num_rows
+            sp_rows += _remote_parquet_num_rows(target_repo, p, tok, work_dir)
         meta = SYNTH_IMAGE_SPLIT_REGISTRY.get(sp, {
             "split_group": "other_synthetic",
             "origin_dataset": sp,
