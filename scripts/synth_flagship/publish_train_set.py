@@ -20,12 +20,18 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
+import io
 import json
 import os
+import random
 import re
+import struct
 import sys
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -274,6 +280,67 @@ def _get_hf_token() -> str:
     return ""
 
 
+def _commit_with_retry(
+    api: HfApi,
+    *,
+    repo_id: str,
+    operations: List[CommitOperationAdd],
+    commit_message: str,
+    attempts: int = 6,
+) -> Any:
+    last_exc: Optional[Exception] = None
+    for att in range(1, max(1, attempts) + 1):
+        try:
+            return api.create_commit(
+                repo_id=repo_id,
+                repo_type="dataset",
+                operations=operations,
+                commit_message=commit_message,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if att >= attempts:
+                raise
+            sleep_s = min(60.0, (2.0 ** att) + random.uniform(0.5, 3.0))
+            print(
+                f"[TRAIN-SET] HF commit attempt {att}/{attempts} failed ({type(exc).__name__}: {exc}); retrying in {sleep_s:.1f}s",
+                flush=True,
+            )
+            time.sleep(sleep_s)
+    raise RuntimeError(f"Unreachable commit retry failure: {last_exc}")
+
+
+def _remote_parquet_num_rows(repo_id: str, path_in_repo: str, token: str, out_dir: Path) -> int:
+    """Read Parquet row count via tiny HTTP Range request on the footer (avoids downloading multi-GB shards)."""
+    url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{path_in_repo}"
+    hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+    for att in range(3):
+        try:
+            req = urllib.request.Request(url, headers={**hdrs, "Range": "bytes=-8"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                tail = resp.read()
+                cr = resp.headers.get("Content-Range", "")
+            if len(tail) == 8 and tail[4:] == b"PAR1" and "/" in cr:
+                total_len = int(cr.rsplit("/", 1)[-1])
+                flen = struct.unpack("<I", tail[:4])[0]
+                start = max(0, total_len - flen - 8)
+                req2 = urllib.request.Request(url, headers={**hdrs, "Range": f"bytes={start}-{total_len - 1}"})
+                with urllib.request.urlopen(req2, timeout=30) as resp2:
+                    fbytes = resp2.read()
+                buf = b"PAR1" + fbytes
+                return int(pq.read_metadata(io.BytesIO(buf)).num_rows)
+        except Exception:
+            if att < 2:
+                time.sleep(1.0 + att)
+    lp = hf_hub_download(repo_id, path_in_repo, repo_type="dataset", token=token or None, local_dir=str(out_dir / "meta_scan"))
+    n = int(pq.read_metadata(lp).num_rows)
+    try:
+        Path(lp).unlink(missing_ok=True)
+    except Exception:
+        pass
+    return n
+
+
 def _aspect_bucket_label(w: int, h: int) -> str:
     if w <= 0 or h <= 0:
         return "1:1"
@@ -516,13 +583,18 @@ def publish_single_split(
             CommitOperationAdd(path_in_repo=rpath, path_or_fileobj=str(lp))
             for rpath, lp in pending_ops
         ]
-        api.create_commit(
+        _commit_with_retry(
+            api,
             repo_id=target_repo,
-            repo_type="dataset",
             operations=ops,
             commit_message=f"Publish train-set split '{split_name}' (+{len(ops)} shards, {total_written:,} rows so far)",
         )
         shards_uploaded += len(ops)
+        print(
+            f"  [COMMIT] {target_repo} :: {split_name} +{len(ops)} shards "
+            f"(uploaded={shards_uploaded}, new_rows={total_written:,})",
+            flush=True,
+        )
         for _, lp in pending_ops:
             lp.unlink(missing_ok=True)
         pending_ops = []
@@ -557,8 +629,6 @@ def publish_single_split(
             cur_b = 0
             part_idx += 1
             pending_ops.append((f"data/{split_name}/{fname}", fp))
-            if len(pending_ops) >= 3:
-                _flush_remote_batch()
             gc.collect()
 
         for rb in pf.iter_batches(batch_size=250):
@@ -647,6 +717,8 @@ def publish_single_split(
                     _write_cur_part()
             del expanded
         _write_cur_part()
+        if len(pending_ops) >= 3:
+            _flush_remote_batch()
         del pf
         gc.collect()
 
@@ -689,14 +761,30 @@ def refresh_train_set_readme_and_ledger(
             if len(parts) >= 3:
                 by_split[parts[1]].append(f)
 
+    tok = _get_hf_token()
+    all_pqs = [(sp, p) for sp in sorted(by_split.keys()) for p in sorted(by_split[sp])]
+    rows_by_split: Dict[str, int] = collections.defaultdict(int)
+    if all_pqs:
+        print(f"[TRAIN-SET] Counting exact rows across {len(all_pqs)} remote shards via HTTP Range footers...", flush=True)
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            futs = [(sp, ex.submit(_remote_parquet_num_rows, target_repo, p, tok, out_dir)) for sp, p in all_pqs]
+            for sp, fut in futs:
+                rows_by_split[sp] += int(fut.result())
+
     data_files_yaml = []
     ledger_splits = {}
     table_rows = []
+    total_rows = 0
+    total_shards = 0
     for sp in sorted(by_split.keys()):
         spec = SOURCED_SPLIT_REGISTRY.get(sp, {})
         shs = sorted(by_split[sp])
+        sp_rows = int(rows_by_split.get(sp, 0))
+        total_rows += sp_rows
+        total_shards += len(shs)
         data_files_yaml.append(f"  - split: {sp}\n    path: data/{sp}/*.parquet")
         ledger_splits[sp] = {
+            "rows": sp_rows,
             "shards": len(shs),
             "domain_group": spec.get("domain_group", "unknown"),
             "upstream_repo": spec.get("upstream_repo", "unknown"),
@@ -706,12 +794,12 @@ def refresh_train_set_readme_and_ledger(
         }
         table_rows.append(
             f"| `{sp}` | {spec.get('domain_group', '—')} | `{spec.get('license', 'CC0-1.0')}` | "
-            f"`{spec.get('upstream_repo', '—')}` | {len(shs)} | {spec.get('notes', '')} |"
+            f"`{spec.get('upstream_repo', '—')}` | {sp_rows:,} | {len(shs)} | {spec.get('notes', '')} |"
         )
 
     configs_block = ""
     if data_files_yaml:
-        configs_block = "configs:\n- config_name: default\n  data_files:\n" + "\n".join(data_files_yaml) + "\n"
+        configs_block = "configs:\n- config_name: default\n  default: true\n  data_files:\n" + "\n".join(data_files_yaml) + "\n"
 
     readme = f"""---
 license: apache-2.0
@@ -732,6 +820,9 @@ tags:
 
 **Self-hosted, replication-proof commercial-clean sourced training corpus** for the **Lucia Diffusion** foundation series.
 
+- **Total Published Verified Rows:** **{total_rows:,}** across **{len(by_split)}** named splits (**{total_shards:,}** Parquet shards)
+- **Strict Provenance:** 100% `CC0-1.0` / `Apache-2.0` / `BSD-3-Clause` / `CDLA-Permissive-2.0` (zero NC, zero CC-BY, zero unverified scrapes)
+
 Every split in this repository bundles **BOTH the verified image pixels (native HF Dataset Viewer WebP)** **AND its structured Lucia 9B v1.2 SceneDoc, grounded English caption, prompt, and WD14 tags** — strictly audited under our **Apache-2.0 / MIT / CC0-1.0 / BSD-3-Clause** firewall so future training runs and public replications survive upstream link rot or third-party dataset teardowns.
 
 ## Companion Flagship Repositories
@@ -743,11 +834,11 @@ Every split in this repository bundles **BOTH the verified image pixels (native 
 - **Strictly EXCLUDED:** OmniEdit (LAION-5B/OpenImages/CosXL-NC), Flickr2K, KoalaAI/StockImages-CC0, NHR-Edit, Pexels/Unsplash/Pixabay, `nyuuzyou/publicdomainpictures`, all CC-BY pools (`CommonCatalog`, `OpenImages`, `ABO`, `Fashionpedia`, `DOCCI`), FFHQ, DeepFashion real photos, COCO real pixels, and `megalith_cc0_v2` detected-object crops.
 - Every human-containing photo split passes our mandatory **WD-EVA02-v3 + Qwen3.5-9B + Lucia 9B** vision/text safety & Age-23+ firewall; only rows with `rejected is None` are published.
 
-## Live Splits ({len(by_split)} published)
+## Live Splits ({len(by_split)} published, {total_rows:,} verified rows)
 
-| Split | Domain | Upstream License | Upstream Source | Shards | Provenance & Filter Notes |
-|---|---|---|---:|---:|---|
-{chr(10).join(table_rows) if table_rows else "| *(initializing)* | — | — | — | 0 | First splits uploading |"}
+| Split | Domain | Upstream License | Upstream Source | Rows | Shards | Provenance & Filter Notes |
+|---|---|---|---:|---:|---:|---|
+{chr(10).join(table_rows) if table_rows else "| *(initializing)* | — | — | — | 0 | 0 | First splits uploading |"}
 
 ## Quick Load
 ```python
@@ -764,22 +855,28 @@ print(row["license"], row["upstream_repo"], row["prompt"][:120])
     ledger_obj = {
         "repo_id": target_repo,
         "wrapper_license": "apache-2.0",
+        "total_rows": total_rows,
+        "total_shards": total_shards,
         "forbidden_splits_enforced": sorted(FORBIDDEN_TRAIN_SET_SPLITS),
         "published_splits": ledger_splits,
     }
     ledger_p.write_text(json.dumps(ledger_obj, indent=2) + "\n", encoding="utf-8")
 
     if not dry_run:
-        api.create_commit(
+        info = _commit_with_retry(
+            api,
             repo_id=target_repo,
-            repo_type="dataset",
             operations=[
                 CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=str(readme_p)),
                 CommitOperationAdd(path_in_repo="PROVENANCE_LEDGER.json", path_or_fileobj=str(ledger_p)),
             ],
-            commit_message=f"Refresh AbstractPhil/lucia-diffusion-train-set README & provenance ledger ({len(by_split)} splits)",
+            commit_message=f"Refresh AbstractPhil/lucia-diffusion-train-set README & provenance ledger ({total_rows:,} rows across {len(by_split)} splits)",
         )
-        print(f"[REFRESHED] {target_repo} README.md & PROVENANCE_LEDGER.json ({len(by_split)} splits)", flush=True)
+        print(
+            f"[REFRESHED] {target_repo} README.md & PROVENANCE_LEDGER.json "
+            f"({total_rows:,} rows across {len(by_split)} splits, {total_shards} shards, commit={getattr(info, 'oid', '')})",
+            flush=True,
+        )
     return ledger_obj
 
 
