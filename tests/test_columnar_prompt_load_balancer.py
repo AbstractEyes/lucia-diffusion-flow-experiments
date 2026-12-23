@@ -122,3 +122,30 @@ def test_primary_prompt_handles_both_repo_schemas():
     r_si_empty = {"simple_prompt": "", "generation_prompt": "", "scenedoc": "see: fallback scene line\nlight: bright", "wd_tags": ""}
     p3, _, _, _ = cplb._primary_prompt_from_row(r_si_empty, "AbstractPhil/synth-image")
     assert p3 == "fallback scene line"
+
+
+def test_run_pipeline_writes_parquet_and_json_reports(tmp_path):
+    import pyarrow as pa
+
+    rows = _make_synthetic_corpus(n_dense=40, n_rare=10)
+    out_dir = tmp_path / "bal"
+    out_dir.mkdir(parents=True)
+    # Pre-seed cached columnar parquet and MiniLM embeddings so run_pipeline exercises full export path
+    pq.write_table(pa.Table.from_pylist(rows), out_dir / "corpus_text_columns.parquet")
+    rng = np.random.default_rng(123)
+    emb = rng.normal(size=(50, 384)).astype(np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+    np.save(out_dir / "minilm_l6_embeddings_fp16.npy", emb.astype(np.float16))
+
+    rep = cplb.run_pipeline(
+        repos=["AbstractPhil/lucia-diffusion-train-set"],
+        out_dir=out_dir,
+        n_clusters=4,
+        knn_query_sample=50,
+    )
+    assert rep["total_rows"] == 50
+    wt = pq.read_table(out_dir / "sample_weights.parquet")
+    assert wt.num_rows == 50
+    assert (out_dir / "load_balancer_report.json").is_file()
+    assert (out_dir / "load_balancer_config.json").is_file()
+
