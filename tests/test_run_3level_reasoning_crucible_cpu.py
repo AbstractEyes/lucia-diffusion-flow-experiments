@@ -1,0 +1,301 @@
+"""End-to-end CPU unit & integration tests for `scripts/run_3level_reasoning_crucible.py`.
+
+Exercises every critical path on tiny synthetic tensors & a real tiny `UnifiedFlowDiT` BEFORE any GPU spend:
+  1. Counterfactual SceneDoc builders (`truncated_to_quick_budget` + `without_optics` pre-encoding strip).
+  2. Stratified shard roster & disjoint holdout selection (`select_crucible_shards_and_holdout`).
+  3. Zero-copy image-first `TripleDepthCrucibleStore` multi-depth sampling.
+  4. Real `UnifiedFlowDiT` + `enable_reasoning_strength()` + `DifferentialMuonAdamOptimizer` +
+     `clear_frozen_grads_to_none` proving bit-exact trunk SHA-256 freeze while toggle weights update.
+  5. `evaluate_paired_val_mse_for_model` across `matched_geometry_3d_off`, `matched_geometry_3d_on`,
+     `full_uncond_inference_reference`, and counterfactuals `CF1`–`CF5`.
+  6. `sample_reasoning_ode` across `unified`, `3branch`, `4corner`, `neg_cond` (`standard`/`apg`), and
+     `depth_contrast_scale`.
+"""
+from __future__ import annotations
+
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "scripts"))
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+
+import run_3level_reasoning_crucible as r3
+import run_core_imprint3d_stage_ab as ab
+from geofractal.model.unified_flow_dit import (
+    CoreImprint3DConfig,
+    LuciaSceneDocumentEncoderConfig,
+    UnifiedFlowDiT,
+    UnifiedFlowDiTConfig,
+    build_core_imprint3d_param_groups,
+)
+from geofractal.model.unified_flow_dit.imprint_3d import UNDERTONE_CHANNELS
+from geofractal.model.unified_flow_dit.lucia_scene import FACET_TO_ID, PROVENANCE_TO_ID
+from lucia_flow_exp.chicken_run.reasoning_crucible import (
+    clear_frozen_grads_to_none,
+    compute_param_fingerprint,
+)
+from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d
+
+
+def _build_tiny_dit() -> UnifiedFlowDiT:
+    L, D, H = 4, 64, 4
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=128,
+        hidden_dim=D,
+        cond_dim=2048,
+        num_layers=L,
+        num_heads=H,
+        mlp_ratio=2.0,
+        rotary_kind="golden_irrational",
+        rotary_theta=10000.0,
+        find_layers=(1, 3),
+        phase_pairs=8,
+        init_find_gain=4.0,
+        fast_sdpa=True,
+        flow_shift=1.5,
+    )
+    dit = UnifiedFlowDiT(cfg)
+    dit.attach_scene_encoder(
+        LuciaSceneDocumentEncoderConfig(input_dim=2048, scene_dim=D, num_layers=1, num_heads=4, mlp_ratio=2.0, use_facet_tokens=True),
+        layer_indices=(0, 2),
+    )
+    dit.attach_cond_bridge(bridge_dim=D, num_layers=1, num_heads=4, mlp_ratio=2.0, scene_fusion_dim=D)
+    dit.attach_imprint3d(
+        CoreImprint3DConfig(
+            inner_dim=32,
+            patch_size=2,
+            encoder_layers=1,
+            mlp_ratio=2.0,
+            inject_early=True,
+            mid_layer_idx=2,
+            late_layer_idx=3,
+            with_subpredictor=True,
+            use_looseness_taper=True,
+        )
+    )
+    return dit
+
+
+def test_counterfactual_scenedoc_builders_truncate_and_strip_optics():
+    quick_txt = (
+        "see: A red fox in a pine forest.\n"
+        "place: Fox stands centered on mossy ground.\n"
+        "tags: fox, forest, autumn"
+    )
+    deep_txt = (
+        "see: A red fox with thick rust fur in a pine forest.\n"
+        "place: Fox stands centered on mossy ground between dark trunks.\n"
+        "light: Warm golden-hour shafts cutting diagonally from the left.\n"
+        "colour: Burnt orange fur against deep emerald pine needles.\n"
+        "feel: Crisp autumn stillness.\n"
+        "critique: Sharp eyes and fur texture.\n"
+        "tags: fox, forest, autumn, golden hour"
+    )
+
+    r_trunc, spans_trunc = r3.render_scenedoc_truncated_to_quick_budget(deep_txt, quick_txt)
+    assert len(spans_trunc) == 3  # 2 thoughts + 1 tags wording matching quick budget
+    assert "golden-hour" not in r_trunc
+
+    r_no_opt, spans_no_opt = r3.render_scenedoc_without_optics(deep_txt)
+    assert "golden-hour" not in r_no_opt
+    assert "Burnt orange" not in r_no_opt
+    assert all(sec.facet != "optics" for sec, _, _ in spans_no_opt)
+    assert any(sec.facet == "entity" for sec, _, _ in spans_no_opt)
+
+
+def test_select_crucible_shards_and_holdout_stratified_and_wf_only(tmp_path: Path):
+    sids, splits, repos, shards, ridxs, wq, wm, wd = [], [], [], [], [], [], [], []
+    for sp in ("megalith_cc0_v3", "wave_c_z_anime_clear", "infinigen_3d_v2_clean", "wave_d_z_text_scenes"):
+        for sh_i in range(3):
+            for ri in range(20):
+                sid = f"{sp}_sh{sh_i}_r{ri}"
+                sids.append(sid)
+                splits.append(sp)
+                repos.append("AbstractPhil/lucia-diffusion-train-set")
+                shards.append(f"data/{sp}/shard_{sh_i:04d}.parquet")
+                ridxs.append(ri)
+                # Mark row 0 as non-well-formed in deep to prove holdout excludes non-wf rows!
+                wq.append(True)
+                wm.append(True)
+                wd.append(ri != 0)
+
+    corp_pq = tmp_path / "corpus_text_columns.parquet"
+    td_pq = tmp_path / "all_417k_triple_depth.parquet"
+    pq.write_table(pa.table({"sample_id": sids, "split_name": splits}), corp_pq)
+    pq.write_table(
+        pa.table({
+            "sample_id": sids,
+            "repo_id": repos,
+            "split_name": splits,
+            "shard_path": shards,
+            "row_index": pa.array(ridxs, type=pa.int32()),
+            "wf_quick": wq,
+            "wf_medium": wm,
+            "wf_deep": wd,
+        }),
+        td_pq,
+    )
+    roster = r3.select_crucible_shards_and_holdout(
+        corpus_parquet=corp_pq,
+        triple_depth_parquet=td_pq,
+        out_dir=tmp_path / "out",
+        shards_per_split=2,
+        val_size=16,
+        seed=42,
+    )
+    assert roster["n_shards"] == 8  # 4 splits * 2 shards
+    assert roster["val_size"] == 16
+    assert all(cnt == 4 for cnt in roster["holdout_by_split"].values())
+    hold_ids = [ln.strip() for ln in Path(roster["holdout_ids_file"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(hold_ids) == 16 and len(set(hold_ids)) == 16
+    assert all(not sid.endswith("_r0") for sid in hold_ids)
+
+
+def test_store_warmup_freeze_paired_mse_and_ode_sampler_on_tiny_dit(tmp_path: Path):
+    torch.manual_seed(7)
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    N = 6
+    lat_h, lat_w = 8, 8
+    gh, gw = 4, 4
+
+    def _mk_sec(n_rows: int, n_sec: int, include_optics: bool = True) -> dict:
+        tot = n_rows * n_sec
+        facets = [FACET_TO_ID["optics"] if (include_optics and j % 3 == 0) else FACET_TO_ID["entity"] for j in range(tot)]
+        return {
+            "sec_embs": torch.randn((tot, 2048), dtype=torch.bfloat16),
+            "sec_roles": torch.zeros((tot,), dtype=torch.uint8),
+            "sec_facets": torch.tensor(facets, dtype=torch.uint8),
+            "sec_provs": torch.full((tot,), PROVENANCE_TO_ID["thought"], dtype=torch.uint8),
+            "sec_offsets": torch.arange(0, tot + 1, n_sec, dtype=torch.int64),
+        }
+
+    torch.save({
+        "uncond_emb": torch.randn((1, 8, 2048), dtype=torch.bfloat16),
+        "uncond_mask": torch.tensor([[True, True, False, False, False, False, False, False]], dtype=torch.bool),
+    }, shards_dir / "uncond.pt")
+
+    torch.save({
+        "latents": torch.randn((N, 32, lat_h, lat_w), dtype=torch.float16),
+        "u_l0": torch.randn((N, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16),
+        "u_l2": torch.randn((N, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16),
+        "cm_l2": torch.zeros((N, gh, gw), dtype=torch.uint8),
+        "nat_cond": torch.randn((N * 4, 2048), dtype=torch.bfloat16),
+        "nat_offsets": torch.arange(0, N * 4 + 1, 4, dtype=torch.int64),
+        "weights_v2": torch.linspace(0.5, 2.0, N, dtype=torch.float32),
+        "wf_qmd": torch.ones((N, 3), dtype=torch.bool),
+        "sec_quick": _mk_sec(N, 2),
+        "sec_medium": _mk_sec(N, 3),
+        "sec_deep": _mk_sec(N, 5),
+    }, shards_dir / "part_r0.pt")
+
+    store = r3.TripleDepthCrucibleStore(shards_dir)
+    batch = store.sample_batch(4, random.Random(123), torch.device("cpu"))
+    assert batch["x0"].shape == (4, 32, lat_h, lat_w)
+    assert batch["reasoning_level"].shape == (4,)
+
+    # Real tiny DiT (simulate loaded trained stage_256px checkpoint where readout & scene bridges are awake)
+    dit = _build_tiny_dit()
+    with torch.no_grad():
+        for n_p, p in dit.named_parameters():
+            if any(k in n_p for k in ("patch_out", "final_ada", "scene_conditioners", "scene_fusers")):
+                if p.abs().max().item() == 0.0:
+                    p.normal_(0.0, 0.05)
+    dit.scene_encoder.enable_reasoning_strength()
+    warmup_ids = {id(dit.scene_encoder.level_emb.weight), id(dit.scene_encoder.level_facet_gate)}
+    warmup_p = [p for p in dit.parameters() if id(p) in warmup_ids]
+    frozen_p = [p for p in dit.parameters() if id(p) not in warmup_ids]
+    groups, info = build_core_imprint3d_param_groups(
+        dit, trunk_lr=1e-3, imprint3d_lr=1e-3, scene_lr=1e-3, coop_lr=1e-3, train_find_gain=True, weight_decay=0.05
+    )
+    assert "scene_encoder.level_emb.weight" in info["manifest"]["scene_adam"]
+    assert "scene_encoder.level_facet_gate" in info["manifest"]["scene_adam"]
+
+    opt = ab.DifferentialMuonAdamOptimizer(groups)
+    fp_frozen_0 = compute_param_fingerprint(frozen_p)
+    fp_toggle_0 = compute_param_fingerprint(warmup_p)
+
+    # Run 1 training step with active reasoning_level=[1,2,3,3]
+    dit.train()
+    opt.zero_grad(set_to_none=True)
+    x_tok, _, _ = _patchify_4d(batch["x0"], 2)
+    t_v = torch.full((4,), 0.5)
+    lvls = torch.tensor([1, 2, 3, 3], dtype=torch.long)
+    sc_enc = dit.scene_encoder(
+        batch["sec_embs"], batch["sec_roles"], batch["sec_facets"],
+        batch["sec_provs"], torch.ones_like(batch["sec_valid"]), reasoning_level=lvls,
+    )
+    v_pred, _, _ = dit.forward_with_imprint3d(
+        x_tok, t_v, gh, gw,
+        cond=batch["cond"], cond_valid_mask=batch["cmask"],
+        scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask,
+        scene_global=sc_enc.scene_global, scene_scale=1.0,
+        imprint3d_undertone=batch["u_in"], imprint3d_looseness=batch["loose"],
+        imprint3d_active_mask=batch["active"], imprint3d_token_cluster_map=batch["cm_l2"],
+        scene_blob_coop_scale=0.0, return_imprint3d_pred=False, return_imprint3d_writes=False,
+    )
+    (v_pred.pow(2).mean()).backward()
+    clear_frozen_grads_to_none(frozen_p)
+    opt.step()
+
+    assert compute_param_fingerprint(frozen_p) == fp_frozen_0, "Frozen trunk drifted under DifferentialMuonAdamOptimizer!"
+    assert compute_param_fingerprint(warmup_p) != fp_toggle_0, "Zero-born toggle parameters failed to wake up!"
+
+    # Test paired val MSE + CF1–CF5 on tiny val dict!
+    val_data = {
+        "sample_ids": [f"val_{i}" for i in range(4)],
+        "split_names": ["megalith_cc0_v3", "wave_c_z_anime_clear", "infinigen_3d_v2_clean", "wave_d_z_text_scenes"],
+        "latents": torch.randn((4, 32, lat_h, lat_w), dtype=torch.float16),
+        "u_l0": torch.randn((4, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16),
+        "cm_l2": torch.zeros((4, gh, gw), dtype=torch.uint8),
+        "nat_cond": torch.randn((4 * 4, 2048), dtype=torch.bfloat16),
+        "nat_offsets": torch.arange(0, 4 * 4 + 1, 4, dtype=torch.int64),
+        "sec_quick": _mk_sec(4, 2),
+        "sec_medium": _mk_sec(4, 3),
+        "sec_deep": _mk_sec(4, 5),
+        "sec_deep_trunc": _mk_sec(4, 2),
+        "sec_deep_no_optics": _mk_sec(4, 4, include_optics=False),
+    }
+    u_pt = torch.load(shards_dir / "uncond.pt", map_location="cpu", weights_only=True)
+    ev = r3.evaluate_paired_val_mse_for_model(
+        dit, val_data, u_pt["uncond_emb"], u_pt["uncond_mask"],
+        has_reasoning_toggle=True, device=torch.device("cpu"), batch_size=2,
+    )
+    assert ev["matched_geometry_3d_off"]["valid"] is True
+    assert ev["matched_geometry_3d_off"]["geometry_mode"] == "3d_off"
+    assert ev["matched_geometry_3d_on"]["valid"] is True
+    assert ev["matched_geometry_3d_on"]["geometry_mode"] == "3d_on"
+    assert ev["full_uncond_inference_reference"]["geometry_mode"] == "full_uncond_3d_off"
+    assert ev["cf1_shuffled_depth_label"]["applicable"] is True
+    assert len(ev["cf4_continuous_scene_scale_sweep"]) == 6
+    assert ev["cf5_blind_3d_spine_zero_regression"]["n_checked"] == 4
+
+    # Test 4-corner / 3-branch / negative / cross-depth ODE sampler on CPU (3 steps)
+    dit.eval()
+    c2 = torch.randn((2, 8, 2048), dtype=torch.float32)
+    m2 = torch.ones((2, 8), dtype=torch.bool)
+    sc_t = (sc_enc.scene_tokens[:2].detach(), sc_enc.scene_mask[:2].detach(), sc_enc.scene_global[:2].detach())
+    for decomp, gmode, dcs, nscale in (
+        ("unified", "apg", 0.0, 0.0),
+        ("3branch", "standard", 0.0, 1.5),
+        ("4corner", "apg", 0.5, 1.5),
+    ):
+        z_out = r3.sample_reasoning_ode(
+            dit, lat_h=lat_h, lat_w=lat_w, cond=c2, cmask=m2,
+            uncond=u_pt["uncond_emb"].float(), umask=u_pt["uncond_mask"],
+            scene_tuple=sc_t, low_scene_tuple=sc_t, neg_cond=(c2 if nscale > 0 else None),
+            neg_mask=(m2 if nscale > 0 else None), neg_scale=nscale,
+            depth_contrast_scale=dcs, decomposition=decomp, guidance_mode=gmode,
+            steps=3, seed=42, device=torch.device("cpu"),
+        )
+        assert z_out.shape == (2, 32, lat_h, lat_w)
+        assert torch.isfinite(z_out).all()

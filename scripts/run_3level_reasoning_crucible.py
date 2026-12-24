@@ -1,0 +1,2079 @@
+#!/usr/bin/env python3
+"""Small-Scale (`256px` / `512px`) Three-Level Reasoning Strength Crucible (`Arm R0` vs `Arm R1`).
+
+Tests Core v2's `quick / medium / deep` (+ `off / uncond`) reasoning-strength system using the
+post-backfill triple-depth `Lucia 9B v1.2` corpus (`all_417k_triple_depth.parquet`) and holdout-safe
+`sample_weights_v2.parquet` BEFORE launching full `1024px` `chicken-run-v2` foundation training.
+
+Modes:
+  1. `--mode select-holdout` (CPU, ~5s):
+       Deterministically picks a balanced multi-domain shard roster (`~28-36` shards across real CC0
+       photos, anime, cartoon, 3D PBR, typography/OCR, translated COCO, and grandfathered v1 deep)
+       and writes disjoint stratified `crucible_holdout_ids.txt` (`wf_q & wf_m & wf_d == True`) +
+       `crucible_shard_roster.json`. Feed `crucible_holdout_ids.txt` into `triple_depth_rebalance_v2.py`
+       so training weights are fit with 100% ZERO holdout leakage.
+  2. `--mode all | cache | train | eval` (DDP GPU):
+       - Cache: downloads ONLY the ~32 roster shards via verified `curl` HTTP/2 + `PAR1` checks
+         (`HF_HUB_DISABLE_XET=1`), verifies `sample_weights_v2_manifest.json` & exact `0.0` holdout
+         weights, draws image-first weighted train rows strictly from `is_holdout == False`, enforces
+         `sanitize_prompt_text` (`0` `saturd4ym0rning` matches) at the cache boundary, and encodes
+         FLUX.2 VAE latents + Depth-Anything-V2-Small 3D undertones + Lucia 2B text/uncond + ALL 3
+         aligned SceneDocs (`quick`, `medium`, `deep`) + val counterfactuals (`deep_trunc`,
+         `deep_no_optics`), stamped with cryptographic `cache_provenance.json`.
+       - Train: matched-seed `Arm R0` (unchanged content-only `use_reasoning_level=False`) vs
+         `Arm R1` (zero-born `enable_reasoning_strength()`, verified bit-exact `0.0` birth delta +
+         150-step `clear_frozen_grads_to_none` warmup with SHA-256 trunk freeze proof), using
+         identical image-first batches, `ThreeLevelModalityMix`, timesteps, noise, and `pHEMA g=8`.
+       - Eval: fail-closed paired validation MSE across strictly separated `3d_off` matched-geometry,
+         `3d_on` matched-geometry, and `full_uncond` inference protocols, plus counterfactuals CF1–CF5
+         (shuffled depth labels, truncated-`deep` vs `quick`, absent/inferred vs muted vs observed
+         `OPTICS`, continuous `scene_scale` dose sweep, blind 3D `r_detrend`) and 5 visual contact
+         sheets (`R1`–`R5`) covering 4-level toggle, dose/strength sweep, 3-branch vs 4-corner vs
+         cross-depth contrast guidance, uncond + decoupled negative prompting zero-regression, and
+         5-facet `OPTICS` manipulation.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import datetime as dt
+import gc
+import hashlib
+import io
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import safetensors.torch as st
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image, ImageDraw, ImageOps
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+if str(_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "scripts"))
+
+from geofractal.model.unified_flow_dit import (  # noqa: E402
+    PostHocEMA,
+    UnifiedFlowDiT,
+    apply_reasoning_strength_guidance,
+    build_core_imprint3d_param_groups,
+    compute_subpredictor_3d_loss,
+)
+from geofractal.model.unified_flow_dit.imprint_3d import UNDERTONE_CHANNELS  # noqa: E402
+from geofractal.model.unified_flow_dit.lucia_scene import (  # noqa: E402
+    FACET_TO_ID,
+    PROVENANCE_TO_ID,
+    ROLE_TO_FACET,
+    LuciaSceneDocument,
+    parse_lucia_document,
+    render_with_section_spans,
+)
+from lucia_flow_exp.chicken_run.corpus import (  # noqa: E402
+    MAX_CLUSTERS,
+    MAX_DOC_TOKENS,
+    MAX_SCENE_SECTIONS,
+    MAX_SEQ_LEN,
+    _normalize_flux2_latents,
+)
+from lucia_flow_exp.chicken_run.reasoning_crucible import (  # noqa: E402
+    SampledConditioningPlan,
+    ThreeLevelModalityMix,
+    build_full_uncond_eval_plan,
+    build_matched_geometry_eval_plans,
+    build_pairing_metadata,
+    clear_frozen_grads_to_none,
+    compute_cache_provenance_digest,
+    compute_param_fingerprint,
+    sample_modality_and_depth,
+    sanitize_prompt_text,
+    summarize_monotonic_depth_mse,
+    verify_or_invalidate_cache_manifest,
+)
+from lucia_flow_exp.imprint_3d.blob_undertone import extract_undertone_from_real_image  # noqa: E402
+from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d, _unpatchify_4d  # noqa: E402
+from lucia_flow_exp.imprint_3d.metrics_3d import compute_depth_gauges, compute_laplacian_sharpness  # noqa: E402
+from lucia_flow_exp.imprint_3d.primitive_blob_fitter import fit_primitive_blobs_from_masks_and_depth  # noqa: E402
+
+try:
+    import run_core_imprint3d_stage_ab as ab
+    import train_chicken_run_apache_ddp as td
+except Exception:  # pragma: no cover - CPU unit-test environments without optional deps
+    ab = None
+    td = None
+
+DEFAULT_INIT_CKPT_256 = (
+    "AbstractPhil/lucia-diffusion-chicken-run::stages/stage_256px/chicken_run_apache_706m_stage256_phema_g8.safetensors"
+)
+DEFAULT_INIT_CKPT_512 = (
+    "AbstractPhil/lucia-diffusion-chicken-run::stages/stage_512px/chicken_run_apache_706m_stage512_phema_g8.safetensors"
+)
+DEFAULT_HF_REPO = "AbstractPhil/lucia-diffusion-chicken-run"
+
+# Balanced multi-domain splits spanning real CC0 photos, anime, cartoon, 3D PBR, typography, COCO, & v1 deep
+DEFAULT_CRUCIBLE_SPLITS: Tuple[str, ...] = (
+    "megalith_cc0_v3",
+    "pd12m_wikimedia_modern_cc0",
+    "pd12m_inaturalist_cc0",
+    "pxhere_cc0_v3",
+    "wave_c_z_anime_clear",
+    "wave_c_z_anime_distill8",
+    "wave_c_z_cartoon_saturday",
+    "infinigen_3d_v2_clean",
+    "arb_objaverse_cc0_v2",
+    "wave_d_z_text_scenes",
+    "wave_d_synth_glyph_cards",
+    "scenedoc_translated_coco2017",
+    "scenedoc_translated_omniedit",
+    "simple_prompt_t2i_v1",
+    "pd12m_modern_w2",
+    "qwen_deepfashion_fused",
+)
+
+
+# --------------------------------------------------------------------------- SceneDoc Counterfactual Builders
+
+def render_scenedoc_truncated_to_quick_budget(
+    deep_text: str,
+    quick_text: str,
+) -> Tuple[str, List[Tuple[Any, int, int]]]:
+    """Build length-matched truncated `deep` SceneDoc matching `quick`'s exact thought/section budget.
+
+    Directly tests `bmo`'s counterfactual CF2: distinguishes genuine `quick` summary structure from
+    merely cutting off the tail of a `deep` extraction.
+    """
+    q_doc = parse_lucia_document(quick_text or "", depth="simple")
+    d_doc = parse_lucia_document(deep_text or "", depth="deep")
+    target_thoughts = max(1, len(q_doc.thoughts))
+    trunc_doc = LuciaSceneDocument(
+        thoughts=list(d_doc.thoughts[:target_thoughts]),
+        wordings={k: v for k, v in d_doc.wordings.items() if k in q_doc.wordings},
+        questions=list(d_doc.questions[: len(q_doc.questions)]),
+        depth="simple",
+    )
+    rtxt, spans = render_with_section_spans(trunc_doc, include_unknown=False, exclude_wordings=("caption",))
+    if not rtxt.strip():
+        return "see: scene", []
+    return rtxt, spans[:MAX_SCENE_SECTIONS]
+
+
+def render_scenedoc_without_optics(deep_text: str) -> Tuple[str, List[Tuple[Any, int, int]]]:
+    """Strip ALL `OPTICS` (`light`/`colour`) clauses BEFORE LLM encoding for true absent-OPTICS CF3."""
+    d_doc = parse_lucia_document(deep_text or "", depth="deep")
+    kept_thoughts = [
+        t for t in d_doc.thoughts
+        if ROLE_TO_FACET.get(t.step.strip().lower(), "entity") != "optics"
+    ]
+    kept_wordings = {
+        k: v for k, v in d_doc.wordings.items()
+        if ROLE_TO_FACET.get(k.strip().lower(), "entity") != "optics"
+    }
+    kept_questions = [
+        q for q in d_doc.questions
+        if ROLE_TO_FACET.get(q.key.strip().lower(), "entity") != "optics"
+        and "light" not in q.key.lower()
+        and "colo" not in q.key.lower()
+    ]
+    no_opt_doc = LuciaSceneDocument(
+        thoughts=kept_thoughts,
+        wordings=kept_wordings,
+        questions=kept_questions,
+        depth="deep",
+    )
+    rtxt, spans = render_with_section_spans(no_opt_doc, include_unknown=False, exclude_wordings=("caption",))
+    if not rtxt.strip():
+        return "see: scene", []
+    return rtxt, spans[:MAX_SCENE_SECTIONS]
+
+
+# --------------------------------------------------------------------------- Holdout & Roster Selection (CPU)
+
+def select_crucible_shards_and_holdout(
+    *,
+    corpus_parquet: Path,
+    triple_depth_parquet: Path,
+    out_dir: Path,
+    target_splits: Sequence[str] = DEFAULT_CRUCIBLE_SPLITS,
+    shards_per_split: int = 2,
+    val_size: int = 256,
+    seed: int = 2026,
+) -> Dict[str, Any]:
+    """Select a stratified multi-domain shard roster and disjoint `wf_q & wf_m & wf_d` holdout IDs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t_corp = pq.read_table(corpus_parquet, columns=["sample_id", "split_name"])
+    t_td = pq.read_table(
+        triple_depth_parquet,
+        columns=["sample_id", "repo_id", "split_name", "shard_path", "row_index", "wf_quick", "wf_medium", "wf_deep"],
+    )
+
+    corp_ids = [str(x).strip() for x in t_corp["sample_id"].to_pylist()]
+    corp_set = set(corp_ids)
+    td_ids = [str(x).strip() for x in t_td["sample_id"].to_pylist()]
+    td_repos = [str(x) for x in t_td["repo_id"].to_pylist()]
+    td_splits = [str(x) for x in t_td["split_name"].to_pylist()]
+    td_shards = [str(x) for x in t_td["shard_path"].to_pylist()]
+    wf_q = t_td["wf_quick"].to_pylist()
+    wf_m = t_td["wf_medium"].to_pylist()
+    wf_d = t_td["wf_deep"].to_pylist()
+
+    # Group shards by split
+    split_shards: Dict[str, Dict[Tuple[str, str], List[Tuple[str, bool]]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
+    for sid, repo, sp, shp, q, m, d in zip(td_ids, td_repos, td_splits, td_shards, wf_q, wf_m, wf_d):
+        if sid not in corp_set:
+            continue
+        split_shards[sp][(repo, shp)].append((sid, bool(q and m and d)))
+
+    avail_splits = [sp for sp in target_splits if sp in split_shards]
+    if not avail_splits:
+        avail_splits = sorted(split_shards.keys())
+
+    rng = random.Random(int(seed))
+    chosen_shards: List[Dict[str, Any]] = []
+    wf_candidates_by_split: Dict[str, List[str]] = collections.defaultdict(list)
+    total_roster_rows = 0
+
+    for sp in avail_splits:
+        sh_keys = sorted(split_shards[sp].keys())
+        # Skip shard_0 if multiple shards exist and prefer balanced non-tiny shards
+        sh_keys_sorted = sorted(sh_keys, key=lambda k: (-len(split_shards[sp][k]), k))
+        picked_keys = sh_keys_sorted[: max(1, int(shards_per_split))]
+        for repo, shp in picked_keys:
+            rows_in_sh = split_shards[sp][(repo, shp)]
+            total_roster_rows += len(rows_in_sh)
+            chosen_shards.append({
+                "repo_id": repo,
+                "split_name": sp,
+                "shard_path": shp,
+                "n_rows": len(rows_in_sh),
+                "n_all_wf": sum(1 for _, ok in rows_in_sh if ok),
+            })
+            for sid, ok in rows_in_sh:
+                if ok:
+                    wf_candidates_by_split[sp].append(sid)
+
+    # Stratified round-robin draw of `val_size` disjoint holdout IDs across active splits
+    for sp in avail_splits:
+        rng.shuffle(wf_candidates_by_split[sp])
+    holdout_ids: List[str] = []
+    holdout_by_split: Dict[str, int] = collections.Counter()
+    cursors = {sp: 0 for sp in avail_splits}
+    while len(holdout_ids) < int(val_size):
+        progressed = False
+        for sp in avail_splits:
+            if len(holdout_ids) >= int(val_size):
+                break
+            lst = wf_candidates_by_split[sp]
+            if cursors[sp] < len(lst):
+                holdout_ids.append(lst[cursors[sp]])
+                cursors[sp] += 1
+                holdout_by_split[sp] += 1
+                progressed = True
+        if not progressed:
+            break
+
+    holdout_txt = out_dir / "crucible_holdout_ids.txt"
+    holdout_txt.write_text("\n".join(holdout_ids) + "\n", encoding="utf-8")
+    roster = {
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "seed": int(seed),
+        "n_splits": len(avail_splits),
+        "n_shards": len(chosen_shards),
+        "total_roster_rows": int(total_roster_rows),
+        "val_size": len(holdout_ids),
+        "holdout_by_split": dict(holdout_by_split),
+        "holdout_ids_file": str(holdout_txt),
+        "shards": chosen_shards,
+    }
+    roster_p = out_dir / "crucible_shard_roster.json"
+    roster_p.write_text(json.dumps(roster, indent=2), encoding="utf-8")
+    print(
+        f"[CRUCIBLE-ROSTER] Selected {len(chosen_shards)} shards across {len(avail_splits)} splits "
+        f"({total_roster_rows:,} rows) + {len(holdout_ids)} disjoint holdout IDs -> {holdout_txt}",
+        flush=True,
+    )
+    return roster
+
+
+# --------------------------------------------------------------------------- Verified Curl Shard Downloader & Image Reader
+
+def _verify_parquet_magic(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size < 12:
+        return False
+    with path.open("rb") as fh:
+        head = fh.read(4)
+        fh.seek(-4, os.SEEK_END)
+        tail = fh.read(4)
+    return head == b"PAR1" and tail == b"PAR1"
+
+
+def download_hf_parquet_verified(
+    repo_id: str,
+    shard_path: str,
+    dest_path: Path,
+    *,
+    hf_token: str = "",
+    retries: int = 3,
+) -> Path:
+    """Download one HF dataset Parquet shard via HTTP/2 `curl` + `PAR1` magic validation (bypasses Xet stalls)."""
+    if _verify_parquet_magic(dest_path):
+        return dest_path
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dest_path.with_suffix(".tmp.parquet")
+    url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{shard_path}"
+    for attempt in range(1, retries + 1):
+        cmd = [
+            "curl", "-fsSL", "--http2", "--retry", "3", "--retry-delay", "2",
+            "--connect-timeout", "20", "--max-time", "300",
+            "-o", str(tmp_p),
+        ]
+        if hf_token:
+            cmd.extend(["-H", f"Authorization: Bearer {hf_token}"])
+        cmd.append(url)
+        rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if rc.returncode == 0 and _verify_parquet_magic(tmp_p):
+            os.replace(tmp_p, dest_path)
+            return dest_path
+        if tmp_p.exists():
+            tmp_p.unlink(missing_ok=True)
+        time.sleep(min(5, attempt * 2))
+    raise RuntimeError(f"Failed verified curl download for {repo_id}::{shard_path}")
+
+
+def _extract_rgb_pil_from_cell(val: Any, res: int) -> Image.Image:
+    if isinstance(val, dict):
+        b = val.get("bytes")
+        if b is None and val.get("path"):
+            im = Image.open(val["path"]).convert("RGB")
+        else:
+            im = Image.open(io.BytesIO(b)).convert("RGB")
+    elif isinstance(val, (bytes, bytearray, memoryview)):
+        im = Image.open(io.BytesIO(bytes(val))).convert("RGB")
+    else:
+        raise TypeError(f"Unsupported Parquet image cell type: {type(val)}")
+    if im.size != (res, res):
+        im = ImageOps.fit(im, (res, res), method=Image.Resampling.BICUBIC)
+    return im
+
+
+def _pick_image_col(schema_names: Sequence[str]) -> str:
+    for c in ("image", "image_bytes", "webp_bytes", "jpg_bytes", "png_bytes", "img"):
+        if c in schema_names:
+            return c
+    raise KeyError(f"No recognized image column in Parquet schema: {list(schema_names)}")
+
+
+# --------------------------------------------------------------------------- Multi-Depth Cache Builder (DDP)
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            b = fh.read(8 * 1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def build_or_load_3level_cache_ddp(
+    *,
+    balancer_v1_dir: Path,
+    balancer_v2_dir: Path,
+    triple_depth_parquet: Path,
+    roster_json: Path,
+    cache_root: Path,
+    latent_stats_json: Path,
+    resolution: int,
+    max_train_rows: int,
+    rank: int,
+    world: int,
+    device: torch.device,
+    seed: int,
+    hf_token: str = "",
+    local_shards_dir: Optional[Path] = None,
+) -> Tuple[Path, Path, torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Build or verify a cryptographically-stamped multi-depth (`quick/medium/deep`) tensor cache."""
+    cache_root.mkdir(parents=True, exist_ok=True)
+    shards_dir = cache_root / f"shards_{resolution}px_3level"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    dl_dir = local_shards_dir or (cache_root / "raw_parquet_shards")
+
+    # Fetch latent_stats_apache.json if not already on disk (Rank 0)
+    if rank == 0 and not latent_stats_json.is_file():
+        from huggingface_hub import hf_hub_download
+        import shutil
+        latent_stats_json.parent.mkdir(parents=True, exist_ok=True)
+        p = hf_hub_download("AbstractPhil/lucia-diffusion-chicken-run", "latent_stats_apache.json", token=hf_token or None)
+        shutil.copyfile(p, latent_stats_json)
+    if dist.is_initialized():
+        dist.barrier()
+
+    stats = json.loads(latent_stats_json.read_text(encoding="utf-8"))
+    mean_32 = torch.tensor(stats["mean_32"], dtype=torch.float32)
+    std_32 = torch.tensor(stats["std_32"], dtype=torch.float32)
+
+    roster = json.loads(roster_json.read_text(encoding="utf-8"))
+    roster_shard_keys = {(s["repo_id"], s["shard_path"]) for s in roster["shards"]}
+
+    train_manifest_p = cache_root / "train_rows_selected.json"
+    val_manifest_p = cache_root / "val_rows_selected.json"
+    meta_manifest_p = cache_root / "selection_provenance.json"
+
+    if rank == 0:
+        sw2_pq = balancer_v2_dir / "sample_weights_v2.parquet"
+        sw2_man_p = balancer_v2_dir / "sample_weights_v2_manifest.json"
+        corp_pq = balancer_v1_dir / "corpus_text_columns.parquet"
+        if not sw2_pq.is_file() or not sw2_man_p.is_file():
+            raise FileNotFoundError(f"Missing rebalance-v2 artifacts in {balancer_v2_dir}")
+        sw2_man = json.loads(sw2_man_p.read_text(encoding="utf-8"))
+        sw2_sha = _sha256_file(sw2_pq)
+        td_sha = _sha256_file(triple_depth_parquet)
+
+        # Verify holdout rows strictly have weight 0.0 and build exact roster join
+        t_sw2 = pq.read_table(
+            sw2_pq,
+            columns=["sample_id", "split_name", "is_holdout", "sample_weight_v2", "wf_quick", "wf_medium", "wf_deep"],
+        )
+        sw2_ids = [str(x).strip() for x in t_sw2["sample_id"].to_pylist()]
+        sw2_hold = t_sw2["is_holdout"].to_pylist()
+        sw2_w = np.asarray(t_sw2["sample_weight_v2"].to_numpy(zero_copy_only=False), dtype=np.float64)
+        sw2_wf_q = t_sw2["wf_quick"].to_pylist()
+        sw2_wf_m = t_sw2["wf_medium"].to_pylist()
+        sw2_wf_d = t_sw2["wf_deep"].to_pylist()
+
+        # Fail closed if ANY holdout row has non-zero training weight!
+        bad_hold = [sw2_ids[i] for i, h in enumerate(sw2_hold) if h and sw2_w[i] != 0.0]
+        if bad_hold:
+            raise RuntimeError(f"Holdout leakage detected: {len(bad_hold)} holdout rows have non-zero sample_weight_v2!")
+        sw2_map = {
+            sid: (bool(h), float(w), bool(q), bool(m), bool(d))
+            for sid, h, w, q, m, d in zip(sw2_ids, sw2_hold, sw2_w, sw2_wf_q, sw2_wf_m, sw2_wf_d)
+        }
+
+        t_corp = pq.read_table(corp_pq, columns=["sample_id", "prompt", "caption"])
+        corp_prompt_map = {
+            str(sid).strip(): (str(p or ""), str(c or ""))
+            for sid, p, c in zip(t_corp["sample_id"].to_pylist(), t_corp["prompt"].to_pylist(), t_corp["caption"].to_pylist())
+        }
+
+        t_td = pq.read_table(
+            triple_depth_parquet,
+            columns=[
+                "sample_id", "repo_id", "split_name", "shard_path", "row_index",
+                "scenedoc_quick", "scenedoc_medium", "scenedoc_deep",
+            ],
+        )
+        td_rows = t_td.to_pylist()
+
+        train_pool: List[Dict[str, Any]] = []
+        val_rows: List[Dict[str, Any]] = []
+        for r in td_rows:
+            rk = (str(r["repo_id"]), str(r["shard_path"]))
+            if rk not in roster_shard_keys:
+                continue
+            sid = str(r["sample_id"]).strip()
+            if sid not in sw2_map or sid not in corp_prompt_map:
+                continue
+            is_h, w2, wq, wm, wd = sw2_map[sid]
+            raw_p, raw_c = corp_prompt_map[sid]
+            clean_p = sanitize_prompt_text(raw_p)
+            clean_c = sanitize_prompt_text(raw_c)
+            rec = {
+                "sample_id": sid,
+                "repo_id": str(r["repo_id"]),
+                "split_name": str(r["split_name"]),
+                "shard_path": str(r["shard_path"]),
+                "row_index": int(r["row_index"]),
+                "prompt": clean_p,
+                "caption": clean_c,
+                "scenedoc_quick": str(r["scenedoc_quick"] or ""),
+                "scenedoc_medium": str(r["scenedoc_medium"] or ""),
+                "scenedoc_deep": str(r["scenedoc_deep"] or ""),
+                "wf_quick": wq,
+                "wf_medium": wm,
+                "wf_deep": wd,
+                "sample_weight_v2": w2,
+                "is_holdout": is_h,
+            }
+            if is_h:
+                val_rows.append(rec)
+            elif w2 > 0.0 and (wq or wm or wd):
+                train_pool.append(rec)
+
+        # Enforce zero trigger leaks across all selected prompts at cache input boundary!
+        for rec in train_pool + val_rows:
+            if "saturd4ym0rning" in rec["prompt"].lower() or "saturd4ym0rning" in rec["caption"].lower():
+                raise RuntimeError(f"Sanitizer boundary violation on {rec['sample_id']}!")
+
+        # Image-first weighted draw WITHOUT replacement via Gumbel-top-K using `sample_weight_v2`!
+        rng_np = np.random.default_rng(int(seed) + 17)
+        train_pool.sort(key=lambda r: r["sample_id"])
+        val_rows.sort(key=lambda r: r["sample_id"])
+        if len(train_pool) > int(max_train_rows):
+            w_arr = np.array([max(1e-6, r["sample_weight_v2"]) for r in train_pool], dtype=np.float64)
+            u_arr = rng_np.uniform(1e-12, 1.0 - 1e-12, size=len(train_pool))
+            keys = np.log(w_arr) - np.log(-np.log(u_arr))  # exact weighted reservoir sampling!
+            top_idx = np.argsort(-keys)[: int(max_train_rows)]
+            train_selected = [train_pool[int(i)] for i in sorted(top_idx.tolist())]
+        else:
+            train_selected = list(train_pool)
+
+        # Verify strict train/val disjointness!
+        overlap = {r["sample_id"] for r in train_selected} & {r["sample_id"] for r in val_rows}
+        if overlap:
+            raise RuntimeError(f"Train/Val overlap detected ({len(overlap)} IDs)!")
+
+        ordered_ids = [r["sample_id"] for r in train_selected] + ["__VAL__"] + [r["sample_id"] for r in val_rows]
+        prov_digest = compute_cache_provenance_digest(
+            ordered_sample_ids=ordered_ids,
+            resolution=int(resolution),
+            triple_depth_sha256=td_sha,
+            weights_v2_sha256=sw2_sha,
+            latent_mean=stats["mean_32"],
+            latent_std=stats["std_32"],
+            text_encoder_id="Qwen/Qwen3.5-2B+AbstractPhil/qwen3.5-2b-think-symbolic-image",
+            scene_encoder_version="lucia_2b_v12_triple_depth_v1",
+            cache_kind=f"crucible_3level_{resolution}px",
+        )
+        sel_meta = {
+            "provenance_sha256": prov_digest,
+            "resolution": int(resolution),
+            "n_train": len(train_selected),
+            "n_val": len(val_rows),
+            "n_shards": len(roster["shards"]),
+            "train_split_counts": dict(collections.Counter(r["split_name"] for r in train_selected)),
+            "val_split_counts": dict(collections.Counter(r["split_name"] for r in val_rows)),
+            "triple_depth_sha256": td_sha,
+            "weights_v2_sha256": sw2_sha,
+            "sw2_manifest_ordered_ids_sha256": sw2_man.get("ordered_sample_ids_sha256", ""),
+            "sanitizer_verified_zero_triggers": True,
+        }
+        train_manifest_p.write_text(json.dumps(train_selected), encoding="utf-8")
+        val_manifest_p.write_text(json.dumps(val_rows), encoding="utf-8")
+        meta_manifest_p.write_text(json.dumps(sel_meta, indent=2), encoding="utf-8")
+
+        if verify_or_invalidate_cache_manifest(shards_dir, prov_digest):
+            print(f"[CRUCIBLE-CACHE] Cryptographic provenance HIT ({prov_digest[:16]}) -> reusing {shards_dir}", flush=True)
+        else:
+            # Invalidate stale READY & part files cleanly before rebuilding
+            (shards_dir / "READY").unlink(missing_ok=True)
+            for old_p in shards_dir.glob("part_r*.pt"):
+                old_p.unlink(missing_ok=True)
+            (shards_dir / "val_cache.pt").unlink(missing_ok=True)
+            # Download ONLY the ~32 roster Parquet shards via parallel verified curl HTTP/2!
+            print(f"[CRUCIBLE-CACHE r0] Downloading {len(roster['shards'])} Parquet shards via verified curl HTTP/2...", flush=True)
+            t_dl = time.monotonic()
+            def _dl_one(sh: Dict[str, Any]) -> str:
+                rel = f"{sh['repo_id'].replace('/', '__')}/{sh['shard_path']}"
+                download_hf_parquet_verified(sh["repo_id"], sh["shard_path"], dl_dir / rel, hf_token=hf_token)
+                return rel
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(_dl_one, roster["shards"]))
+            print(f"[CRUCIBLE-CACHE r0] Downloaded {len(roster['shards'])} verified shards in {time.monotonic()-t_dl:.1f}s", flush=True)
+
+    if dist.is_initialized():
+        dist.barrier()
+
+    sel_meta = json.loads(meta_manifest_p.read_text(encoding="utf-8"))
+    prov_digest = sel_meta["provenance_sha256"]
+    if verify_or_invalidate_cache_manifest(shards_dir, prov_digest):
+        return shards_dir, shards_dir / "val_cache.pt", mean_32, std_32, sel_meta
+
+    train_rows = json.loads(train_manifest_p.read_text(encoding="utf-8"))
+    val_rows = json.loads(val_manifest_p.read_text(encoding="utf-8"))
+    lat_h = int(resolution) // 8
+    lat_w = int(resolution) // 8
+    gh, gw = lat_h // 2, lat_w // 2
+    t0 = time.monotonic()
+
+    from diffusers import AutoencoderKLFlux2
+    from peft import PeftModel
+    from transformers import (
+        AutoImageProcessor,
+        AutoModelForCausalLM,
+        AutoModelForDepthEstimation,
+        AutoModelForImageTextToText,
+        AutoTokenizer,
+    )
+
+    if rank == 0:
+        print("[CRUCIBLE-CACHE r0] Pre-fetching FLUX.2 VAE, Depth-Anything-V2-Small, and Lucia 2B...", flush=True)
+        _v = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32)
+        del _v
+        _dp = AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        _dm = AutoModelForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        del _dp, _dm
+        _t = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B")
+        try:
+            _b = AutoModelForImageTextToText.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+        except Exception:
+            _b = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+        _b = PeftModel.from_pretrained(_b, "AbstractPhil/qwen3.5-2b-think-symbolic-image")
+        del _b, _t
+        gc.collect()
+    if dist.is_initialized():
+        dist.barrier()
+
+    def _local_pq_path(repo_id: str, shard_path: str) -> Path:
+        return dl_dir / f"{repo_id.replace('/', '__')}/{shard_path}"
+
+    def _encode_visual_subset(items: Sequence[Dict[str, Any]], tag: str) -> Dict[str, torch.Tensor]:
+        n_loc = len(items)
+        lats = torch.empty((n_loc, 32, lat_h, lat_w), dtype=torch.float16)
+        u_l0 = torch.empty((n_loc, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16)
+        u_l2 = torch.empty((n_loc, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16)
+        cm_l2 = torch.empty((n_loc, gh, gw), dtype=torch.uint8)
+
+        # Group by shard path so every Parquet file is opened AT MOST ONCE!
+        by_sh: Dict[Path, List[Tuple[int, int]]] = collections.defaultdict(list)
+        for loc_i, it in enumerate(items):
+            by_sh[_local_pq_path(it["repo_id"], it["shard_path"])].append((loc_i, int(it["row_index"])))
+
+        vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
+        da_proc = AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        da_mod = AutoModelForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf").to(device).eval().requires_grad_(False)
+
+        bs = 32 if resolution <= 256 else 12
+        done_n = 0
+        for p_pq, pairs in sorted(by_sh.items()):
+            pf = pq.ParquetFile(p_pq)
+            img_col = _pick_image_col(pf.schema_arrow.names)
+            tbl = pf.read(columns=[img_col])
+            col_arr = tbl[img_col]
+            pairs_sorted = sorted(pairs, key=lambda x: x[1])
+            for s0 in range(0, len(pairs_sorted), bs):
+                ch = pairs_sorted[s0 : s0 + bs]
+                pils = [_extract_rgb_pil_from_cell(col_arr[r_idx].as_py(), resolution) for _, r_idx in ch]
+                arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
+                x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
+                with torch.no_grad():
+                    z = _normalize_flux2_latents(vae.encode(x).latent_dist.mean, mean_32, std_32).to(dtype=torch.float16, device="cpu")
+                inp = da_proc(images=pils, return_tensors="pt").to(device)
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    pred = da_mod(**inp).predicted_depth
+                d_r = F.interpolate(pred.float().unsqueeze(1), size=(lat_h, lat_w), mode="bilinear", align_corners=False)[:, 0]
+                flat = d_r.reshape(d_r.shape[0], -1)
+                lo = torch.quantile(flat, 0.02, dim=1, keepdim=True).unsqueeze(-1)
+                hi = torch.quantile(flat, 0.98, dim=1, keepdim=True).unsqueeze(-1)
+                d_norm = ((d_r - lo) / (hi - lo).clamp_min(1e-4)).clamp(0.0, 1.0)
+                for bi, (loc_i, _) in enumerate(ch):
+                    lats[loc_i].copy_(z[bi])
+                    bu0 = extract_undertone_from_real_image(d_norm[bi], out_h=lat_h, out_w=lat_w, patch_size=2)
+                    u_l0[loc_i].copy_(bu0.undertone.to(dtype=torch.float16, device="cpu"))
+                    bu2, _ = fit_primitive_blobs_from_masks_and_depth(
+                        d_norm[bi].cpu(), None, out_h=lat_h, out_w=lat_w, patch_size=2,
+                        max_instances=MAX_CLUSTERS, shape_policy="random", seed=seed + rank * 100000 + loc_i,
+                    )
+                    u_l2[loc_i].copy_(bu2.undertone.to(dtype=torch.float16, device="cpu"))
+                    cm_l2[loc_i].copy_(bu2.token_cluster_map.clamp(0, MAX_CLUSTERS).to(dtype=torch.uint8, device="cpu"))
+                done_n += len(ch)
+            if rank == 0 and (done_n % 512 < bs or done_n == n_loc):
+                print(f"  [CACHE r0 {tag} VAE+3D] {done_n:,}/{n_loc:,} ({done_n/max(time.monotonic()-t0,1e-3):.1f} img/s)", flush=True)
+        del vae, da_mod, da_proc
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return {"latents": lats, "u_l0": u_l0, "u_l2": u_l2, "cm_l2": cm_l2}
+
+    # Partition train items contiguously by shard across DDP ranks
+    rows_sorted = sorted(train_rows, key=lambda r: (r["repo_id"], r["shard_path"], r["row_index"]))
+    c0 = (len(rows_sorted) * rank) // max(world, 1)
+    c1 = (len(rows_sorted) * (rank + 1)) // max(world, 1)
+    my_train = rows_sorted[c0:c1]
+
+    vis_train = _encode_visual_subset(my_train, "train")
+    vis_val = _encode_visual_subset(val_rows, "val") if rank == 0 else None
+
+    # Pass 2: Lucia 2B -> uncond + sanitized prompts + ALL 3 aligned SceneDocs (quick/medium/deep)
+    base_id = "Qwen/Qwen3.5-2B"
+    lora_id = "AbstractPhil/qwen3.5-2b-think-symbolic-image"
+    tok = AutoTokenizer.from_pretrained(base_id)
+    tok.padding_side = "right"
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    try:
+        bm = AutoModelForImageTextToText.from_pretrained(base_id, torch_dtype=torch.bfloat16)
+    except Exception:
+        bm = AutoModelForCausalLM.from_pretrained(base_id, torch_dtype=torch.bfloat16)
+    bm = PeftModel.from_pretrained(bm, lora_id).merge_and_unload()
+    inner = getattr(bm, "model", bm)
+    lm = getattr(inner, "language_model", inner).to(device).eval().requires_grad_(False)
+
+    if rank == 0:
+        enc_u = tok([" "], padding="max_length", truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
+        ids_u, am_u = enc_u["input_ids"].to(device), enc_u["attention_mask"].to(device)
+        with torch.no_grad(), torch.autocast("cuda", enabled=False):
+            hu = lm(input_ids=ids_u, attention_mask=am_u, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16)
+        mu = am_u.bool()
+        torch.save({"uncond_emb": (hu * mu.unsqueeze(-1).to(hu.dtype)).cpu(), "uncond_mask": mu.cpu()}, shards_dir / "uncond.pt")
+
+    def _encode_ragged(texts: Sequence[str], batch_size: int = 64) -> Tuple[torch.Tensor, torch.Tensor]:
+        chunks, offsets, tot = [], [0], 0
+        for s0 in range(0, len(texts), batch_size):
+            sub = [t if (t and t.strip()) else " " for t in texts[s0 : s0 + batch_size]]
+            enc = tok(sub, padding=True, truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
+            ids, am = enc["input_ids"].to(device), enc["attention_mask"].to(device)
+            with torch.no_grad(), torch.autocast("cuda", enabled=False):
+                h = lm(input_ids=ids, attention_mask=am, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16).cpu()
+            am_cpu = am.bool().cpu()
+            for bi in range(len(sub)):
+                vl = max(1, int(am_cpu[bi].sum().item()))
+                chunks.append(h[bi, :vl].contiguous())
+                tot += vl
+                offsets.append(tot)
+        return (
+            torch.cat(chunks, dim=0) if chunks else torch.empty((0, 2048), dtype=torch.bfloat16),
+            torch.tensor(offsets, dtype=torch.int64),
+        )
+
+    def _encode_rendered_scenedocs(
+        rendered_and_spans: Sequence[Tuple[str, List[Tuple[Any, int, int]]]],
+        batch_size: int = 32,
+    ) -> Dict[str, torch.Tensor]:
+        rendered = [x[0] for x in rendered_and_spans]
+        span_lists = [x[1] for x in rendered_and_spans]
+        se_l, sr_l, sf_l, sp_l, offsets, tot = [], [], [], [], [0], 0
+        for s0 in range(0, len(rendered), batch_size):
+            s1 = min(len(rendered), s0 + batch_size)
+            enc = tok(
+                rendered[s0:s1], padding=True, truncation=True, max_length=MAX_DOC_TOKENS,
+                return_offsets_mapping=True, return_tensors="pt",
+            )
+            offs_b = enc.pop("offset_mapping")
+            ids, am = enc["input_ids"].to(device), enc["attention_mask"].to(device)
+            with torch.no_grad(), torch.autocast("cuda", enabled=False):
+                h = lm(input_ids=ids, attention_mask=am, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].float().cpu()
+            am_c = am.bool().cpu()
+            for bi in range(s1 - s0):
+                gi = s0 + bi
+                offs = offs_b[bi].tolist()
+                vl = int(am_c[bi].sum().item())
+                for sec, sc0, sc1 in span_lists[gi]:
+                    if sec.provenance == "unknown":
+                        continue
+                    tidx = [ti for ti in range(vl) if (offs[ti][1] > offs[ti][0]) and (offs[ti][1] > sc0) and (offs[ti][0] < sc1)]
+                    if not tidx:
+                        continue
+                    sp_h = h[bi, tidx]
+                    se_l.append((0.5 * sp_h.mean(dim=0) + 0.5 * sp_h[-1]).to(torch.bfloat16))
+                    sr_l.append(int(sec.role_id))
+                    sf_l.append(int(sec.facet_id))
+                    sp_l.append(int(sec.provenance_id))
+                    tot += 1
+                offsets.append(tot)
+        return {
+            "sec_embs": torch.stack(se_l, dim=0) if se_l else torch.empty((0, 2048), dtype=torch.bfloat16),
+            "sec_roles": torch.tensor(sr_l, dtype=torch.uint8),
+            "sec_facets": torch.tensor(sf_l, dtype=torch.uint8),
+            "sec_provs": torch.tensor(sp_l, dtype=torch.uint8),
+            "sec_offsets": torch.tensor(offsets, dtype=torch.int64),
+        }
+
+    def _parse_and_render(doc_texts: Sequence[str], depth_tag: str) -> List[Tuple[str, List[Tuple[Any, int, int]]]]:
+        out_r = []
+        for rd in doc_texts:
+            if rd and rd.strip():
+                doc = parse_lucia_document(rd, depth=depth_tag)
+                rtxt, spans = render_with_section_spans(doc, include_unknown=False, exclude_wordings=("caption",))
+                out_r.append((rtxt if rtxt.strip() else "see: scene", spans[:MAX_SCENE_SECTIONS]))
+            else:
+                out_r.append(("see: scene", []))
+        return out_r
+
+    # Encode rank's training shard across all 3 aligned SceneDocs
+    tr_texts = [it["prompt"] if it["prompt"].strip() else it["caption"] for it in my_train]
+    tr_nat_c, tr_nat_off = _encode_ragged(tr_texts)
+    tr_q = _encode_rendered_scenedocs(_parse_and_render([it["scenedoc_quick"] for it in my_train], "simple"))
+    tr_m = _encode_rendered_scenedocs(_parse_and_render([it["scenedoc_medium"] for it in my_train], "medium"))
+    tr_d = _encode_rendered_scenedocs(_parse_and_render([it["scenedoc_deep"] for it in my_train], "deep"))
+
+    torch.save({
+        **vis_train,
+        "nat_cond": tr_nat_c,
+        "nat_offsets": tr_nat_off,
+        "weights_v2": torch.tensor([float(it["sample_weight_v2"]) for it in my_train], dtype=torch.float32),
+        "wf_qmd": torch.tensor([[bool(it["wf_quick"]), bool(it["wf_medium"]), bool(it["wf_deep"])] for it in my_train], dtype=torch.bool),
+        "sec_quick": tr_q,
+        "sec_medium": tr_m,
+        "sec_deep": tr_d,
+    }, shards_dir / f"part_r{rank}.pt")
+
+    # Rank 0 encodes full holdout val_cache.pt including counterfactuals `deep_trunc` & `deep_no_optics`!
+    if rank == 0:
+        assert vis_val is not None
+        val_texts = [it["prompt"] if it["prompt"].strip() else it["caption"] for it in val_rows]
+        val_nat_c, val_nat_off = _encode_ragged(val_texts)
+        val_q = _encode_rendered_scenedocs(_parse_and_render([it["scenedoc_quick"] for it in val_rows], "simple"))
+        val_m = _encode_rendered_scenedocs(_parse_and_render([it["scenedoc_medium"] for it in val_rows], "medium"))
+        val_d = _encode_rendered_scenedocs(_parse_and_render([it["scenedoc_deep"] for it in val_rows], "deep"))
+        val_d_trunc = _encode_rendered_scenedocs([
+            render_scenedoc_truncated_to_quick_budget(it["scenedoc_deep"], it["scenedoc_quick"])
+            for it in val_rows
+        ])
+        val_d_no_opt = _encode_rendered_scenedocs([
+            render_scenedoc_without_optics(it["scenedoc_deep"])
+            for it in val_rows
+        ])
+        torch.save({
+            **vis_val,
+            "sample_ids": [it["sample_id"] for it in val_rows],
+            "split_names": [it["split_name"] for it in val_rows],
+            "prompts": val_texts,
+            "scenedocs_quick": [it["scenedoc_quick"] for it in val_rows],
+            "scenedocs_medium": [it["scenedoc_medium"] for it in val_rows],
+            "scenedocs_deep": [it["scenedoc_deep"] for it in val_rows],
+            "nat_cond": val_nat_c,
+            "nat_offsets": val_nat_off,
+            "sec_quick": val_q,
+            "sec_medium": val_m,
+            "sec_deep": val_d,
+            "sec_deep_trunc": val_d_trunc,
+            "sec_deep_no_optics": val_d_no_opt,
+        }, shards_dir / "val_cache.pt")
+
+    del lm, bm, inner, tok
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    if dist.is_initialized():
+        dist.barrier()
+    if rank == 0:
+        (shards_dir / "cache_provenance.json").write_text(json.dumps(sel_meta, indent=2), encoding="utf-8")
+        (shards_dir / "READY").write_text(json.dumps({"provenance_sha256": prov_digest, "wall_sec": round(time.monotonic() - t0, 1)}), encoding="utf-8")
+        print(f"[CRUCIBLE-CACHE DONE in {time.monotonic()-t0:.1f}s] train={len(train_rows):,} val={len(val_rows):,} prov={prov_digest[:16]}", flush=True)
+    if dist.is_initialized():
+        dist.barrier()
+    return shards_dir, shards_dir / "val_cache.pt", mean_32, std_32, sel_meta
+
+
+# --------------------------------------------------------------------------- Multi-Depth Zero-Copy Store
+
+class TripleDepthCrucibleStore:
+    """Zero-copy image-first weighted multi-depth store (`uncond / text_only / scene_only / dual` x `q/m/d`)."""
+
+    def __init__(self, shards_dir: Path, *, mix: ThreeLevelModalityMix = ThreeLevelModalityMix()) -> None:
+        mix.validate()
+        self.mix = mix
+        u = torch.load(shards_dir / "uncond.pt", map_location="cpu", weights_only=True)
+        self.uncond_emb: torch.Tensor = u["uncond_emb"]
+        self.uncond_mask: torch.Tensor = u["uncond_mask"]
+        self.shards = [
+            torch.load(p, map_location="cpu", mmap=True, weights_only=True)
+            for p in sorted(shards_dir.glob("part_r*.pt"))
+        ]
+        self.index: List[Tuple[int, int]] = []
+        weights: List[float] = []
+        for si, sh in enumerate(self.shards):
+            w_sh = sh["weights_v2"].float().tolist()
+            for li in range(int(sh["latents"].shape[0])):
+                self.index.append((si, li))
+                weights.append(max(1e-6, float(w_sh[li])))
+        # Precompute CDF for O(log N) image-first weighted draws
+        w_arr = np.asarray(weights, dtype=np.float64)
+        self.cdf = np.cumsum(w_arr) / float(w_arr.sum())
+
+    def _draw_image_index(self, rng: random.Random) -> Tuple[int, int]:
+        u = rng.random()
+        pos = int(np.searchsorted(self.cdf, u, side="right"))
+        pos = min(pos, len(self.index) - 1)
+        return self.index[pos]
+
+    @staticmethod
+    def _slice_scene(sh: Mapping[str, Any], depth_key: str, li: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sd = sh[f"sec_{depth_key}"]
+        s0, s1 = int(sd["sec_offsets"][li].item()), int(sd["sec_offsets"][li + 1].item())
+        return sd["sec_embs"][s0:s1], sd["sec_roles"][s0:s1], sd["sec_facets"][s0:s1], sd["sec_provs"][s0:s1]
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        rng: random.Random,
+        device: torch.device,
+    ) -> Dict[str, torch.Tensor]:
+        # 1. Image-first sampling (each image sampled ONCE using sample_weight_v2)
+        chosen = [self._draw_image_index(rng) for _ in range(batch_size)]
+        lats = torch.stack([self.shards[si]["latents"][li] for si, li in chosen], dim=0).float()
+        u_l0 = torch.stack([self.shards[si]["u_l0"][li] for si, li in chosen], dim=0).float()
+        u_l2 = torch.stack([self.shards[si]["u_l2"][li] for si, li in chosen], dim=0).float()
+        cm_l2 = torch.stack([self.shards[si]["cm_l2"][li] for si, li in chosen], dim=0).long()
+
+        u_len = max(1, int(self.uncond_mask[0].sum().item()))
+        u_vec = self.uncond_emb[0, :u_len]
+
+        c_rows: List[torch.Tensor] = []
+        s_rows: List[Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+        levels = torch.zeros((batch_size,), dtype=torch.long)
+        facet_only = torch.zeros((batch_size,), dtype=torch.bool)
+        u_in = torch.zeros_like(u_l0)
+        loose = torch.ones((batch_size,), dtype=torch.float32)
+        active = torch.zeros((batch_size,), dtype=torch.float32)
+
+        for bi, (si, li) in enumerate(chosen):
+            sh = self.shards[si]
+            wf = sh["wf_qmd"][li].tolist()
+            plan = sample_modality_and_depth(rng, self.mix, available_depths=(bool(wf[0]), bool(wf[1]), bool(wf[2])))
+
+            if plan.use_text:
+                a0, a1 = int(sh["nat_offsets"][li].item()), int(sh["nat_offsets"][li + 1].item())
+                c_rows.append(sh["nat_cond"][a0:a1])
+            else:
+                c_rows.append(u_vec)
+
+            if plan.use_scene and plan.depth_name in ("quick", "medium", "deep"):
+                sr = self._slice_scene(sh, plan.depth_name, li)
+                if int(sr[0].shape[0]) > 0:
+                    s_rows.append(sr)
+                    levels[bi] = int(plan.reasoning_level)
+                    facet_only[bi] = bool(plan.facet_only)
+                else:
+                    s_rows.append(None)
+                    levels[bi] = 0
+            else:
+                s_rows.append(None)
+                levels[bi] = 0
+
+            # 3D curriculum (identical to base training: full_uncond forces 3D=off; others 40% blind / 60% active)
+            if plan.use_3d:
+                r3 = rng.random()
+                if r3 >= 0.40:
+                    active[bi] = 1.0
+                    if r3 < 0.70:
+                        u_in[bi].copy_(u_l2[bi])
+                        loose[bi] = rng.uniform(0.65, 0.92)
+                    elif r3 < 0.90:
+                        u_in[bi].copy_(0.5 * u_l0[bi] + 0.5 * u_l2[bi])
+                        loose[bi] = rng.uniform(0.32, 0.58)
+                    else:
+                        u_in[bi].copy_(u_l0[bi])
+                        loose[bi] = rng.uniform(0.0, 0.14)
+
+        cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+        max_l = max(1, max(int(cr.shape[0]) for cr in c_rows))
+        pad_l = min(MAX_SEQ_LEN, ((max_l + 7) // 8) * 8)
+        cond = torch.zeros((batch_size, pad_l, 2048), dtype=cond_dt)
+        cmask = torch.zeros((batch_size, pad_l), dtype=torch.bool)
+        for bi, cr in enumerate(c_rows):
+            L_i = min(pad_l, int(cr.shape[0]))
+            if L_i > 0:
+                cond[bi, :L_i].copy_(cr[:L_i].to(dtype=cond_dt))
+                cmask[bi, :L_i] = True
+
+        max_s = max(1, max((int(sr[0].shape[0]) if sr is not None else 0) for sr in s_rows))
+        pad_s = min(MAX_SCENE_SECTIONS, max_s)
+        sec_embs = torch.zeros((batch_size, pad_s, 2048), dtype=cond_dt)
+        sec_roles = torch.zeros((batch_size, pad_s), dtype=torch.long)
+        sec_facets = torch.zeros((batch_size, pad_s), dtype=torch.long)
+        sec_provs = torch.full((batch_size, pad_s), PROVENANCE_TO_ID["unknown"], dtype=torch.long)
+        sec_valid = torch.zeros((batch_size, pad_s), dtype=torch.bool)
+        for bi, sr in enumerate(s_rows):
+            if sr is None:
+                continue
+            S_i = min(pad_s, int(sr[0].shape[0]))
+            if S_i > 0:
+                sec_embs[bi, :S_i].copy_(sr[0][:S_i].to(dtype=cond_dt))
+                sec_roles[bi, :S_i].copy_(sr[1][:S_i].long())
+                sec_facets[bi, :S_i].copy_(sr[2][:S_i].long())
+                sec_provs[bi, :S_i].copy_(sr[3][:S_i].long())
+                sec_valid[bi, :S_i] = True
+
+        return {
+            "x0": lats.to(device, non_blocking=True),
+            "u_gt": u_l0.to(device, non_blocking=True),
+            "u_in": u_in.to(device, non_blocking=True),
+            "cm_l2": cm_l2.to(device, non_blocking=True),
+            "loose": loose.to(device, non_blocking=True),
+            "active": active.to(device, non_blocking=True),
+            "cond": cond.to(device, non_blocking=True),
+            "cmask": cmask.to(device, non_blocking=True),
+            "sec_embs": sec_embs.to(device, non_blocking=True),
+            "sec_roles": sec_roles.to(device, non_blocking=True),
+            "sec_facets": sec_facets.to(device, non_blocking=True),
+            "sec_provs": sec_provs.to(device, non_blocking=True),
+            "sec_valid": sec_valid.to(device, non_blocking=True),
+            "facet_only": facet_only.to(device, non_blocking=True),
+            "reasoning_level": levels.to(device, non_blocking=True),
+        }
+
+
+# --------------------------------------------------------------------------- Matched-Seed Arm Trainer (Arm R0 vs R1)
+
+def train_3level_arm_ddp(
+    *,
+    arm_name: str,
+    use_reasoning_toggle: bool,
+    warmup_freeze_steps: int,
+    init_ckpt: str,
+    hf_token: str,
+    store: TripleDepthCrucibleStore,
+    out_dir: Path,
+    resolution: int,
+    steps: int,
+    micro_batch: int,
+    grad_accum: int,
+    lr: float,
+    use_compile: bool,
+    rank: int,
+    world: int,
+    device: torch.device,
+    seed: int,
+    arch: str = "706m",
+) -> Tuple[Path, Dict[str, Any]]:
+    """Train one matched-seed 3-level reasoning arm (`Arm R0` content-only vs `Arm R1` zero-born toggle)."""
+    if hasattr(torch, "_dynamo"):
+        torch._dynamo.reset()
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+    if dist.is_initialized():
+        dist.barrier()
+
+    dit = td.build_chicken_run_dit(arch, flow_shift=1.5, fast_sdpa=True, device=device)
+    if init_ckpt:
+        td.load_resume_weights(dit, init_ckpt, hf_token=hf_token or None)
+
+    zero_birth_max_diff: Optional[float] = None
+    warmup_freeze_verified: Optional[bool] = None
+    toggle_moved_after_warmup: Optional[bool] = None
+    warmup_trainable_params: List[nn.Parameter] = []
+    frozen_trunk_params: List[nn.Parameter] = []
+
+    if use_reasoning_toggle:
+        # Verify bit-exact 0.0 birth delta BEFORE attaching zero-born toggle parameters!
+        dit.eval()
+        with torch.no_grad():
+            g_z = torch.Generator(device=device).manual_seed(777)
+            e_z = torch.randn((2, 4, 2048), generator=g_z, device=device, dtype=torch.float32)
+            r_z = torch.zeros((2, 4), device=device, dtype=torch.long)
+            f_z = torch.arange(4, device=device).unsqueeze(0).expand(2, -1)
+            p_z = torch.zeros((2, 4), device=device, dtype=torch.long)
+            v_z = torch.ones((2, 4), device=device, dtype=torch.bool)
+            base_z = dit.scene_encoder(e_z, r_z, f_z, p_z, v_z)
+            dit.scene_encoder.enable_reasoning_strength()
+            dit.scene_encoder.to(device)
+            after_z = dit.scene_encoder(e_z, r_z, f_z, p_z, v_z, reasoning_level=3)
+            zero_birth_max_diff = float(
+                max(
+                    (after_z.scene_tokens - base_z.scene_tokens).abs().max().item(),
+                    (after_z.scene_global - base_z.scene_global).abs().max().item(),
+                )
+            )
+            if zero_birth_max_diff != 0.0:
+                raise RuntimeError(f"Zero-birth invariant FAILED: max_abs_diff={zero_birth_max_diff}")
+
+        # Warmup-trainable set: strictly the zero-born level toggle params (keeps trunk bit-exact!)
+        warmup_ids = {
+            id(dit.scene_encoder.level_emb.weight),
+            id(dit.scene_encoder.level_facet_gate),
+        }
+        for p in dit.parameters():
+            if id(p) in warmup_ids:
+                warmup_trainable_params.append(p)
+            else:
+                frozen_trunk_params.append(p)
+
+    for p in dit.parameters():
+        p.requires_grad_(True)
+    if dist.is_initialized():
+        for p in dit.parameters():
+            dist.broadcast(p.data, src=0)
+        dist.barrier()
+
+    groups, grp_info = build_core_imprint3d_param_groups(
+        dit, trunk_lr=lr, imprint3d_lr=lr, scene_lr=lr, coop_lr=lr,
+        train_find_gain=True, muon_lr_ratio=3.0, weight_decay=0.01,
+    )
+    for g in groups:
+        if not (g.get("muon", False) and str(g.get("name", "")).startswith("trunk")):
+            g["weight_decay"] = 0.0
+    if use_reasoning_toggle:
+        assert "scene_encoder.level_emb.weight" in grp_info["manifest"]["scene_adam"], "level_emb MUST be in scene_adam!"
+        assert "scene_encoder.level_facet_gate" in grp_info["manifest"]["scene_adam"], "level_facet_gate MUST be in scene_adam!"
+
+    all_params = list(dit.parameters())
+    syncer = td.AsyncBucketedGradSync(all_params, dit.blocks, device=device, sync_dtype="fp32", blocks_per_bucket=4)
+    opt = ab.DifferentialMuonAdamOptimizer(groups)
+    phema = PostHocEMA(dit, gammas=(8.0, 16.0)) if rank == 0 else None
+
+    dit.train()
+    dit.set_gradient_checkpointing(resolution >= 512, every=2)
+    if use_compile:
+        td.compile_dit_modules(dit, dynamic=True, mode="default")
+
+    eff_warmup_freeze = (
+        int(warmup_freeze_steps) if (use_reasoning_toggle and bool(init_ckpt) and warmup_freeze_steps > 0) else 0
+    )
+    fp_trunk_start = compute_param_fingerprint(frozen_trunk_params) if (eff_warmup_freeze > 0 and rank == 0) else ""
+    fp_toggle_start = compute_param_fingerprint(warmup_trainable_params) if (eff_warmup_freeze > 0 and rank == 0) else ""
+
+    rng_local = random.Random(seed + rank * 10007)
+    g_t = torch.Generator(device=device).manual_seed(seed + rank * 31337 + 19)
+    hist_vel, hist_l3d = [], []
+    t0 = time.monotonic()
+    eff_b = micro_batch * grad_accum * world
+    if rank == 0:
+        print(
+            f"\n=== [3LEVEL {arm_name}] res={resolution} steps={steps} B_eff={eff_b} lr={lr:.1e} "
+            f"toggle={use_reasoning_toggle} warmup_freeze={eff_warmup_freeze} zero_birth={zero_birth_max_diff} ===",
+            flush=True,
+        )
+
+    for step in range(steps):
+        lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=min(100, max(1, steps // 10)), min_ratio=0.10)
+        opt.set_lr_scale(lr_mult)
+        opt.zero_grad(set_to_none=True)
+        acc_vel = torch.zeros((), device=device, dtype=torch.float32)
+        acc_l3d = torch.zeros((), device=device, dtype=torch.float32)
+        step_fin = torch.ones((), device=device, dtype=torch.float32)
+
+        for ga in range(grad_accum):
+            batch = store.sample_batch(micro_batch, rng_local, device)
+            x0 = batch["x0"]
+            u_t = torch.sigmoid(torch.randn((micro_batch,), generator=g_t, device=device, dtype=torch.float32)).clamp(0.015, 0.985)
+            t = (1.5 * u_t) / (1.0 + 0.5 * u_t)
+            eps = torch.randn(x0.shape, generator=g_t, device=device, dtype=torch.float32)
+            xt = (1.0 - t[:, None, None, None]) * x0 + t[:, None, None, None] * eps
+            v_tgt = eps - x0
+            x_tok, gh, gw = _patchify_4d(xt, 2)
+            v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
+
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                sc_kwargs: Dict[str, Any] = {"facet_only_mask": batch["facet_only"]}
+                if use_reasoning_toggle:
+                    sc_kwargs["reasoning_level"] = batch["reasoning_level"]
+                sc_enc = dit.scene_encoder(
+                    batch["sec_embs"], batch["sec_roles"], batch["sec_facets"],
+                    batch["sec_provs"], batch["sec_valid"], **sc_kwargs,
+                )
+                v_pred_tok, pred_3d, _ = dit.forward_with_imprint3d(
+                    x_tok, t, gh, gw,
+                    cond=batch["cond"], cond_valid_mask=batch["cmask"],
+                    scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask,
+                    scene_global=sc_enc.scene_global, scene_scale=1.0,
+                    imprint3d_undertone=batch["u_in"], imprint3d_looseness=batch["loose"],
+                    imprint3d_active_mask=batch["active"], imprint3d_token_cluster_map=batch["cm_l2"],
+                    scene_blob_coop_scale=1.0, return_imprint3d_pred=True, return_imprint3d_writes=False,
+                )
+            l_flow, l_vel, _ = td.compute_weighted_highres_flow_loss(
+                v_pred_tok, v_tgt_tok, t, gh, gw, x0_weight=0.15, grad_weight=0.05
+            )
+            l3_val = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])["loss_3d"]
+            loss_micro = (l_flow + 0.08 * l3_val) / float(grad_accum)
+            step_fin = step_fin * torch.isfinite(loss_micro).float()
+            if ga == grad_accum - 1:
+                syncer.prepare_final_backward()
+            loss_micro.backward()
+            acc_vel = acc_vel + l_vel.detach() / float(grad_accum)
+            acc_l3d = acc_l3d + l3_val.detach() / float(grad_accum)
+
+        syncer.sync()
+        if step < eff_warmup_freeze:
+            # Strict bmo warmup-freeze invariant: clear frozen trunk grads to None BEFORE opt.step()!
+            clear_frozen_grads_to_none(frozen_trunk_params)
+        gn_t = torch.nn.utils.clip_grad_norm_(
+            (warmup_trainable_params if step < eff_warmup_freeze else all_params), max_norm=1.0
+        )
+        sv, sl3, gn, fin_v = torch.stack([acc_vel, acc_l3d, gn_t.detach().float(), step_fin]).tolist()
+        if fin_v < 0.5:
+            raise RuntimeError(f"Non-finite loss in {arm_name} step={step}")
+        opt.step()
+        if phema is not None:
+            phema.update(dit)
+        hist_vel.append(float(sv))
+        hist_l3d.append(float(sl3))
+
+        # Verify bit-exact trunk freeze right at the end of warmup!
+        if eff_warmup_freeze > 0 and (step + 1) == eff_warmup_freeze and rank == 0:
+            fp_trunk_end = compute_param_fingerprint(frozen_trunk_params)
+            fp_toggle_end = compute_param_fingerprint(warmup_trainable_params)
+            warmup_freeze_verified = (fp_trunk_end == fp_trunk_start)
+            toggle_moved_after_warmup = (fp_toggle_end != fp_toggle_start)
+            print(
+                f"  [{arm_name}] Warmup-freeze gate at step {step+1}: trunk_bit_exact={warmup_freeze_verified} "
+                f"| toggle_updated={toggle_moved_after_warmup}",
+                flush=True,
+            )
+            if not warmup_freeze_verified:
+                raise RuntimeError("Warmup freeze violated: frozen trunk parameters changed during warmup!")
+
+        if rank == 0 and ((step + 1) % 250 == 0 or step == 0 or (step + 1) == steps):
+            el = time.monotonic() - t0
+            print(
+                f"  [{arm_name:18s} step {step+1:4d}/{steps}] vel={np.mean(hist_vel[-40:]):.4f} "
+                f"l3d={np.mean(hist_l3d[-40:]):.4f} gn={gn:.2f} | {el/(step+1):.3f}s/st",
+                flush=True,
+            )
+
+    wall_s = time.monotonic() - t0
+    ckpt_p = out_dir / f"crucible_3level_{resolution}px_{arm_name}_phema_g8.safetensors"
+    if rank == 0:
+        sd_save: Dict[str, torch.Tensor] = {}
+        for raw_k, v in dit.state_dict().items():
+            ck = raw_k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+            src_t = phema.shadows[8.0][ck] if (phema is not None and ck in phema.shadows[8.0]) else v
+            sd_save["model." + ck] = src_t.detach().cpu().contiguous()
+        st.save_file(
+            sd_save, str(ckpt_p),
+            metadata={"format": "pt", "arm": arm_name, "use_reasoning_toggle": str(use_reasoning_toggle), "steps": str(steps)},
+        )
+        print(f"  [SAVED] {ckpt_p.name} in {wall_s:.1f}s ({wall_s/max(1,steps):.3f}s/st)", flush=True)
+
+    rec = {
+        "arm": arm_name,
+        "resolution": int(resolution),
+        "use_reasoning_toggle": bool(use_reasoning_toggle),
+        "warmup_freeze_steps": eff_warmup_freeze,
+        "zero_birth_max_abs_diff": zero_birth_max_diff,
+        "warmup_freeze_bit_exact": warmup_freeze_verified,
+        "toggle_moved_after_warmup": toggle_moved_after_warmup,
+        "steps": int(steps),
+        "B_eff": int(eff_b),
+        "wall_sec": round(wall_s, 1),
+        "sec_per_step": round(wall_s / max(1, steps), 4),
+        "vel_start": round(float(np.mean(hist_vel[:16])), 5),
+        "vel_end": round(float(np.mean(hist_vel[-40:])), 5),
+        "l3d_end": round(float(np.mean(hist_l3d[-40:])), 5),
+    }
+    syncer.close()
+    del dit, opt, syncer, phema
+    if hasattr(torch, "_dynamo"):
+        torch._dynamo.reset()
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    if dist.is_initialized():
+        dist.barrier()
+    return ckpt_p, rec
+
+
+# --------------------------------------------------------------------------- 4-Corner / 3-Level DPM-Solver++ 2M Sampler
+
+@torch.no_grad()
+def sample_reasoning_ode(
+    dit: UnifiedFlowDiT,
+    *,
+    lat_h: int,
+    lat_w: int,
+    cond: torch.Tensor,
+    cmask: torch.Tensor,
+    uncond: torch.Tensor,
+    umask: torch.Tensor,
+    scene_tuple: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    low_scene_tuple: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    neg_cond: Optional[torch.Tensor] = None,
+    neg_mask: Optional[torch.Tensor] = None,
+    scene_scale: float = 1.0,
+    text_scale: float = 4.5,
+    reason_scale: float = 1.0,
+    neg_scale: float = 0.0,
+    depth_contrast_scale: float = 0.0,
+    decomposition: str = "unified",   # "unified" | "3branch" | "4corner"
+    guidance_mode: str = "apg",
+    apg_eta: float = 0.15,
+    apg_norm_cap: float = 15.0,
+    cfg_zero_star: bool = True,
+    cfg_interval: Tuple[float, float] = (0.15, 0.88),
+    steps: int = 18,
+    shift: float = 1.5,
+    seed: int = 1000,
+    device: torch.device = torch.device("cuda"),
+) -> torch.Tensor:
+    """Self-contained 18-step DPM-Solver++ 2M sampler wiring `apply_reasoning_strength_guidance` cleanly."""
+    B = int(cond.shape[0])
+    gh, gw = lat_h // 2, lat_w // 2
+    g = torch.Generator(device=device).manual_seed(int(seed))
+    x = torch.randn((B, 32, lat_h, lat_w), generator=g, device=device, dtype=torch.float32)
+
+    # Shifted cosine-linear time grid t: 1.0 -> 0.0
+    u_grid = torch.linspace(1.0, 0.0, steps + 1, device=device, dtype=torch.float32)
+    t_grid = (shift * u_grid) / (1.0 + (shift - 1.0) * u_grid)
+
+    cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    uc = uncond.expand(B, -1, -1).to(device=device, dtype=cond_dt)
+    um = umask.expand(B, -1).to(device=device)
+    pc = cond.to(device=device, dtype=cond_dt)
+    pm = cmask.to(device=device)
+
+    u_zero = torch.zeros((B, UNDERTONE_CHANNELS, lat_h, lat_w), device=device, dtype=torch.float32)
+    cm_zero = torch.zeros((B, gh, gw), device=device, dtype=torch.long)
+    loose_zero = torch.zeros((B,), device=device, dtype=torch.float32)
+    act_zero = torch.zeros((B,), device=device, dtype=torch.float32)
+
+    def _v_eval(
+        x_tok: torch.Tensor,
+        t_vec: torch.Tensor,
+        c_in: torch.Tensor,
+        m_in: torch.Tensor,
+        sc_t: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        sc_s: float,
+    ) -> torch.Tensor:
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            vp, _, _ = dit.forward_with_imprint3d(
+                x_tok, t_vec, gh, gw,
+                cond=c_in, cond_valid_mask=m_in,
+                scene_cond=(sc_t[0] if sc_t is not None else None),
+                scene_valid_mask=(sc_t[1] if sc_t is not None else None),
+                scene_global=(sc_t[2] if sc_t is not None else None),
+                scene_scale=(float(sc_s) if sc_t is not None else 0.0),
+                imprint3d_undertone=u_zero, imprint3d_looseness=loose_zero,
+                imprint3d_active_mask=act_zero, imprint3d_token_cluster_map=cm_zero,
+                scene_blob_coop_scale=0.0, return_imprint3d_pred=False, return_imprint3d_writes=False,
+            )
+        return vp.float()
+
+    prev_x0: Optional[torch.Tensor] = None
+    prev_h: Optional[float] = None
+
+    for i in range(steps):
+        t_cur = float(t_grid[i].item())
+        t_nxt = float(t_grid[i + 1].item())
+        dt_step = t_cur - t_nxt
+        t_vec = torch.full((B,), t_cur, device=device, dtype=torch.float32)
+        x_tok, _, _ = _patchify_4d(x, 2)
+
+        in_cfg = (cfg_interval[0] <= t_cur <= cfg_interval[1])
+        v_pos = _v_eval(x_tok, t_vec, pc, pm, scene_tuple, scene_scale)
+
+        if not in_cfg:
+            v_comb = v_pos
+        else:
+            v_u = _v_eval(x_tok, t_vec, uc, um, None, 0.0)
+            v_t = None
+            v_d = None
+            v_neg = None
+            v_low = None
+            if decomposition in ("3branch", "4corner") and scene_tuple is not None:
+                v_t = _v_eval(x_tok, t_vec, pc, pm, None, 0.0)
+            if decomposition == "4corner" and scene_tuple is not None:
+                v_d = _v_eval(x_tok, t_vec, uc, um, scene_tuple, scene_scale)
+            if neg_cond is not None and neg_mask is not None and float(neg_scale) != 0.0:
+                v_neg = _v_eval(x_tok, t_vec, neg_cond.to(device=device, dtype=cond_dt), neg_mask.to(device=device), None, 0.0)
+            if low_scene_tuple is not None and float(depth_contrast_scale) != 0.0:
+                v_low = _v_eval(x_tok, t_vec, pc, pm, low_scene_tuple, scene_scale)
+
+            v_comb = apply_reasoning_strength_guidance(
+                v_pos,
+                v_uncond=v_u,
+                v_text_only=v_t,
+                v_scene_only=v_d,
+                v_neg=v_neg,
+                v_low_depth=v_low,
+                x_t=x_tok,
+                t=t_cur,
+                text_scale=text_scale,
+                reason_scale=reason_scale,
+                neg_scale=neg_scale,
+                depth_contrast_scale=depth_contrast_scale,
+                guidance_mode=guidance_mode,
+                apg_eta=apg_eta,
+                apg_norm_cap=apg_norm_cap,
+                cfg_zero_star=cfg_zero_star,
+            )
+
+        v_4d = _unpatchify_4d(v_comb, gh, gw, 32, 2)
+        x0_hat = x - t_cur * v_4d
+        if prev_x0 is None or i == steps - 1 or prev_h is None or prev_h <= 1e-6:
+            x = x - dt_step * v_4d
+        else:
+            # 2nd-order multistep DPM-Solver++ 2M in flow x0-space
+            r = dt_step / prev_h
+            d_x0 = x0_hat + (0.5 * r) * (x0_hat - prev_x0)
+            v_eff = (x - d_x0) / max(t_cur, 1e-5)
+            x = x - dt_step * v_eff
+        prev_x0 = x0_hat
+        prev_h = dt_step
+    return x
+
+
+# --------------------------------------------------------------------------- Quantitative & Visual Evaluation Battery
+
+def _pack_val_scene(
+    val_sd: Mapping[str, torch.Tensor],
+    idxs: Sequence[int],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B = len(idxs)
+    rows = []
+    for li in idxs:
+        s0, s1 = int(val_sd["sec_offsets"][li].item()), int(val_sd["sec_offsets"][li + 1].item())
+        rows.append((val_sd["sec_embs"][s0:s1], val_sd["sec_roles"][s0:s1], val_sd["sec_facets"][s0:s1], val_sd["sec_provs"][s0:s1]))
+    pad_s = min(MAX_SCENE_SECTIONS, max(1, max(int(r[0].shape[0]) for r in rows)))
+    cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    se = torch.zeros((B, pad_s, 2048), dtype=cond_dt, device=device)
+    sr = torch.zeros((B, pad_s), dtype=torch.long, device=device)
+    sf = torch.zeros((B, pad_s), dtype=torch.long, device=device)
+    sp = torch.full((B, pad_s), PROVENANCE_TO_ID["unknown"], dtype=torch.long, device=device)
+    sv = torch.zeros((B, pad_s), dtype=torch.bool, device=device)
+    for bi, r in enumerate(rows):
+        S_i = min(pad_s, int(r[0].shape[0]))
+        if S_i > 0:
+            se[bi, :S_i].copy_(r[0][:S_i].to(device=device, dtype=cond_dt))
+            sr[bi, :S_i].copy_(r[1][:S_i].to(device=device, dtype=torch.long))
+            sf[bi, :S_i].copy_(r[2][:S_i].to(device=device, dtype=torch.long))
+            sp[bi, :S_i].copy_(r[3][:S_i].to(device=device, dtype=torch.long))
+            sv[bi, :S_i] = True
+    return se, sr, sf, sp, sv
+
+
+def _pack_val_text(
+    val_data: Mapping[str, Any],
+    idxs: Sequence[int],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    B = len(idxs)
+    rows = []
+    for li in idxs:
+        a0, a1 = int(val_data["nat_offsets"][li].item()), int(val_data["nat_offsets"][li + 1].item())
+        rows.append(val_data["nat_cond"][a0:a1])
+    pad_l = min(MAX_SEQ_LEN, max(1, ((max(int(r.shape[0]) for r in rows) + 7) // 8) * 8))
+    cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    c = torch.zeros((B, pad_l, 2048), dtype=cond_dt, device=device)
+    m = torch.zeros((B, pad_l), dtype=torch.bool, device=device)
+    for bi, r in enumerate(rows):
+        L_i = min(pad_l, int(r.shape[0]))
+        if L_i > 0:
+            c[bi, :L_i].copy_(r[:L_i].to(device=device, dtype=cond_dt))
+            m[bi, :L_i] = True
+    return c, m
+
+
+@torch.no_grad()
+def evaluate_paired_val_mse_for_model(
+    dit: UnifiedFlowDiT,
+    val_data: Mapping[str, Any],
+    uncond_emb: torch.Tensor,
+    uncond_mask: torch.Tensor,
+    *,
+    has_reasoning_toggle: bool,
+    device: torch.device,
+    batch_size: int = 32,
+    seed: int = 9001,
+) -> Dict[str, Any]:
+    """Run strictly paired matched-noise & matched-geometry validation MSE + counterfactual probes CF1–CF5."""
+    dit.eval()
+    sample_ids = list(val_data["sample_ids"])
+    N = len(sample_ids)
+    lats_all = val_data["latents"].float()
+    u_l0_all = val_data["u_l0"].float()
+    cm_l2_all = val_data["cm_l2"].long()
+    _, _, lat_h, lat_w = lats_all.shape
+    gh, gw = lat_h // 2, lat_w // 2
+
+    # Deterministic per-sample noise & timesteps shared across EVERY branch & EVERY arm!
+    g_ev = torch.Generator(device="cpu").manual_seed(int(seed))
+    u_t = torch.linspace(0.10, 0.90, N, dtype=torch.float32)[torch.randperm(N, generator=g_ev)]
+    t_all = (1.5 * u_t) / (1.0 + 0.5 * u_t)
+    eps_all = torch.randn(lats_all.shape, generator=g_ev, dtype=torch.float32)
+    noise_digest = hashlib.sha256(eps_all[:8].numpy().tobytes()).hexdigest()[:32]
+    timesteps_list = t_all.tolist()
+
+    cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    u_len = max(1, int(uncond_mask[0].sum().item()))
+    u_tok = uncond_emb[0:1, :u_len].to(device=device, dtype=cond_dt)
+    u_msk = uncond_mask[0:1, :u_len].to(device=device)
+    optics_fid = FACET_TO_ID["optics"]
+    muted_optics_scales = torch.ones((5,), device=device, dtype=torch.float32)
+    muted_optics_scales[optics_fid] = 0.0
+
+    def _eval_branch(
+        *,
+        use_text: bool,
+        scene_key: Optional[str],
+        use_3d: bool,
+        reasoning_level: Optional[int],
+        scene_scale: float = 1.0,
+        facet_scales: Optional[torch.Tensor] = None,
+    ) -> List[float]:
+        mses: List[float] = []
+        for s0 in range(0, N, batch_size):
+            s1 = min(N, s0 + batch_size)
+            idxs = list(range(s0, s1))
+            B = len(idxs)
+            x0 = lats_all[s0:s1].to(device)
+            eps = eps_all[s0:s1].to(device)
+            t = t_all[s0:s1].to(device)
+            xt = (1.0 - t[:, None, None, None]) * x0 + t[:, None, None, None] * eps
+            v_tgt = eps - x0
+            x_tok, _, _ = _patchify_4d(xt, 2)
+            v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
+
+            if use_text:
+                c, m = _pack_val_text(val_data, idxs, device)
+            else:
+                c, m = u_tok.expand(B, -1, -1), u_msk.expand(B, -1)
+
+            if scene_key is not None:
+                se, sr, sf, sp, sv = _pack_val_scene(val_data[scene_key], idxs, device)
+                sc_kw: Dict[str, Any] = {}
+                if has_reasoning_toggle and reasoning_level is not None:
+                    sc_kw["reasoning_level"] = int(reasoning_level)
+                if facet_scales is not None:
+                    sc_kw["facet_scales"] = facet_scales
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    sc_enc = dit.scene_encoder(se, sr, sf, sp, sv, **sc_kw)
+                sc_tok, sc_msk, sc_glb = sc_enc.scene_tokens, sc_enc.scene_mask, sc_enc.scene_global
+            else:
+                sc_tok, sc_msk, sc_glb = None, None, None
+
+            u_in = u_l0_all[s0:s1].to(device) if use_3d else torch.zeros_like(u_l0_all[s0:s1], device=device)
+            cm_in = cm_l2_all[s0:s1].to(device)
+            loose = torch.zeros((B,), device=device, dtype=torch.float32)
+            act = torch.full((B,), (1.0 if use_3d else 0.0), device=device, dtype=torch.float32)
+
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                v_pred, _, _ = dit.forward_with_imprint3d(
+                    x_tok, t, gh, gw,
+                    cond=c, cond_valid_mask=m,
+                    scene_cond=sc_tok, scene_valid_mask=sc_msk, scene_global=sc_glb,
+                    scene_scale=(float(scene_scale) if sc_tok is not None else 0.0),
+                    imprint3d_undertone=u_in, imprint3d_looseness=loose,
+                    imprint3d_active_mask=act, imprint3d_token_cluster_map=cm_in,
+                    scene_blob_coop_scale=(1.0 if (use_3d and sc_tok is not None) else 0.0),
+                    return_imprint3d_pred=False, return_imprint3d_writes=False,
+                )
+            per_sample = (v_pred.float() - v_tgt_tok.float()).pow(2).mean(dim=(1, 2))
+            mses.extend(float(v) for v in per_sample.cpu().tolist())
+        return mses
+
+    # Protocol A (matched-geometry 3D=OFF) & Protocol B (matched-geometry 3D=ON) — strictly separated!
+    proto_results: Dict[str, Any] = {}
+    for proto_name, g_on in (("matched_geometry_3d_off", False), ("matched_geometry_3d_on", True)):
+        plans = build_matched_geometry_eval_plans(geometry_on=g_on)
+        g_tag = "3d_on" if g_on else "3d_off"
+        meta_shared = build_pairing_metadata(
+            sample_ids=sample_ids, timesteps=timesteps_list, noise_digest=noise_digest, geometry_mode=g_tag
+        )
+        mse_map: Dict[str, List[float]] = {}
+        ids_map: Dict[str, List[str]] = {}
+        meta_map: Dict[str, Dict[str, Any]] = {}
+        for k_name, plan in plans.items():
+            s_key = f"sec_{plan.depth_name}" if plan.use_scene else None
+            mse_map[k_name] = _eval_branch(
+                use_text=plan.use_text,
+                scene_key=s_key,
+                use_3d=plan.use_3d,
+                reasoning_level=(plan.reasoning_level if plan.use_scene else None),
+            )
+            ids_map[k_name] = sample_ids
+            meta_map[k_name] = meta_shared
+        proto_results[proto_name] = summarize_monotonic_depth_mse(
+            mse_map,
+            sample_ids_by_condition=ids_map,
+            pairing_metadata_by_condition=meta_map,
+            strict=True,
+        )
+
+    # Protocol C: Real inference full_uncond (3D=off) reference tracked cleanly & separately
+    full_u_plan = build_full_uncond_eval_plan()
+    full_u_mses = _eval_branch(use_text=False, scene_key=None, use_3d=False, reasoning_level=None)
+    proto_results["full_uncond_inference_reference"] = {
+        "geometry_mode": full_u_plan.geometry_mode,
+        "mean_mse": round(sum(full_u_mses) / max(1, len(full_u_mses)), 6),
+        "note": "Tracked separately from matched-geometry 3d_on deltas so full-uncond never confounds geometry-on delta.",
+    }
+
+    # Counterfactual CF1: Shuffled depth label on FIXED `deep` doc (causal test of categorical level_emb!)
+    cf1: Dict[str, Any] = {"applicable": bool(has_reasoning_toggle)}
+    if has_reasoning_toggle:
+        m_d3 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3)
+        m_d2 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=2)
+        m_d1 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=1)
+        m_d0 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=0)
+        cf1.update({
+            "mean_mse_fixed_deep_doc_by_level": {
+                "level_3_deep": round(sum(m_d3) / N, 6),
+                "level_2_medium": round(sum(m_d2) / N, 6),
+                "level_1_quick": round(sum(m_d1) / N, 6),
+                "level_0_off": round(sum(m_d0) / N, 6),
+            },
+            "delta_deep_lbl_vs_quick_lbl": round((sum(m_d3) - sum(m_d1)) / N, 6),
+            "delta_deep_lbl_vs_off_lbl": round((sum(m_d3) - sum(m_d0)) / N, 6),
+        })
+
+    # Counterfactual CF2: Length-matched truncated-`deep` vs native `quick` (3D=off)
+    m_q = _eval_branch(use_text=True, scene_key="sec_quick", use_3d=False, reasoning_level=1)
+    m_dt = _eval_branch(use_text=True, scene_key="sec_deep_trunc", use_3d=False, reasoning_level=1)
+    m_d = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3)
+    cf2 = {
+        "mean_mse_native_quick": round(sum(m_q) / N, 6),
+        "mean_mse_truncated_deep": round(sum(m_dt) / N, 6),
+        "mean_mse_full_deep": round(sum(m_d) / N, 6),
+        "delta_native_quick_minus_trunc_deep": round((sum(m_q) - sum(m_dt)) / N, 6),
+        "delta_full_deep_minus_trunc_deep": round((sum(m_d) - sum(m_dt)) / N, 6),
+    }
+
+    # Counterfactual CF3: OPTICS observed vs absent/inferred vs muted (3D=off)
+    m_opt_obs = m_d
+    m_opt_abs = _eval_branch(use_text=True, scene_key="sec_deep_no_optics", use_3d=False, reasoning_level=3)
+    m_opt_mut = _eval_branch(
+        use_text=True, scene_key="sec_deep_no_optics", use_3d=False, reasoning_level=3, facet_scales=muted_optics_scales
+    )
+    cf3 = {
+        "mean_mse_optics_observed": round(sum(m_opt_obs) / N, 6),
+        "mean_mse_optics_absent_inferred": round(sum(m_opt_abs) / N, 6),
+        "mean_mse_optics_muted_zero_vertex": round(sum(m_opt_mut) / N, 6),
+        "delta_observed_minus_absent": round((sum(m_opt_obs) - sum(m_opt_abs)) / N, 6),
+        "delta_absent_inferred_minus_muted": round((sum(m_opt_abs) - sum(m_opt_mut)) / N, 6),
+    }
+
+    # Counterfactual CF4: Continuous `scene_scale` dose sweep at FIXED `deep` doc (3D=off)
+    cf4_sweep: Dict[str, float] = {}
+    for sc_v in (0.0, 0.25, 0.50, 0.75, 1.00, 1.25):
+        ms = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3, scene_scale=sc_v)
+        cf4_sweep[f"scale_{sc_v:.2f}"] = round(sum(ms) / N, 6)
+
+    # Counterfactual CF5: Blind 3D Spine zero-regression check (`r_detrend` at t=0.02, 3D=off)
+    r_detrends: List[float] = []
+    for s0 in range(0, min(N, 64), batch_size):
+        s1 = min(min(N, 64), s0 + batch_size)
+        idxs = list(range(s0, s1))
+        B = len(idxs)
+        x0 = lats_all[s0:s1].to(device)
+        t_low = torch.full((B,), 0.02, device=device, dtype=torch.float32)
+        eps = eps_all[s0:s1].to(device)
+        xt = 0.98 * x0 + 0.02 * eps
+        x_tok, _, _ = _patchify_4d(xt, 2)
+        c, m = _pack_val_text(val_data, idxs, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            _, pred_3d, _ = dit.forward_with_imprint3d(
+                x_tok, t_low, gh, gw, cond=c, cond_valid_mask=m,
+                scene_cond=None, scene_valid_mask=None, scene_global=None, scene_scale=0.0,
+                imprint3d_undertone=None, imprint3d_scale=0.0,
+                scene_blob_coop_scale=0.0, return_imprint3d_pred=True, return_imprint3d_writes=False,
+            )
+        if pred_3d is not None and ("depth_inv" in pred_3d or "depth" in pred_3d):
+            p_d = (pred_3d["depth_inv"] if "depth_inv" in pred_3d else pred_3d["depth"]).float().squeeze(1)
+            g_d = u_l0_all[s0:s1, 0].to(device).float()
+            for bi in range(B):
+                r_detrends.append(float(compute_depth_gauges(p_d[bi], g_d[bi])["r_detrend"]))
+    cf5 = {"blind_3d_spine_r_detrend_mean": round(sum(r_detrends) / max(1, len(r_detrends)), 4), "n_checked": len(r_detrends)}
+
+    return {
+        "n_val": N,
+        "noise_digest": noise_digest,
+        **proto_results,
+        "cf1_shuffled_depth_label": cf1,
+        "cf2_truncated_deep_vs_quick": cf2,
+        "cf3_optics_observed_absent_muted": cf3,
+        "cf4_continuous_scene_scale_sweep": cf4_sweep,
+        "cf5_blind_3d_spine_zero_regression": cf5,
+    }
+
+
+def _pil_from_norm_latent(vae: Any, z_norm: torch.Tensor, mean_32: torch.Tensor, std_32: torch.Tensor, device: torch.device) -> List[Image.Image]:
+    m = mean_32.view(1, 32, 1, 1).to(device=device, dtype=torch.float32)
+    s = std_32.view(1, 32, 1, 1).to(device=device, dtype=torch.float32)
+    z_raw = z_norm.to(device=device, dtype=torch.float32) * s + m
+    outs: List[Image.Image] = []
+    with torch.no_grad():
+        for i in range(z_raw.shape[0]):
+            dec = vae.decode(z_raw[i : i + 1]).sample[0]
+            arr = ((dec.clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy()
+            outs.append(Image.fromarray(arr))
+    return outs
+
+
+def _make_grid(rows: Sequence[Tuple[str, Sequence[Image.Image]]], col_headers: Sequence[str], title: str) -> Image.Image:
+    w, h = rows[0][1][0].size
+    pad, hdr_h, lbl_w = 8, 56, 175
+    n_r, n_c = len(rows), len(col_headers)
+    W = lbl_w + n_c * (w + pad) + pad
+    H = hdr_h + n_r * (h + pad) + pad
+    canvas = Image.new("RGB", (W, H), (18, 20, 26))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((12, 8), title, fill=(240, 244, 252))
+    for ci, ch in enumerate(col_headers):
+        draw.text((lbl_w + ci * (w + pad) + 4, 32), ch, fill=(195, 215, 245))
+    for ri, (rlbl, imgs) in enumerate(rows):
+        y = hdr_h + ri * (h + pad)
+        draw.text((10, y + h // 2 - 12), rlbl, fill=(230, 232, 238))
+        for ci, im in enumerate(imgs):
+            canvas.paste(im, (lbl_w + ci * (w + pad), y))
+    return canvas
+
+
+@torch.no_grad()
+def evaluate_3level_battery(
+    *,
+    arm_specs: Sequence[Tuple[str, str, bool]],  # (name, ckpt_path, has_reasoning_toggle)
+    val_cache_path: Path,
+    uncond_path: Path,
+    mean_32: torch.Tensor,
+    std_32: torch.Tensor,
+    resolution: int,
+    hf_token: str,
+    out_dir: Path,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """Run quantitative paired MSE + counterfactual battery AND generate visual sheets R1–R5 (Rank 0)."""
+    from diffusers import AutoencoderKLFlux2
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
+
+    val_data = torch.load(val_cache_path, map_location="cpu", weights_only=False)
+    u_pt = torch.load(uncond_path, map_location="cpu", weights_only=True)
+    unc_e, unc_m = u_pt["uncond_emb"], u_pt["uncond_mask"]
+    lat_h, lat_w = int(resolution) // 8, int(resolution) // 8
+
+    metrics: Dict[str, Any] = {"resolution": int(resolution), "arms": {}, "sheet_paths": {}}
+
+    # Pre-encode negative prompts for Sheet R4 (uncond + decoupled negative prompt zero-regression)
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B")
+    tok.padding_side = "right"
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    try:
+        bm = AutoModelForImageTextToText.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+    except Exception:
+        bm = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-2B", torch_dtype=torch.bfloat16)
+    bm = PeftModel.from_pretrained(bm, "AbstractPhil/qwen3.5-2b-think-symbolic-image").merge_and_unload()
+    inner = getattr(bm, "model", bm)
+    lm = getattr(inner, "language_model", inner).to(device).eval().requires_grad_(False)
+
+    def _enc_text(strs: Sequence[str]) -> Tuple[torch.Tensor, torch.Tensor]:
+        enc = tok(list(strs), padding=True, truncation=True, max_length=MAX_SEQ_LEN, return_tensors="pt")
+        ids, am = enc["input_ids"].to(device), enc["attention_mask"].to(device)
+        with torch.autocast("cuda", enabled=False):
+            h = lm(input_ids=ids, attention_mask=am, output_hidden_states=True, use_cache=False, return_dict=True).hidden_states[-2].to(torch.bfloat16)
+        return h, am.bool()
+
+    r4_prompts = [
+        "A red fox standing in a sunlit pine forest",
+        "A yellow vintage bus packed with fluffy dogs and cats on a sunny lane",
+        "A sunlit wooden cafe table beside a bright window",
+        "An editorial studio portrait photograph of an adult man in his thirties",
+    ]
+    r4_negs = [
+        "anime, cartoon, illustration, drawing, cel-shaded",
+        "photorealistic, photograph, dslr camera, realistic",
+        "coffee mug, cup, laptop, phone, teacup",
+        "glasses, sunglasses, beard, mustache, hat",
+    ]
+    r4_pc, r4_pm = _enc_text(r4_prompts)
+    r4_nc, r4_nm = _enc_text(r4_negs)
+    del lm, bm, inner, tok
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
+
+    # Pick 4 visually diverse holdout indices spanning different splits for R1/R2/R3/R5
+    seen_sp: set = set()
+    vis_idxs: List[int] = []
+    for idx, sp in enumerate(val_data["split_names"]):
+        if sp not in seen_sp:
+            seen_sp.add(sp)
+            vis_idxs.append(idx)
+        if len(vis_idxs) >= 4:
+            break
+    while len(vis_idxs) < min(4, len(val_data["sample_ids"])):
+        vis_idxs.append(len(vis_idxs))
+
+    r1_rows, r2_rows, r3_rows, r4_rows, r5_rows = [], [], [], [], []
+    optics_fid = FACET_TO_ID["optics"]
+    muted_optics = torch.ones((5,), device=device, dtype=torch.float32)
+    muted_optics[optics_fid] = 0.0
+
+    for arm_name, ckpt_path, has_toggle in arm_specs:
+        print(f"\n[EVAL {arm_name}] Loading {ckpt_path} (toggle={has_toggle})...", flush=True)
+        dit = td.build_chicken_run_dit("706m", flow_shift=1.5, fast_sdpa=True, device=device)
+        if has_toggle:
+            dit.scene_encoder.enable_reasoning_strength()
+            dit.scene_encoder.to(device)
+        td.load_resume_weights(dit, ckpt_path, hf_token=hf_token or None)
+        dit.eval()
+
+        # 1. Quantitative paired MSE + CF1–CF5
+        q_metrics = evaluate_paired_val_mse_for_model(
+            dit, val_data, unc_e, unc_m, has_reasoning_toggle=has_toggle, device=device,
+            batch_size=(32 if resolution <= 256 else 12),
+        )
+        metrics["arms"][arm_name] = q_metrics
+        g0 = q_metrics["matched_geometry_3d_off"]
+        print(
+            f"  [QUANT {arm_name} 3d_off] valid={g0['valid']} mono={g0['descriptive_monotonic_mse_order']} | "
+            f"U={g0['mean_mse'].get('uncond')} T={g0['mean_mse'].get('text_only')} "
+            f"Q={g0['mean_mse'].get('quick')} M={g0['mean_mse'].get('medium')} D={g0['mean_mse'].get('deep')} | "
+            f"blind3d_r={q_metrics['cf5_blind_3d_spine_zero_regression']['blind_3d_spine_r_detrend_mean']}",
+            flush=True,
+        )
+
+        # Helper to encode val scene subsets through this arm's `scene_encoder`
+        def _sc_enc(key: str, idxs: Sequence[int], lvl: Optional[int], f_scales: Optional[torch.Tensor] = None, strength: Optional[float] = None):
+            se, sr, sf, sp, sv = _pack_val_scene(val_data[key], idxs, device)
+            kw: Dict[str, Any] = {}
+            if has_toggle:
+                if strength is not None:
+                    kw["reasoning_strength"] = float(strength)
+                elif lvl is not None:
+                    kw["reasoning_level"] = int(lvl)
+            if f_scales is not None:
+                kw["facet_scales"] = f_scales
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                out = dit.scene_encoder(se, sr, sf, sp, sv, **kw)
+            return out.scene_tokens, out.scene_mask, out.scene_global
+
+        vc, vm = _pack_val_text(val_data, vis_idxs, device)
+        sc_q = _sc_enc("sec_quick", vis_idxs, 1)
+        sc_m = _sc_enc("sec_medium", vis_idxs, 2)
+        sc_d = _sc_enc("sec_deep", vis_idxs, 3)
+
+        # Sheet R1: 4-Level Toggle (Text-Only, Quick, Medium, Deep, Deep+4Corner)
+        im_t = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc, cmask=vm, uncond=unc_e, umask=unc_m, scene_tuple=None, seed=101, device=device), mean_32, std_32, device)
+        im_q = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc, cmask=vm, uncond=unc_e, umask=unc_m, scene_tuple=sc_q, seed=101, device=device), mean_32, std_32, device)
+        im_m = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc, cmask=vm, uncond=unc_e, umask=unc_m, scene_tuple=sc_m, seed=101, device=device), mean_32, std_32, device)
+        im_d = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc, cmask=vm, uncond=unc_e, umask=unc_m, scene_tuple=sc_d, seed=101, device=device), mean_32, std_32, device)
+        im_4c = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc, cmask=vm, uncond=unc_e, umask=unc_m, scene_tuple=sc_d, decomposition="4corner", text_scale=3.5, reason_scale=1.2, seed=101, device=device), mean_32, std_32, device)
+        for bi in range(min(2, len(vis_idxs))):
+            r1_rows.append((f"{arm_name}\n{val_data['split_names'][vis_idxs[bi]][:18]}", [im_t[bi], im_q[bi], im_m[bi], im_d[bi], im_4c[bi]]))
+
+        # Sheet R2: Continuous Dose Sweep (scene_scale = 0.0, 0.25, 0.50, 0.75, 1.0, 1.25 on vis_idxs[0])
+        vc0, vm0 = _pack_val_text(val_data, vis_idxs[:1], device)
+        sc_d0 = _sc_enc("sec_deep", vis_idxs[:1], 3)
+        dose_imgs = [
+            _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=sc_d0, scene_scale=sv_x, seed=202, device=device), mean_32, std_32, device)[0]
+            for sv_x in (0.0, 0.25, 0.50, 0.75, 1.00, 1.25)
+        ]
+        r2_rows.append((f"{arm_name}\nscene_scale", dose_imgs))
+        if has_toggle:
+            str_imgs = [
+                _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=_sc_enc("sec_deep", vis_idxs[:1], None, strength=st_v), scene_scale=1.0, seed=202, device=device), mean_32, std_32, device)[0]
+                for st_v in (0.0, 0.20, 0.40, 0.60, 0.80, 1.00)
+            ]
+            r2_rows.append((f"{arm_name}\nstrength_dial", str_imgs))
+
+        # Sheet R3: Counterfactuals + Guidance modes (deep/deep, deep/lvl=quick, deep_trunc, 3-branch, 4-corner, deep-quick contrast)
+        sc_d_shuf = _sc_enc("sec_deep", vis_idxs[:1], 1)
+        sc_dt0 = _sc_enc("sec_deep_trunc", vis_idxs[:1], 1)
+        sc_q0 = _sc_enc("sec_quick", vis_idxs[:1], 1)
+        r3_imgs = [
+            _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=sc_d0, seed=303, device=device), mean_32, std_32, device)[0],
+            _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=sc_d_shuf, seed=303, device=device), mean_32, std_32, device)[0],
+            _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=sc_dt0, seed=303, device=device), mean_32, std_32, device)[0],
+            _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=sc_d0, decomposition="3branch", text_scale=3.5, reason_scale=1.5, seed=303, device=device), mean_32, std_32, device)[0],
+            _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=sc_d0, decomposition="4corner", text_scale=3.5, reason_scale=1.2, seed=303, device=device), mean_32, std_32, device)[0],
+            _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc0, cmask=vm0, uncond=unc_e, umask=unc_m, scene_tuple=sc_d0, low_scene_tuple=sc_q0, depth_contrast_scale=0.6, seed=303, device=device), mean_32, std_32, device)[0],
+        ]
+        r3_rows.append((f"{arm_name}", r3_imgs))
+
+        # Sheet R4: Uncond + Decoupled Negative Prompting Zero-Regression (Bare, 3-Br Std Neg, x0-APG Neg)
+        im_r4_bare = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, seed=404, device=device), mean_32, std_32, device)
+        im_r4_std = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, neg_cond=r4_nc, neg_mask=r4_nm, neg_scale=2.2, guidance_mode="standard", seed=404, device=device), mean_32, std_32, device)
+        im_r4_apg = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, neg_cond=r4_nc, neg_mask=r4_nm, neg_scale=2.2, guidance_mode="apg", seed=404, device=device), mean_32, std_32, device)
+        r4_rows.append((f"{arm_name}\nBare", im_r4_bare))
+        r4_rows.append((f"{arm_name}\n3Br-Std Neg", im_r4_std))
+        r4_rows.append((f"{arm_name}\nx0-APG Neg", im_r4_apg))
+
+        # Sheet R5: OPTICS Absent/Inferred vs Muted vs Observed (vis_idxs[:2])
+        sc_obs = _sc_enc("sec_deep", vis_idxs[:2], 3)
+        sc_abs = _sc_enc("sec_deep_no_optics", vis_idxs[:2], 3)
+        sc_mut = _sc_enc("sec_deep_no_optics", vis_idxs[:2], 3, f_scales=muted_optics)
+        vc2, vm2 = _pack_val_text(val_data, vis_idxs[:2], device)
+        im_obs = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc2, cmask=vm2, uncond=unc_e, umask=unc_m, scene_tuple=sc_obs, seed=505, device=device), mean_32, std_32, device)
+        im_abs = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc2, cmask=vm2, uncond=unc_e, umask=unc_m, scene_tuple=sc_abs, seed=505, device=device), mean_32, std_32, device)
+        im_mut = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc2, cmask=vm2, uncond=unc_e, umask=unc_m, scene_tuple=sc_mut, seed=505, device=device), mean_32, std_32, device)
+        im_txt = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=vc2, cmask=vm2, uncond=unc_e, umask=unc_m, scene_tuple=None, seed=505, device=device), mean_32, std_32, device)
+        r5_rows.append((f"{arm_name}\nSample 0", [im_txt[0], im_mut[0], im_abs[0], im_obs[0]]))
+        if len(im_obs) > 1:
+            r5_rows.append((f"{arm_name}\nSample 1", [im_txt[1], im_mut[1], im_abs[1], im_obs[1]]))
+
+        del dit
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    del vae
+    gc.collect()
+
+    sheets = {
+        "sheet_R1_4level_toggle": _make_grid(r1_rows, ["Text-Only (off)", "Quick (low)", "Medium (mid)", "Deep (high)", "Deep 4-Corner"], f"R1: 4-Level Reasoning Strength Toggle ({resolution}px)"),
+        "sheet_R2_dose_and_strength_sweep": _make_grid(r2_rows, ["0.00", "0.25 / 0.20", "0.50 / 0.40", "0.75 / 0.60", "1.00 / 0.80", "1.25 / 1.00"], f"R2: Continuous scene_scale & reasoning_strength Dial ({resolution}px)"),
+        "sheet_R3_counterfactual_and_guidance": _make_grid(r3_rows, ["Deep (d=3)", "Shuffled (d=1)", "Trunc-Deep", "3-Branch", "4-Corner", "Deep-Quick +0.6"], f"R3: Counterfactuals & Decoupled Guidance ({resolution}px)"),
+        "sheet_R4_uncond_and_neg_zero_regression": _make_grid(r4_rows, ["Fox (-anime)", "PetBus (-photo)", "Cafe (-mug/lap)", "Portrait (-glass)"], f"R4: Uncond & Decoupled Negative Prompting Zero-Regression ({resolution}px)"),
+        "sheet_R5_optics_absent_muted_observed": _make_grid(r5_rows, ["Text Only", "OPTICS Muted", "OPTICS Absent/Inf", "OPTICS Observed"], f"R5: 5-Facet OPTICS Absent/Inferred vs Muted vs Observed ({resolution}px)"),
+    }
+    for sname, im in sheets.items():
+        p = out_dir / f"{sname}_{resolution}px.png"
+        im.save(p)
+        metrics["sheet_paths"][sname] = str(p)
+        print(f"  [SHEET] Saved {p}", flush=True)
+    return metrics
+
+
+# --------------------------------------------------------------------------- CLI Entrypoint
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--mode", default="all", choices=["select-holdout", "all", "cache", "train", "eval"])
+    ap.add_argument("--resolution", type=int, default=256, choices=[256, 512])
+    ap.add_argument("--balancer-v1-dir", default="/workspace/datasets/core_v2_balancer")
+    ap.add_argument("--balancer-v2-dir", default="/workspace/datasets/core_v2_balancer_v2_crucible")
+    ap.add_argument("--triple-depth-parquet", default="/workspace/datasets/core_v2_triple_depth/all_417k_triple_depth.parquet")
+    ap.add_argument("--roster-json", default="/workspace/datasets/core_v2_balancer_v2_crucible/crucible_shard_roster.json")
+    ap.add_argument("--cache-dir", default="/workspace/caches/crucible_3level_256px")
+    ap.add_argument("--out-dir", default="/workspace/runs/crucible_3level_256px")
+    ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
+    ap.add_argument("--init-ckpt", default="")
+    ap.add_argument("--arms", default="arm_r0_content,arm_r1_toggle")
+    ap.add_argument("--shards-per-split", type=int, default=2)
+    ap.add_argument("--val-size", type=int, default=256)
+    ap.add_argument("--max-train-rows", type=int, default=10000)
+    ap.add_argument("--arm-steps", type=int, default=1500)
+    ap.add_argument("--warmup-freeze-steps", type=int, default=150)
+    ap.add_argument("--micro-batch", type=int, default=32)
+    ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--lr", type=float, default=8.0e-5)
+    ap.add_argument("--compile-arms", action="store_true", default=True)
+    ap.add_argument("--no-compile-arms", dest="compile_arms", action="store_false")
+    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--hf-upload-repo", default=DEFAULT_HF_REPO)
+    ap.add_argument("--upload-stage-tag", default="")
+    ap.add_argument("--upload-hf", action="store_true", default=True)
+    ap.add_argument("--no-upload-hf", dest="upload_hf", action="store_false")
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+    if args.mode == "select-holdout":
+        select_crucible_shards_and_holdout(
+            corpus_parquet=Path(args.balancer_v1_dir) / "corpus_text_columns.parquet",
+            triple_depth_parquet=Path(args.triple_depth_parquet),
+            out_dir=Path(args.balancer_v2_dir),
+            shards_per_split=int(args.shards_per_split),
+            val_size=int(args.val_size),
+            seed=int(args.seed),
+        )
+        return 0
+
+    rank, world, _, device = td.init_dist_if_launched()
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hf_tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+    init_ckpt = args.init_ckpt or (DEFAULT_INIT_CKPT_256 if args.resolution == 256 else DEFAULT_INIT_CKPT_512)
+    stage_tag = args.upload_stage_tag or f"crucible_3level_{args.resolution}px"
+
+    shards_dir, val_cache_p, mean_32, std_32, sel_meta = build_or_load_3level_cache_ddp(
+        balancer_v1_dir=Path(args.balancer_v1_dir),
+        balancer_v2_dir=Path(args.balancer_v2_dir),
+        triple_depth_parquet=Path(args.triple_depth_parquet),
+        roster_json=Path(args.roster_json),
+        cache_root=Path(args.cache_dir),
+        latent_stats_json=Path(args.latent_stats_json),
+        resolution=int(args.resolution),
+        max_train_rows=int(args.max_train_rows),
+        rank=rank,
+        world=world,
+        device=device,
+        seed=int(args.seed),
+        hf_token=hf_tok,
+    )
+    if args.mode == "cache":
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        return 0
+
+    requested_arms = [a.strip() for a in str(args.arms).split(",") if a.strip()]
+    arm_ckpts: Dict[str, Tuple[str, bool]] = {}
+    arm_train_recs: Dict[str, Any] = {}
+
+    if args.mode in ("all", "train"):
+        store = TripleDepthCrucibleStore(shards_dir)
+        for arm_name in requested_arms:
+            use_toggle = ("toggle" in arm_name) or ("r1" in arm_name)
+            ckpt_p, rec = train_3level_arm_ddp(
+                arm_name=arm_name,
+                use_reasoning_toggle=use_toggle,
+                warmup_freeze_steps=int(args.warmup_freeze_steps),
+                init_ckpt=init_ckpt,
+                hf_token=hf_tok,
+                store=store,
+                out_dir=out_dir,
+                resolution=int(args.resolution),
+                steps=int(args.arm_steps),
+                micro_batch=int(args.micro_batch),
+                grad_accum=int(args.grad_accum),
+                lr=float(args.lr),
+                use_compile=bool(args.compile_arms),
+                rank=rank,
+                world=world,
+                device=device,
+                seed=int(args.seed),
+            )
+            arm_ckpts[arm_name] = (str(ckpt_p), use_toggle)
+            arm_train_recs[arm_name] = rec
+    else:
+        for arm_name in requested_arms:
+            use_toggle = ("toggle" in arm_name) or ("r1" in arm_name)
+            ckpt_p = out_dir / f"crucible_3level_{args.resolution}px_{arm_name}_phema_g8.safetensors"
+            arm_ckpts[arm_name] = (str(ckpt_p), use_toggle)
+
+    if args.mode in ("all", "eval") and rank == 0:
+        eval_specs: List[Tuple[str, str, bool]] = [("init_baseline", init_ckpt, False)]
+        for arm_name in requested_arms:
+            p_str, use_t = arm_ckpts[arm_name]
+            eval_specs.append((arm_name, p_str, use_t))
+
+        eval_metrics = evaluate_3level_battery(
+            arm_specs=eval_specs,
+            val_cache_path=val_cache_p,
+            uncond_path=shards_dir / "uncond.pt",
+            mean_32=mean_32,
+            std_32=std_32,
+            resolution=int(args.resolution),
+            hf_token=hf_tok,
+            out_dir=out_dir,
+            device=device,
+        )
+        full_out = {
+            "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "resolution": int(args.resolution),
+            "init_ckpt": init_ckpt,
+            "cache_provenance": sel_meta,
+            "arms_train": arm_train_recs,
+            "eval_battery": eval_metrics,
+        }
+        m_path = out_dir / f"crucible_3level_{args.resolution}px_metrics.json"
+        m_path.write_text(json.dumps(full_out, indent=2), encoding="utf-8")
+        print(f"\n[3LEVEL CRUCIBLE DONE] Saved {m_path}", flush=True)
+
+        if args.upload_hf and hf_tok:
+            from huggingface_hub import HfApi
+            api = HfApi(token=hf_tok)
+            for lp in [m_path] + [Path(sp) for sp in eval_metrics["sheet_paths"].values()]:
+                api.upload_file(
+                    path_or_fileobj=str(lp),
+                    path_in_repo=f"stages/{stage_tag}/{lp.name}",
+                    repo_id=args.hf_upload_repo,
+                    repo_type="model",
+                )
+            print(f"[HF] Uploaded crucible sheets + metrics -> {args.hf_upload_repo}/stages/{stage_tag}/", flush=True)
+
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
