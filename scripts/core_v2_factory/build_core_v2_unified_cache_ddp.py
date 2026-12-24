@@ -65,7 +65,7 @@ from lucia_flow_exp.chicken_run.core_v2_store import (  # noqa: E402
     bucket_index_for_stage,
     build_master_core_v2_index,
 )
-from lucia_flow_exp.chicken_run.reasoning_crucible import (  # noqa: E402
+from run_3level_reasoning_crucible import (  # noqa: E402
     render_scenedoc_truncated_to_quick_budget,
     render_scenedoc_without_optics,
 )

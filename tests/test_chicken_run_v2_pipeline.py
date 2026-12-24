@@ -359,3 +359,31 @@ def test_v2_param_groups_toggle_lr_and_clean_phema_roundtrip(tmp_path: Path):
     clean_sd = {k.removeprefix("model."): val for k, val in loaded.items()}
     miss, unexp = dit.load_state_dict(clean_sd, strict=True)
     assert not miss and not unexp
+
+
+def test_stage0_cache_builder_imports_and_helpers():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "build_core_v2_unified_cache_ddp",
+        str(_ROOT / "scripts" / "core_v2_factory" / "build_core_v2_unified_cache_ddp.py"),
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    q_txt = "<think>\nsee: red fox\nwhere: forest\n</think>\nprompt: red fox"
+    d_txt = "<think>\nsee: red fox\nwhere: misty forest\nlight: golden morning rim light\nfeel: calm morning\ncheck: sharp\n</think>\nprompt: red fox"
+    rt_trunc, sp_trunc = mod.render_scenedoc_truncated_to_quick_budget(d_txt, q_txt)
+    rt_noopt, sp_noopt = mod.render_scenedoc_without_optics(d_txt)
+    assert isinstance(rt_trunc, str) and len(rt_trunc) > 0 and isinstance(sp_trunc, list)
+    assert isinstance(rt_noopt, str) and "golden morning rim light" not in rt_noopt and isinstance(sp_noopt, list)
+    for mod_ref, attrs in [
+        (mod.td, ["init_dist_if_launched"]),
+        (v2.ab, ["DifferentialMuonAdamOptimizer", "_cosine_lr_scale"]),
+        (v2.c3, ["_make_grid", "_pack_val_scene", "_pack_val_text", "_pil_from_norm_latent", "evaluate_paired_val_mse_for_model", "sample_reasoning_ode"]),
+        (v2.td, ["AsyncBucketedGradSync", "FlatFp32GradSync", "build_chicken_run_dit", "compile_dit_modules", "compute_weighted_highres_flow_loss", "init_dist_if_launched", "load_resume_weights", "should_apply_patch_mask"]),
+    ]:
+        for attr in attrs:
+            assert hasattr(mod_ref, attr), f"Missing {mod_ref.__name__}.{attr}"
+
