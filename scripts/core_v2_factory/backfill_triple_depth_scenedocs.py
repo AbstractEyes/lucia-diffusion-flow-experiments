@@ -39,10 +39,12 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -854,7 +856,55 @@ def process_parquet_shard(
     return out_tbl, summary
 
 
+def _is_valid_parquet_file(path: Path) -> bool:
+    try:
+        sz = path.stat().st_size
+        if sz < 12:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4)
+            fh.seek(sz - 4)
+            tail = fh.read(4)
+        return head == b"PAR1" and tail == b"PAR1"
+    except OSError:
+        return False
+
+
 def _download_hf_shard(repo_id: str, shard_path: str, local_dir: Path, token: str) -> Path:
+    dst = local_dir / shard_path
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if _is_valid_parquet_file(dst):
+        return dst
+
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{quote(shard_path, safe='/')}"
+        part = dst.with_name(dst.name + f".part.{os.getpid()}")
+        last_err = ""
+        for attempt in range(1, 6):
+            part.unlink(missing_ok=True)
+            cmd = [
+                curl_bin,
+                "-fsSL",
+                "--retry", "3",
+                "--retry-delay", "2",
+                "--connect-timeout", "15",
+                "--speed-limit", "250000",
+                "--speed-time", "15",
+                "-o", str(part),
+            ]
+            if token:
+                cmd.extend(["-H", f"Authorization: Bearer {token}"])
+            cmd.append(url)
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode == 0 and _is_valid_parquet_file(part):
+                os.replace(part, dst)
+                return dst
+            last_err = f"attempt={attempt} rc={proc.returncode} stderr={proc.stderr.strip()[:200]}"
+            part.unlink(missing_ok=True)
+            time.sleep(min(10, 2 * attempt))
+        print(f"[DL WARN] curl failed for {repo_id}/{shard_path} ({last_err}); falling back to hf_hub_download", flush=True)
+
     from huggingface_hub import hf_hub_download
 
     local_dir.mkdir(parents=True, exist_ok=True)
