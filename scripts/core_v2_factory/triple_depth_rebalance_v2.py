@@ -141,6 +141,7 @@ def compute_sample_weights_v2(
     nn1_cos: np.ndarray,
     aspect_buckets: Sequence[str],
     is_real_photo: np.ndarray,
+    is_holdout: Optional[np.ndarray] = None,
     dup_threshold: float = 0.92,
     dup_decay_k: float = 10.0,
     dup_floor: float = 0.35,
@@ -148,8 +149,18 @@ def compute_sample_weights_v2(
     target_real_photo_share: float = 0.56,
     weight_clip: Tuple[float, float] = (0.25, 4.0),
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Upgrade v1 dual-axis weights with exact `nn1` near-duplicate damping + mild aspect balancing."""
+    """Upgrade v1 dual-axis weights with exact `nn1` near-duplicate damping + mild aspect balancing.
+
+    Any rows flagged in `is_holdout` are strictly excluded from normalization and assigned weight `0.0`
+    so validation images never leak into fitted training exposures.
+    """
     n = int(base_weights.shape[0])
+    hold_m = np.zeros(n, dtype=bool) if is_holdout is None else np.asarray(is_holdout, dtype=bool)
+    train_m = ~hold_m
+    n_train = int(train_m.sum())
+    if n_train == 0:
+        raise ValueError("All rows marked as holdout; zero training rows left to balance.")
+
     w = np.asarray(base_weights, dtype=np.float64).copy()
 
     # Axis 3: Smooth exponential near-duplicate redundancy damper for nn1 > dup_threshold
@@ -157,43 +168,50 @@ def compute_sample_weights_v2(
     dup_mult = np.maximum(float(dup_floor), np.exp(-float(dup_decay_k) * excess))
     w *= dup_mult
 
-    # Axis 4: Mild inverse-power aspect-ratio balancing (e.g. lifting 9:16 3.3% -> ~6%)
-    asp_counts = collections.Counter(aspect_buckets)
-    asp_arr = np.array([asp_counts[a] for a in aspect_buckets], dtype=np.float64)
-    asp_p = asp_arr / max(1.0, float(n))
+    # Axis 4: Mild inverse-power aspect-ratio balancing computed strictly on train rows
+    asp_counts = collections.Counter(a for a, is_tr in zip(aspect_buckets, train_m) if is_tr)
+    asp_arr = np.array([max(1, asp_counts.get(a, 1)) for a in aspect_buckets], dtype=np.float64)
+    asp_p = asp_arr / max(1.0, float(n_train))
     asp_mult = np.power(np.maximum(asp_p, 1e-6), -float(aspect_gamma))
-    asp_mult /= max(float(asp_mult.mean()), 1e-8)
+    asp_mult /= max(float(asp_mult[train_m].mean()), 1e-8)
     w *= asp_mult
 
-    # Re-anchor real CC0 photo share cleanly to target_real_photo_share
-    real_m = np.asarray(is_real_photo, dtype=bool)
-    if real_m.any() and (~real_m).any() and 0.0 < float(target_real_photo_share) < 1.0:
+    # Zero out holdout rows before real-photo anchoring & clipping
+    w[hold_m] = 0.0
+
+    # Re-anchor real CC0 photo share cleanly to target_real_photo_share on train rows only
+    real_m = np.asarray(is_real_photo, dtype=bool) & train_m
+    syn_m = (~np.asarray(is_real_photo, dtype=bool)) & train_m
+    if real_m.any() and syn_m.any() and 0.0 < float(target_real_photo_share) < 1.0:
         cur_real = float(w[real_m].sum())
-        cur_syn = float(w[~real_m].sum())
+        cur_syn = float(w[syn_m].sum())
         if cur_real > 0 and cur_syn > 0:
             tot = cur_real + cur_syn
             w[real_m] *= (float(target_real_photo_share) * tot) / cur_real
-            w[~real_m] *= ((1.0 - float(target_real_photo_share)) * tot) / cur_syn
+            w[syn_m] *= ((1.0 - float(target_real_photo_share)) * tot) / cur_syn
 
-    # Normalize to mean 1.0, clip tightly, re-normalize once
-    w /= max(float(w.mean()), 1e-8)
-    w = np.clip(w, float(weight_clip[0]), float(weight_clip[1]))
-    w /= max(float(w.mean()), 1e-8)
+    # Normalize train weights to mean 1.0, clip tightly, re-normalize once; holdout stays exact 0.0
+    w[train_m] /= max(float(w[train_m].mean()), 1e-8)
+    w[train_m] = np.clip(w[train_m], float(weight_clip[0]), float(weight_clip[1]))
+    w[train_m] /= max(float(w[train_m].mean()), 1e-8)
+    w[hold_m] = 0.0
 
-    # Compute before/after ESS, cluster balance, and aspect balance diagnostics
-    n_eff = float((w.sum() ** 2) / max(float((w * w).sum()), 1e-12))
-    unique_c = np.unique(cluster_ids)
-    c_raw = np.array([(cluster_ids == c).sum() for c in unique_c], dtype=np.float64)
-    c_bal = np.array([w[cluster_ids == c].sum() for c in unique_c], dtype=np.float64)
+    # Compute before/after ESS, cluster balance, and aspect balance strictly on train rows
+    wt = w[train_m]
+    n_eff = float((wt.sum() ** 2) / max(float((wt * wt).sum()), 1e-12))
+    c_tr = cluster_ids[train_m]
+    unique_c = np.unique(c_tr)
+    c_raw = np.array([(c_tr == c).sum() for c in unique_c], dtype=np.float64)
+    c_bal = np.array([wt[c_tr == c].sum() for c in unique_c], dtype=np.float64)
     h_raw, eff_c_raw = _norm_entropy_and_eff_k(c_raw)
     h_bal, eff_c_bal = _norm_entropy_and_eff_k(c_bal)
 
     asp_before_after = {}
     for a, cnt in sorted(asp_counts.items(), key=lambda kv: -kv[1]):
-        mask_a = np.array([x == a for x in aspect_buckets], dtype=bool)
+        mask_a = np.array([x == a for x in aspect_buckets], dtype=bool) & train_m
         asp_before_after[a] = {
-            "raw_pct": round(100.0 * cnt / max(1, n), 2),
-            "balanced_v2_pct": round(100.0 * float(w[mask_a].sum()) / max(1e-8, float(w.sum())), 2),
+            "raw_pct": round(100.0 * cnt / max(1, n_train), 2),
+            "balanced_v2_pct": round(100.0 * float(w[mask_a].sum()) / max(1e-8, float(wt.sum())), 2),
             "mean_weight": round(float(w[mask_a].mean()), 3),
         }
 
@@ -207,10 +225,12 @@ def compute_sample_weights_v2(
             "weight_clip": list(weight_clip),
         },
         "effective_sample_size": {
-            "raw_n": n,
+            "raw_n_total": n,
+            "raw_n_train": n_train,
+            "holdout_excluded_n": int(hold_m.sum()),
             "effective_n": round(n_eff, 1),
-            "retention_pct": round(100.0 * n_eff / max(1, n), 2),
-            "weight_percentiles_p05_p25_p50_p75_p95": [round(float(x), 3) for x in np.percentile(w, [5, 25, 50, 75, 95])],
+            "retention_pct": round(100.0 * n_eff / max(1, n_train), 2),
+            "weight_percentiles_p05_p25_p50_p75_p95": [round(float(x), 3) for x in np.percentile(wt, [5, 25, 50, 75, 95])],
         },
         "cluster_balance": {
             "gini_raw": round(_gini(c_raw), 4),
@@ -221,8 +241,8 @@ def compute_sample_weights_v2(
             "entropy_norm_v2": round(h_bal, 4),
         },
         "real_photo_share_pct": {
-            "raw": round(100.0 * float(real_m.mean()), 2),
-            "balanced_v2": round(100.0 * float(w[real_m].sum()) / max(1e-8, float(w.sum())), 2),
+            "raw": round(100.0 * float(real_m.sum()) / max(1, n_train), 2),
+            "balanced_v2": round(100.0 * float(w[real_m].sum()) / max(1e-8, float(wt.sum())), 2),
         },
         "aspect_balance": asp_before_after,
     }
@@ -234,6 +254,7 @@ def run_rebalance_v2(
     balancer_dir: Path,
     triple_depth_parquet: Path,
     out_dir: Path,
+    holdout_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Full post-backfill triple-depth balance sweep + `sample_weights_v2.parquet` generation."""
     t0 = time.monotonic()
@@ -329,12 +350,16 @@ def run_rebalance_v2(
         flush=True,
     )
 
+    hold_set = set(str(x).strip() for x in (holdout_ids or ()) if str(x).strip())
+    is_holdout = np.array([sid in hold_set for sid in corp_ids], dtype=bool)
+
     w_v2, diag = compute_sample_weights_v2(
         base_weights=base_w,
         cluster_ids=cluster_ids,
         nn1_cos=nn1_cos,
         aspect_buckets=aspects,
         is_real_photo=is_real,
+        is_holdout=is_holdout,
     )
 
     # Per-split summary comparing raw -> v1 -> v2 + triple-depth symmetry!
@@ -380,6 +405,7 @@ def run_rebalance_v2(
         "aspect_bucket": pa.array(aspects, type=pa.string()),
         "cluster_id": pa.array(cluster_ids, type=pa.int32()),
         "is_real_photo": pa.array(is_real, type=pa.bool_()),
+        "is_holdout": pa.array(is_holdout, type=pa.bool_()),
         "nn1_cluster_cos": pa.array(nn1_cos, type=pa.float32()),
         "sample_weight_v1": pa.array(base_w, type=pa.float32()),
         "sample_weight_v2": pa.array(w_v2, type=pa.float32()),
@@ -397,6 +423,7 @@ def run_rebalance_v2(
     manifest = {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "total_rows": n,
+        "holdout_excluded_n": int(is_holdout.sum()),
         "ordered_sample_ids_sha256": _sha256_ordered_ids(corp_ids),
         "inputs": {
             "corpus_text_columns_parquet_sha256": _sha256_file(corpus_pq),
@@ -455,11 +482,16 @@ def main() -> int:
     ap.add_argument("--balancer-dir", default="/workspace/datasets/core_v2_balancer")
     ap.add_argument("--triple-depth-parquet", default="/workspace/datasets/core_v2_triple_depth/all_417k_triple_depth.parquet")
     ap.add_argument("--out-dir", default="/workspace/datasets/core_v2_balancer_v2")
+    ap.add_argument("--holdout-ids-file", default="", help="Optional newline-separated sample_id file excluded from train weights")
     args = ap.parse_args()
+    h_ids: List[str] = []
+    if args.holdout_ids_file and Path(args.holdout_ids_file).is_file():
+        h_ids = [ln.strip() for ln in Path(args.holdout_ids_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
     run_rebalance_v2(
         balancer_dir=Path(args.balancer_dir),
         triple_depth_parquet=Path(args.triple_depth_parquet),
         out_dir=Path(args.out_dir),
+        holdout_ids=h_ids,
     )
     return 0
 
