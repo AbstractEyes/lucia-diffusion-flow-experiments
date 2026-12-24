@@ -261,10 +261,11 @@ def compute_cache_provenance_digest(
     text_encoder_id: str,
     scene_encoder_version: str = "lucia_2b_v12_triple_depth_v1",
     cache_kind: str = "crucible",
+    extra_bindings: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint binding a tensor cache to its exact inputs & normalization."""
     h = hashlib.sha256()
-    header = {
+    header: Dict[str, Any] = {
         "cache_kind": str(cache_kind),
         "resolution": int(resolution),
         "n_rows": len(ordered_sample_ids),
@@ -275,6 +276,8 @@ def compute_cache_provenance_digest(
         "text_encoder_id": str(text_encoder_id),
         "scene_encoder_version": str(scene_encoder_version),
     }
+    if extra_bindings:
+        header["extra_bindings"] = extra_bindings
     h.update(json.dumps(header, sort_keys=True).encode("utf-8"))
     h.update(b"\n--IDS--\n")
     for sid in ordered_sample_ids:
@@ -343,6 +346,9 @@ def _paired_delta_stats(better_vals: Sequence[float], worse_vals: Sequence[float
     }
 
 
+compute_paired_delta_stats = _paired_delta_stats
+
+
 @torch.no_grad()
 def summarize_monotonic_depth_mse(
     mse_by_condition: Mapping[str, Sequence[float]],
@@ -359,12 +365,14 @@ def summarize_monotonic_depth_mse(
       1. `mse_by_condition` must be non-empty and contain every condition in `required_conditions`.
       2. Every condition sequence must be non-empty and have the EXACT same length `N` (no truncation).
       3. Every MSE value must be finite (`math.isfinite`).
-      4. If `sample_ids_by_condition` is provided, every condition must have unique, non-empty,
+      4. When `strict=True`, BOTH `sample_ids_by_condition` AND `pairing_metadata_by_condition` are
+         REQUIRED (a strict paired pass cannot succeed without executed IDs & pairing hashes).
+      5. When `sample_ids_by_condition` is provided, every condition must have unique, non-empty,
          EXACTLY equal ordered `sample_ids` of length `N`.
-      5. If `pairing_metadata_by_condition` is provided, every condition must agree identically on
+      6. When `pairing_metadata_by_condition` is provided, every condition must agree identically on
          `timestep_hash`, `noise_hash`, and `geometry_mode` (prevents mixing `full_uncond` 3D=off
          into a `3d_on` matched-geometry delta).
-      6. Ordering compares UNROUNDED `float64` means and is explicitly marked descriptive (independent
+      7. Ordering compares UNROUNDED `float64` means and is explicitly marked descriptive (independent
          SceneDoc extractions are not guaranteed nested, and visual/geometry adherence matters too).
     """
     errors: List[str] = []
@@ -375,6 +383,11 @@ def summarize_monotonic_depth_mse(
     missing_conds = [k for k in req if k not in mse_by_condition]
     if missing_conds:
         errors.append(f"Missing required condition(s): {missing_conds}")
+    if strict:
+        if sample_ids_by_condition is None:
+            errors.append("strict=True requires sample_ids_by_condition from executed batches.")
+        if pairing_metadata_by_condition is None:
+            errors.append("strict=True requires pairing_metadata_by_condition (timestep/noise/geometry hashes).")
 
     # Convert and check finiteness + exact length equality across ALL provided conditions
     clean_vals: Dict[str, List[float]] = {}

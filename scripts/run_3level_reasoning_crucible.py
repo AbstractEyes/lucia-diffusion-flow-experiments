@@ -98,6 +98,7 @@ from lucia_flow_exp.chicken_run.reasoning_crucible import (  # noqa: E402
     build_pairing_metadata,
     clear_frozen_grads_to_none,
     compute_cache_provenance_digest,
+    compute_paired_delta_stats,
     compute_param_fingerprint,
     sample_modality_and_depth,
     sanitize_prompt_text,
@@ -391,6 +392,94 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def verify_rebalance_v2_manifest_against_files(
+    *,
+    sw2_manifest: Mapping[str, Any],
+    sw2_parquet: Path,
+    triple_depth_parquet: Path,
+    corpus_parquet: Path,
+    holdout_ids_file: Optional[Path] = None,
+    sw2_holdout_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, str]:
+    """Fail-closed cryptographic check binding actual on-disk Parquets & holdout IDs to `sample_weights_v2_manifest.json`."""
+    actual_sw2 = _sha256_file(sw2_parquet)
+    actual_td = _sha256_file(triple_depth_parquet)
+    actual_corp = _sha256_file(corpus_parquet)
+
+    outs = sw2_manifest.get("outputs") or {}
+    inps = sw2_manifest.get("inputs") or {}
+
+    exp_sw2 = str(outs.get("sample_weights_v2_parquet_sha256") or "")
+    exp_td = str(inps.get("all_417k_triple_depth_parquet_sha256") or "")
+    exp_corp = str(inps.get("corpus_text_columns_parquet_sha256") or "")
+
+    if not exp_sw2 or actual_sw2 != exp_sw2:
+        raise ValueError(
+            f"sample_weights_v2.parquet SHA-256 mismatch vs manifest: actual={actual_sw2[:16]} expected={exp_sw2[:16]}"
+        )
+    if not exp_td or actual_td != exp_td:
+        raise ValueError(
+            f"all_417k_triple_depth.parquet SHA-256 mismatch vs manifest: actual={actual_td[:16]} expected={exp_td[:16]}"
+        )
+    if not exp_corp or actual_corp != exp_corp:
+        raise ValueError(
+            f"corpus_text_columns.parquet SHA-256 mismatch vs manifest: actual={actual_corp[:16]} expected={exp_corp[:16]}"
+        )
+
+    if holdout_ids_file is not None:
+        if not holdout_ids_file.is_file():
+            raise FileNotFoundError(f"Missing frozen holdout file referenced by roster: {holdout_ids_file}")
+        file_hids = {ln.strip() for ln in holdout_ids_file.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        if sw2_holdout_ids is not None:
+            table_hids = {str(x).strip() for x in sw2_holdout_ids}
+            if file_hids != table_hids:
+                raise ValueError(
+                    f"Frozen holdout ID mismatch vs sample_weights_v2 is_holdout column: "
+                    f"file={len(file_hids)} table={len(table_hids)} diff={len(file_hids ^ table_hids)}"
+                )
+
+    return {
+        "sample_weights_v2_sha256": actual_sw2,
+        "triple_depth_sha256": actual_td,
+        "corpus_text_columns_sha256": actual_corp,
+    }
+
+
+def read_verified_shard_images(
+    parquet_path: Path,
+    requests: Sequence[Tuple[int, str, str]],  # (row_index, expected_sample_id, split_name)
+    resolution: int,
+) -> List[Image.Image]:
+    """Read RGB images from a Parquet shard while FAIL-CLOSED verifying exact `sample_id` per row before VAE/3D."""
+    pf = pq.ParquetFile(parquet_path)
+    schema_names = pf.schema_arrow.names
+    img_col = _pick_image_col(schema_names)
+    has_sid_col = "sample_id" in schema_names
+    cols = [img_col, "sample_id"] if has_sid_col else [img_col]
+    tbl = pf.read(columns=cols)
+    img_arr = tbl[img_col]
+    sid_arr = tbl["sample_id"] if has_sid_col else None
+    n_rows = tbl.num_rows
+
+    out_pils: List[Image.Image] = []
+    for row_idx, expected_sid, split_name in requests:
+        if row_idx < 0 or row_idx >= n_rows:
+            raise IndexError(f"Row index {row_idx} out of range [0, {n_rows}) in {parquet_path}")
+        if sid_arr is not None:
+            raw_sid = sid_arr[row_idx].as_py()
+            actual_sid = str(raw_sid).strip() if (raw_sid is not None and str(raw_sid).strip()) else f"{split_name}_{row_idx}"
+        else:
+            actual_sid = f"{split_name}_{row_idx}"
+        if actual_sid != str(expected_sid).strip():
+            raise ValueError(
+                f"Parquet image/ID alignment MISMATCH in {parquet_path.name} row={row_idx}: "
+                f"actual_sample_id={actual_sid!r} != expected_sample_id={expected_sid!r} "
+                "(reordered or swapped Parquet rejected fail-closed before VAE encoding!)."
+            )
+        out_pils.append(_extract_rgb_pil_from_cell(img_arr[row_idx].as_py(), resolution))
+    return out_pils
+
+
 def build_or_load_3level_cache_ddp(
     *,
     balancer_v1_dir: Path,
@@ -442,8 +531,6 @@ def build_or_load_3level_cache_ddp(
         if not sw2_pq.is_file() or not sw2_man_p.is_file():
             raise FileNotFoundError(f"Missing rebalance-v2 artifacts in {balancer_v2_dir}")
         sw2_man = json.loads(sw2_man_p.read_text(encoding="utf-8"))
-        sw2_sha = _sha256_file(sw2_pq)
-        td_sha = _sha256_file(triple_depth_parquet)
 
         # Verify holdout rows strictly have weight 0.0 and build exact roster join
         t_sw2 = pq.read_table(
@@ -456,6 +543,19 @@ def build_or_load_3level_cache_ddp(
         sw2_wf_q = t_sw2["wf_quick"].to_pylist()
         sw2_wf_m = t_sw2["wf_medium"].to_pylist()
         sw2_wf_d = t_sw2["wf_deep"].to_pylist()
+
+        # Fail-closed cryptographic verification of ALL Parquets & frozen holdout IDs against rebalance-v2 manifest!
+        holdout_txt_p = Path(roster["holdout_ids_file"]) if roster.get("holdout_ids_file") else (balancer_v2_dir / "crucible_holdout_ids.txt")
+        verified_hashes = verify_rebalance_v2_manifest_against_files(
+            sw2_manifest=sw2_man,
+            sw2_parquet=sw2_pq,
+            triple_depth_parquet=triple_depth_parquet,
+            corpus_parquet=corp_pq,
+            holdout_ids_file=holdout_txt_p,
+            sw2_holdout_ids=[sw2_ids[i] for i, h in enumerate(sw2_hold) if h],
+        )
+        sw2_sha = verified_hashes["sample_weights_v2_sha256"]
+        td_sha = verified_hashes["triple_depth_sha256"]
 
         # Fail closed if ANY holdout row has non-zero training weight!
         bad_hold = [sw2_ids[i] for i, h in enumerate(sw2_hold) if h and sw2_w[i] != 0.0]
@@ -472,23 +572,26 @@ def build_or_load_3level_cache_ddp(
             for sid, p, c in zip(t_corp["sample_id"].to_pylist(), t_corp["prompt"].to_pylist(), t_corp["caption"].to_pylist())
         }
 
-        t_td = pq.read_table(
-            triple_depth_parquet,
-            columns=[
-                "sample_id", "repo_id", "split_name", "shard_path", "row_index",
-                "scenedoc_quick", "scenedoc_medium", "scenedoc_deep",
-            ],
-        )
+        td_cols = [
+            "sample_id", "repo_id", "split_name", "shard_path", "row_index",
+            "scenedoc_quick", "scenedoc_medium", "scenedoc_deep",
+        ]
+        td_schema_names = set(pq.ParquetFile(triple_depth_parquet).schema_arrow.names)
+        if "existing_depth" in td_schema_names:
+            td_cols.append("existing_depth")
+        t_td = pq.read_table(triple_depth_parquet, columns=td_cols)
         td_rows = t_td.to_pylist()
 
         train_pool: List[Dict[str, Any]] = []
         val_rows: List[Dict[str, Any]] = []
+        missing_join_ids: List[str] = []
         for r in td_rows:
             rk = (str(r["repo_id"]), str(r["shard_path"]))
             if rk not in roster_shard_keys:
                 continue
             sid = str(r["sample_id"]).strip()
             if sid not in sw2_map or sid not in corp_prompt_map:
+                missing_join_ids.append(sid)
                 continue
             is_h, w2, wq, wm, wd = sw2_map[sid]
             raw_p, raw_c = corp_prompt_map[sid]
@@ -500,6 +603,7 @@ def build_or_load_3level_cache_ddp(
                 "split_name": str(r["split_name"]),
                 "shard_path": str(r["shard_path"]),
                 "row_index": int(r["row_index"]),
+                "existing_depth": str(r.get("existing_depth") or "unknown"),
                 "prompt": clean_p,
                 "caption": clean_c,
                 "scenedoc_quick": str(r["scenedoc_quick"] or ""),
@@ -515,6 +619,12 @@ def build_or_load_3level_cache_ddp(
                 val_rows.append(rec)
             elif w2 > 0.0 and (wq or wm or wd):
                 train_pool.append(rec)
+
+        if missing_join_ids:
+            raise ValueError(
+                f"Fail-closed cache join: {len(missing_join_ids)} roster rows missing from sw2/corpus "
+                f"(examples={missing_join_ids[:5]})!"
+            )
 
         # Enforce zero trigger leaks across all selected prompts at cache input boundary!
         for rec in train_pool + val_rows:
@@ -539,7 +649,31 @@ def build_or_load_3level_cache_ddp(
         if overlap:
             raise RuntimeError(f"Train/Val overlap detected ({len(overlap)} IDs)!")
 
+        # Download/verify ALL roster shards FIRST so their exact on-disk SHA-256 digests bind into cache provenance!
+        print(f"[CRUCIBLE-CACHE r0] Verifying/downloading {len(roster['shards'])} Parquet shards via HTTP/2...", flush=True)
+        t_dl = time.monotonic()
+        def _dl_and_hash(sh: Dict[str, Any]) -> Tuple[str, str]:
+            rel = f"{sh['repo_id'].replace('/', '__')}/{sh['shard_path']}"
+            p_loc = download_hf_parquet_verified(sh["repo_id"], sh["shard_path"], dl_dir / rel, hf_token=hf_token)
+            return rel, _sha256_file(p_loc)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            shard_hashes = dict(sorted(ex.map(_dl_and_hash, roster["shards"])))
+        print(f"[CRUCIBLE-CACHE r0] Verified {len(shard_hashes)} shards + SHA-256s in {time.monotonic()-t_dl:.1f}s", flush=True)
+
+        # Hash exact sanitized prompt texts so any prompt change invalidates cache
+        h_prompts = hashlib.sha256()
+        for rec in train_selected + val_rows:
+            h_prompts.update(f"{rec['sample_id']}\t{rec['prompt']}\t{rec['caption']}\n".encode("utf-8"))
+        prompts_sha = h_prompts.hexdigest()
+
         ordered_ids = [r["sample_id"] for r in train_selected] + ["__VAL__"] + [r["sample_id"] for r in val_rows]
+        extra_bindings = {
+            "corpus_text_columns_sha256": verified_hashes["corpus_text_columns_sha256"],
+            "sanitized_prompts_sha256": prompts_sha,
+            "vae_model_id": "black-forest-labs/FLUX.2-klein-4B::vae",
+            "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+            "shard_parquet_sha256s": shard_hashes,
+        }
         prov_digest = compute_cache_provenance_digest(
             ordered_sample_ids=ordered_ids,
             resolution=int(resolution),
@@ -550,6 +684,7 @@ def build_or_load_3level_cache_ddp(
             text_encoder_id="Qwen/Qwen3.5-2B+AbstractPhil/qwen3.5-2b-think-symbolic-image",
             scene_encoder_version="lucia_2b_v12_triple_depth_v1",
             cache_kind=f"crucible_3level_{resolution}px",
+            extra_bindings=extra_bindings,
         )
         sel_meta = {
             "provenance_sha256": prov_digest,
@@ -559,9 +694,12 @@ def build_or_load_3level_cache_ddp(
             "n_shards": len(roster["shards"]),
             "train_split_counts": dict(collections.Counter(r["split_name"] for r in train_selected)),
             "val_split_counts": dict(collections.Counter(r["split_name"] for r in val_rows)),
+            "val_existing_depth_counts": dict(collections.Counter(r["existing_depth"] for r in val_rows)),
             "triple_depth_sha256": td_sha,
             "weights_v2_sha256": sw2_sha,
+            "corpus_text_columns_sha256": verified_hashes["corpus_text_columns_sha256"],
             "sw2_manifest_ordered_ids_sha256": sw2_man.get("ordered_sample_ids_sha256", ""),
+            "extra_bindings": extra_bindings,
             "sanitizer_verified_zero_triggers": True,
         }
         train_manifest_p.write_text(json.dumps(train_selected), encoding="utf-8")
@@ -576,16 +714,6 @@ def build_or_load_3level_cache_ddp(
             for old_p in shards_dir.glob("part_r*.pt"):
                 old_p.unlink(missing_ok=True)
             (shards_dir / "val_cache.pt").unlink(missing_ok=True)
-            # Download ONLY the ~32 roster Parquet shards via parallel verified curl HTTP/2!
-            print(f"[CRUCIBLE-CACHE r0] Downloading {len(roster['shards'])} Parquet shards via verified curl HTTP/2...", flush=True)
-            t_dl = time.monotonic()
-            def _dl_one(sh: Dict[str, Any]) -> str:
-                rel = f"{sh['repo_id'].replace('/', '__')}/{sh['shard_path']}"
-                download_hf_parquet_verified(sh["repo_id"], sh["shard_path"], dl_dir / rel, hf_token=hf_token)
-                return rel
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                list(ex.map(_dl_one, roster["shards"]))
-            print(f"[CRUCIBLE-CACHE r0] Downloaded {len(roster['shards'])} verified shards in {time.monotonic()-t_dl:.1f}s", flush=True)
 
     if dist.is_initialized():
         dist.barrier()
@@ -640,10 +768,12 @@ def build_or_load_3level_cache_ddp(
         u_l2 = torch.empty((n_loc, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16)
         cm_l2 = torch.empty((n_loc, gh, gw), dtype=torch.uint8)
 
-        # Group by shard path so every Parquet file is opened AT MOST ONCE!
-        by_sh: Dict[Path, List[Tuple[int, int]]] = collections.defaultdict(list)
+        # Group by shard path so every Parquet file is opened AT MOST ONCE, verifying exact sample_id per row!
+        by_sh: Dict[Path, List[Tuple[int, int, str, str]]] = collections.defaultdict(list)
         for loc_i, it in enumerate(items):
-            by_sh[_local_pq_path(it["repo_id"], it["shard_path"])].append((loc_i, int(it["row_index"])))
+            by_sh[_local_pq_path(it["repo_id"], it["shard_path"])].append(
+                (loc_i, int(it["row_index"]), str(it["sample_id"]), str(it["split_name"]))
+            )
 
         vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
         da_proc = AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
@@ -651,15 +781,14 @@ def build_or_load_3level_cache_ddp(
 
         bs = 32 if resolution <= 256 else 12
         done_n = 0
-        for p_pq, pairs in sorted(by_sh.items()):
-            pf = pq.ParquetFile(p_pq)
-            img_col = _pick_image_col(pf.schema_arrow.names)
-            tbl = pf.read(columns=[img_col])
-            col_arr = tbl[img_col]
-            pairs_sorted = sorted(pairs, key=lambda x: x[1])
-            for s0 in range(0, len(pairs_sorted), bs):
-                ch = pairs_sorted[s0 : s0 + bs]
-                pils = [_extract_rgb_pil_from_cell(col_arr[r_idx].as_py(), resolution) for _, r_idx in ch]
+        for p_pq, reqs in sorted(by_sh.items()):
+            reqs_sorted = sorted(reqs, key=lambda x: x[1])
+            all_pils = read_verified_shard_images(
+                p_pq, [(r_idx, sid, sp) for _, r_idx, sid, sp in reqs_sorted], resolution
+            )
+            for s0 in range(0, len(reqs_sorted), bs):
+                ch = reqs_sorted[s0 : s0 + bs]
+                pils = all_pils[s0 : s0 + bs]
                 arr = np.stack([np.asarray(im, dtype=np.float32) / 127.5 - 1.0 for im in pils], axis=0)
                 x = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device=device, dtype=torch.float32)
                 with torch.no_grad():
@@ -672,7 +801,7 @@ def build_or_load_3level_cache_ddp(
                 lo = torch.quantile(flat, 0.02, dim=1, keepdim=True).unsqueeze(-1)
                 hi = torch.quantile(flat, 0.98, dim=1, keepdim=True).unsqueeze(-1)
                 d_norm = ((d_r - lo) / (hi - lo).clamp_min(1e-4)).clamp(0.0, 1.0)
-                for bi, (loc_i, _) in enumerate(ch):
+                for bi, (loc_i, _, _, _) in enumerate(ch):
                     lats[loc_i].copy_(z[bi])
                     bu0 = extract_undertone_from_real_image(d_norm[bi], out_h=lat_h, out_w=lat_w, patch_size=2)
                     u_l0[loc_i].copy_(bu0.undertone.to(dtype=torch.float16, device="cpu"))
@@ -833,7 +962,9 @@ def build_or_load_3level_cache_ddp(
         torch.save({
             **vis_val,
             "sample_ids": [it["sample_id"] for it in val_rows],
+            "repo_ids": [it["repo_id"] for it in val_rows],
             "split_names": [it["split_name"] for it in val_rows],
+            "existing_depths": [it["existing_depth"] for it in val_rows],
             "prompts": val_texts,
             "scenedocs_quick": [it["scenedoc_quick"] for it in val_rows],
             "scenedocs_medium": [it["scenedoc_medium"] for it in val_rows],
@@ -1049,6 +1180,9 @@ def train_3level_arm_ddp(
     if init_ckpt:
         td.load_resume_weights(dit, init_ckpt, hf_token=hf_token or None)
 
+    # Common parameter fingerprint BEFORE any optional toggle attachment (proves R0 & R1 start from identical weights!)
+    common_init_fp = compute_param_fingerprint(dit.parameters()) if rank == 0 else ""
+
     zero_birth_max_diff: Optional[float] = None
     warmup_freeze_verified: Optional[bool] = None
     toggle_moved_after_warmup: Optional[bool] = None
@@ -1088,6 +1222,8 @@ def train_3level_arm_ddp(
                 warmup_trainable_params.append(p)
             else:
                 frozen_trunk_params.append(p)
+    else:
+        frozen_trunk_params = list(dit.parameters())
 
     for p in dit.parameters():
         p.requires_grad_(True)
@@ -1117,11 +1253,15 @@ def train_3level_arm_ddp(
     if use_compile:
         td.compile_dit_modules(dit, dynamic=True, mode="default")
 
-    eff_warmup_freeze = (
-        int(warmup_freeze_steps) if (use_reasoning_toggle and bool(init_ckpt) and warmup_freeze_steps > 0) else 0
-    )
+    # Equal trunk-exposure protocol (bmo gate): BOTH R0 and R1 hold trunk frozen for the exact same
+    # `eff_warmup_freeze` initial steps (consuming identical RNG draws!). R1 updates ONLY the zero-born
+    # toggle params during warmup; R0 makes zero parameter updates during warmup; then BOTH arms execute
+    # the EXACT SAME `trunk_update_steps = steps - eff_warmup_freeze` trunk updates on identical batches,
+    # timesteps, noise, and trunk cosine LR schedule!
+    eff_warmup_freeze = int(warmup_freeze_steps) if (bool(init_ckpt) and warmup_freeze_steps > 0) else 0
+    trunk_update_steps = max(1, int(steps) - eff_warmup_freeze)
     fp_trunk_start = compute_param_fingerprint(frozen_trunk_params) if (eff_warmup_freeze > 0 and rank == 0) else ""
-    fp_toggle_start = compute_param_fingerprint(warmup_trainable_params) if (eff_warmup_freeze > 0 and rank == 0) else ""
+    fp_toggle_start = compute_param_fingerprint(warmup_trainable_params) if (eff_warmup_freeze > 0 and use_reasoning_toggle and rank == 0) else ""
 
     rng_local = random.Random(seed + rank * 10007)
     g_t = torch.Generator(device=device).manual_seed(seed + rank * 31337 + 19)
@@ -1130,18 +1270,40 @@ def train_3level_arm_ddp(
     eff_b = micro_batch * grad_accum * world
     if rank == 0:
         print(
-            f"\n=== [3LEVEL {arm_name}] res={resolution} steps={steps} B_eff={eff_b} lr={lr:.1e} "
-            f"toggle={use_reasoning_toggle} warmup_freeze={eff_warmup_freeze} zero_birth={zero_birth_max_diff} ===",
+            f"\n=== [3LEVEL {arm_name}] res={resolution} steps={steps} (warmup_freeze={eff_warmup_freeze}, "
+            f"trunk_updates={trunk_update_steps}) B_eff={eff_b} lr={lr:.1e} toggle={use_reasoning_toggle} "
+            f"common_init_fp={common_init_fp[:12]} zero_birth={zero_birth_max_diff} ===",
             flush=True,
         )
 
     for step in range(steps):
-        lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=min(100, max(1, steps // 10)), min_ratio=0.10)
+        if step < eff_warmup_freeze:
+            # Warmup phase: linear ramp on toggle params (R1); R0 consumes exact same RNG draws with 0 updates
+            lr_mult = float(step + 1) / float(max(1, eff_warmup_freeze))
+        else:
+            # Identical trunk cosine schedule for BOTH R0 and R1 across steps [eff_warmup_freeze, steps)!
+            t_step = step - eff_warmup_freeze
+            lr_mult = ab._cosine_lr_scale(
+                t_step, trunk_update_steps, warmup_steps=min(100, max(1, trunk_update_steps // 10)), min_ratio=0.10
+            )
         opt.set_lr_scale(lr_mult)
         opt.zero_grad(set_to_none=True)
         acc_vel = torch.zeros((), device=device, dtype=torch.float32)
         acc_l3d = torch.zeros((), device=device, dtype=torch.float32)
         step_fin = torch.ones((), device=device, dtype=torch.float32)
+
+        # Arm R0 during shared warmup window: advance IDENTICAL RNG draws with zero weight/optimizer updates!
+        if step < eff_warmup_freeze and not use_reasoning_toggle:
+            for _ga in range(grad_accum):
+                batch = store.sample_batch(micro_batch, rng_local, device)
+                _u_t = torch.sigmoid(torch.randn((micro_batch,), generator=g_t, device=device, dtype=torch.float32)).clamp(0.015, 0.985)
+                _eps = torch.randn(batch["x0"].shape, generator=g_t, device=device, dtype=torch.float32)
+            if (step + 1) == eff_warmup_freeze and rank == 0:
+                warmup_freeze_verified = (compute_param_fingerprint(frozen_trunk_params) == fp_trunk_start)
+                if not warmup_freeze_verified:
+                    raise RuntimeError("R0 warmup RNG-alignment phase unexpectedly mutated parameters!")
+                print(f"  [{arm_name}] Shared warmup RNG alignment done at step {step+1}: trunk_bit_exact=True", flush=True)
+            continue
 
         for ga in range(grad_accum):
             batch = store.sample_batch(micro_batch, rng_local, device)
@@ -1194,7 +1356,7 @@ def train_3level_arm_ddp(
         if fin_v < 0.5:
             raise RuntimeError(f"Non-finite loss in {arm_name} step={step}")
         opt.step()
-        if phema is not None:
+        if phema is not None and step >= eff_warmup_freeze:
             phema.update(dit)
         hist_vel.append(float(sv))
         hist_l3d.append(float(sl3))
@@ -1213,11 +1375,11 @@ def train_3level_arm_ddp(
             if not warmup_freeze_verified:
                 raise RuntimeError("Warmup freeze violated: frozen trunk parameters changed during warmup!")
 
-        if rank == 0 and ((step + 1) % 250 == 0 or step == 0 or (step + 1) == steps):
+        if rank == 0 and ((step + 1) % 250 == 0 or step == eff_warmup_freeze or (step + 1) == steps):
             el = time.monotonic() - t0
             print(
                 f"  [{arm_name:18s} step {step+1:4d}/{steps}] vel={np.mean(hist_vel[-40:]):.4f} "
-                f"l3d={np.mean(hist_l3d[-40:]):.4f} gn={gn:.2f} | {el/(step+1):.3f}s/st",
+                f"l3d={np.mean(hist_l3d[-40:]):.4f} gn={gn:.2f} | {el/max(1, len(hist_vel)):.3f}s/st",
                 flush=True,
             )
 
@@ -1233,23 +1395,25 @@ def train_3level_arm_ddp(
             sd_save, str(ckpt_p),
             metadata={"format": "pt", "arm": arm_name, "use_reasoning_toggle": str(use_reasoning_toggle), "steps": str(steps)},
         )
-        print(f"  [SAVED] {ckpt_p.name} in {wall_s:.1f}s ({wall_s/max(1,steps):.3f}s/st)", flush=True)
+        print(f"  [SAVED] {ckpt_p.name} in {wall_s:.1f}s ({wall_s/max(1, len(hist_vel)):.3f}s/st)", flush=True)
 
     rec = {
         "arm": arm_name,
         "resolution": int(resolution),
+        "common_init_param_fingerprint": common_init_fp,
         "use_reasoning_toggle": bool(use_reasoning_toggle),
         "warmup_freeze_steps": eff_warmup_freeze,
+        "trunk_update_steps": trunk_update_steps,
         "zero_birth_max_abs_diff": zero_birth_max_diff,
         "warmup_freeze_bit_exact": warmup_freeze_verified,
         "toggle_moved_after_warmup": toggle_moved_after_warmup,
         "steps": int(steps),
         "B_eff": int(eff_b),
         "wall_sec": round(wall_s, 1),
-        "sec_per_step": round(wall_s / max(1, steps), 4),
-        "vel_start": round(float(np.mean(hist_vel[:16])), 5),
-        "vel_end": round(float(np.mean(hist_vel[-40:])), 5),
-        "l3d_end": round(float(np.mean(hist_l3d[-40:])), 5),
+        "sec_per_step": round(wall_s / max(1, len(hist_vel)), 4),
+        "vel_start": round(float(np.mean(hist_vel[:16])), 5) if hist_vel else None,
+        "vel_end": round(float(np.mean(hist_vel[-40:])), 5) if hist_vel else None,
+        "l3d_end": round(float(np.mean(hist_l3d[-40:])), 5) if hist_l3d else None,
     }
     syncer.close()
     del dit, opt, syncer, phema
@@ -1481,8 +1645,11 @@ def evaluate_paired_val_mse_for_model(
     u_t = torch.linspace(0.10, 0.90, N, dtype=torch.float32)[torch.randperm(N, generator=g_ev)]
     t_all = (1.5 * u_t) / (1.0 + 0.5 * u_t)
     eps_all = torch.randn(lats_all.shape, generator=g_ev, dtype=torch.float32)
-    noise_digest = hashlib.sha256(eps_all[:8].numpy().tobytes()).hexdigest()[:32]
-    timesteps_list = t_all.tolist()
+    noise_digest = hashlib.sha256(eps_all.contiguous().numpy().tobytes()).hexdigest()
+
+    repo_ids = [str(x) for x in val_data.get("repo_ids", ["unknown_repo"] * N)]
+    split_names = [str(x) for x in val_data.get("split_names", ["unknown_split"] * N)]
+    existing_depths = [str(x) for x in val_data.get("existing_depths", ["unknown"] * N)]
 
     cond_dt = torch.bfloat16 if device.type == "cuda" else torch.float32
     u_len = max(1, int(uncond_mask[0].sum().item()))
@@ -1500,15 +1667,21 @@ def evaluate_paired_val_mse_for_model(
         reasoning_level: Optional[int],
         scene_scale: float = 1.0,
         facet_scales: Optional[torch.Tensor] = None,
-    ) -> List[float]:
+    ) -> Tuple[List[float], List[str], List[float], str]:
         mses: List[float] = []
+        exec_ids: List[str] = []
+        exec_ts: List[float] = []
+        h_noise_exec = hashlib.sha256()
         for s0 in range(0, N, batch_size):
             s1 = min(N, s0 + batch_size)
             idxs = list(range(s0, s1))
             B = len(idxs)
             x0 = lats_all[s0:s1].to(device)
-            eps = eps_all[s0:s1].to(device)
-            t = t_all[s0:s1].to(device)
+            eps_cpu = eps_all[s0:s1].contiguous()
+            h_noise_exec.update(eps_cpu.numpy().tobytes())
+            eps = eps_cpu.to(device)
+            t_cpu = t_all[s0:s1]
+            t = t_cpu.to(device)
             xt = (1.0 - t[:, None, None, None]) * x0 + t[:, None, None, None] * eps
             v_tgt = eps - x0
             x_tok, _, _ = _patchify_4d(xt, 2)
@@ -1550,29 +1723,33 @@ def evaluate_paired_val_mse_for_model(
                 )
             per_sample = (v_pred.float() - v_tgt_tok.float()).pow(2).mean(dim=(1, 2))
             mses.extend(float(v) for v in per_sample.cpu().tolist())
-        return mses
+            exec_ids.extend(sample_ids[i] for i in idxs)
+            exec_ts.extend(float(v) for v in t_cpu.tolist())
+        return mses, exec_ids, exec_ts, h_noise_exec.hexdigest()
 
     # Protocol A (matched-geometry 3D=OFF) & Protocol B (matched-geometry 3D=ON) — strictly separated!
     proto_results: Dict[str, Any] = {}
+    raw_mse_by_proto: Dict[str, Dict[str, List[float]]] = {}
     for proto_name, g_on in (("matched_geometry_3d_off", False), ("matched_geometry_3d_on", True)):
         plans = build_matched_geometry_eval_plans(geometry_on=g_on)
         g_tag = "3d_on" if g_on else "3d_off"
-        meta_shared = build_pairing_metadata(
-            sample_ids=sample_ids, timesteps=timesteps_list, noise_digest=noise_digest, geometry_mode=g_tag
-        )
         mse_map: Dict[str, List[float]] = {}
         ids_map: Dict[str, List[str]] = {}
         meta_map: Dict[str, Dict[str, Any]] = {}
         for k_name, plan in plans.items():
             s_key = f"sec_{plan.depth_name}" if plan.use_scene else None
-            mse_map[k_name] = _eval_branch(
+            ms, ex_ids, ex_ts, ex_nh = _eval_branch(
                 use_text=plan.use_text,
                 scene_key=s_key,
                 use_3d=plan.use_3d,
                 reasoning_level=(plan.reasoning_level if plan.use_scene else None),
             )
-            ids_map[k_name] = sample_ids
-            meta_map[k_name] = meta_shared
+            mse_map[k_name] = ms
+            ids_map[k_name] = ex_ids
+            meta_map[k_name] = build_pairing_metadata(
+                sample_ids=ex_ids, timesteps=ex_ts, noise_digest=ex_nh, geometry_mode=g_tag
+            )
+        raw_mse_by_proto[proto_name] = mse_map
         proto_results[proto_name] = summarize_monotonic_depth_mse(
             mse_map,
             sample_ids_by_condition=ids_map,
@@ -1580,9 +1757,64 @@ def evaluate_paired_val_mse_for_model(
             strict=True,
         )
 
+    # Provenance-stratified readout by (repo_id, existing_depth) & split_name (3d_off, zero extra forwards!).
+    # Keeps fresh-vs-fresh contrasts strictly separated by extraction history:
+    #   - existing_depth == "medium" (v2 splits): quick (fresh) vs deep (fresh) [medium reused]
+    #   - existing_depth == "deep" (v1 splits):   quick (fresh) vs medium (fresh) [deep reused]
+    g0_raw = raw_mse_by_proto["matched_geometry_3d_off"]
+    def _summarize_stratum(idxs: Sequence[int], *, fresh_pair: Optional[Tuple[str, str, str]] = None) -> Dict[str, Any]:
+        out_s: Dict[str, Any] = {
+            "n": len(idxs),
+            "mean_mse_3d_off": {
+                k: round(sum(g0_raw[k][i] for i in idxs) / max(1, len(idxs)), 6)
+                for k in ("uncond", "text_only", "quick", "medium", "deep")
+            },
+            "paired_deltas_3d_off": {
+                "deep_vs_quick": compute_paired_delta_stats([g0_raw["deep"][i] for i in idxs], [g0_raw["quick"][i] for i in idxs]),
+                "medium_vs_quick": compute_paired_delta_stats([g0_raw["medium"][i] for i in idxs], [g0_raw["quick"][i] for i in idxs]),
+                "deep_vs_medium": compute_paired_delta_stats([g0_raw["deep"][i] for i in idxs], [g0_raw["medium"][i] for i in idxs]),
+                "deep_vs_text": compute_paired_delta_stats([g0_raw["deep"][i] for i in idxs], [g0_raw["text_only"][i] for i in idxs]),
+            },
+        }
+        if fresh_pair is not None:
+            fp_label, better_k, worse_k = fresh_pair
+            out_s["fresh_vs_fresh_contrast"] = {
+                "label": fp_label,
+                "note": "Both contrasted depths freshly generated by FP8 (fresh generations may still carry helper text where applicable).",
+                **compute_paired_delta_stats([g0_raw[better_k][i] for i in idxs], [g0_raw[worse_k][i] for i in idxs]),
+            }
+        return out_s
+
+    by_repo_and_origin: Dict[str, Any] = {}
+    grp_ro: Dict[Tuple[str, str], List[int]] = collections.defaultdict(list)
+    grp_sp: Dict[str, List[int]] = collections.defaultdict(list)
+    for i in range(N):
+        grp_ro[(repo_ids[i], existing_depths[i])].append(i)
+        grp_sp[split_names[i]].append(i)
+
+    for (rp_id, ex_d), idxs in sorted(grp_ro.items()):
+        fp = None
+        if ex_d == "medium":
+            fp = ("fresh_deep_vs_fresh_quick_on_orig_medium", "deep", "quick")
+        elif ex_d == "deep":
+            fp = ("fresh_medium_vs_fresh_quick_on_orig_deep", "medium", "quick")
+        by_repo_and_origin[f"{rp_id}::orig_{ex_d}"] = _summarize_stratum(idxs, fresh_pair=fp)
+
+    by_split_strat = {
+        sp: _summarize_stratum(
+            idxs,
+            fresh_pair=(
+                ("fresh_deep_vs_fresh_quick_on_orig_medium", "deep", "quick")
+                if all(existing_depths[i] == "medium" for i in idxs)
+                else (("fresh_medium_vs_fresh_quick_on_orig_deep", "medium", "quick") if all(existing_depths[i] == "deep" for i in idxs) else None)
+            ),
+        )
+        for sp, idxs in sorted(grp_sp.items())
+    }
+
     # Protocol C: Real inference full_uncond (3D=off) reference tracked cleanly & separately
     full_u_plan = build_full_uncond_eval_plan()
-    full_u_mses = _eval_branch(use_text=False, scene_key=None, use_3d=False, reasoning_level=None)
+    full_u_mses, _, _, _ = _eval_branch(use_text=False, scene_key=None, use_3d=False, reasoning_level=None)
     proto_results["full_uncond_inference_reference"] = {
         "geometry_mode": full_u_plan.geometry_mode,
         "mean_mse": round(sum(full_u_mses) / max(1, len(full_u_mses)), 6),
@@ -1592,10 +1824,10 @@ def evaluate_paired_val_mse_for_model(
     # Counterfactual CF1: Shuffled depth label on FIXED `deep` doc (causal test of categorical level_emb!)
     cf1: Dict[str, Any] = {"applicable": bool(has_reasoning_toggle)}
     if has_reasoning_toggle:
-        m_d3 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3)
-        m_d2 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=2)
-        m_d1 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=1)
-        m_d0 = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=0)
+        m_d3, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3)
+        m_d2, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=2)
+        m_d1, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=1)
+        m_d0, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=0)
         cf1.update({
             "mean_mse_fixed_deep_doc_by_level": {
                 "level_3_deep": round(sum(m_d3) / N, 6),
@@ -1603,40 +1835,40 @@ def evaluate_paired_val_mse_for_model(
                 "level_1_quick": round(sum(m_d1) / N, 6),
                 "level_0_off": round(sum(m_d0) / N, 6),
             },
-            "delta_deep_lbl_vs_quick_lbl": round((sum(m_d3) - sum(m_d1)) / N, 6),
-            "delta_deep_lbl_vs_off_lbl": round((sum(m_d3) - sum(m_d0)) / N, 6),
+            "paired_deep_lbl_vs_quick_lbl": compute_paired_delta_stats(m_d3, m_d1),
+            "paired_deep_lbl_vs_off_lbl": compute_paired_delta_stats(m_d3, m_d0),
         })
 
     # Counterfactual CF2: Length-matched truncated-`deep` vs native `quick` (3D=off)
-    m_q = _eval_branch(use_text=True, scene_key="sec_quick", use_3d=False, reasoning_level=1)
-    m_dt = _eval_branch(use_text=True, scene_key="sec_deep_trunc", use_3d=False, reasoning_level=1)
-    m_d = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3)
+    m_q = g0_raw["quick"]
+    m_dt, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep_trunc", use_3d=False, reasoning_level=1)
+    m_d = g0_raw["deep"]
     cf2 = {
         "mean_mse_native_quick": round(sum(m_q) / N, 6),
         "mean_mse_truncated_deep": round(sum(m_dt) / N, 6),
         "mean_mse_full_deep": round(sum(m_d) / N, 6),
-        "delta_native_quick_minus_trunc_deep": round((sum(m_q) - sum(m_dt)) / N, 6),
-        "delta_full_deep_minus_trunc_deep": round((sum(m_d) - sum(m_dt)) / N, 6),
+        "paired_native_quick_vs_trunc_deep": compute_paired_delta_stats(m_q, m_dt),
+        "paired_full_deep_vs_trunc_deep": compute_paired_delta_stats(m_d, m_dt),
     }
 
     # Counterfactual CF3: OPTICS observed vs absent/inferred vs muted (3D=off)
     m_opt_obs = m_d
-    m_opt_abs = _eval_branch(use_text=True, scene_key="sec_deep_no_optics", use_3d=False, reasoning_level=3)
-    m_opt_mut = _eval_branch(
+    m_opt_abs, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep_no_optics", use_3d=False, reasoning_level=3)
+    m_opt_mut, _, _, _ = _eval_branch(
         use_text=True, scene_key="sec_deep_no_optics", use_3d=False, reasoning_level=3, facet_scales=muted_optics_scales
     )
     cf3 = {
         "mean_mse_optics_observed": round(sum(m_opt_obs) / N, 6),
         "mean_mse_optics_absent_inferred": round(sum(m_opt_abs) / N, 6),
         "mean_mse_optics_muted_zero_vertex": round(sum(m_opt_mut) / N, 6),
-        "delta_observed_minus_absent": round((sum(m_opt_obs) - sum(m_opt_abs)) / N, 6),
-        "delta_absent_inferred_minus_muted": round((sum(m_opt_abs) - sum(m_opt_mut)) / N, 6),
+        "paired_observed_vs_absent": compute_paired_delta_stats(m_opt_obs, m_opt_abs),
+        "paired_absent_inferred_vs_muted": compute_paired_delta_stats(m_opt_abs, m_opt_mut),
     }
 
     # Counterfactual CF4: Continuous `scene_scale` dose sweep at FIXED `deep` doc (3D=off)
     cf4_sweep: Dict[str, float] = {}
     for sc_v in (0.0, 0.25, 0.50, 0.75, 1.00, 1.25):
-        ms = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3, scene_scale=sc_v)
+        ms, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3, scene_scale=sc_v)
         cf4_sweep[f"scale_{sc_v:.2f}"] = round(sum(ms) / N, 6)
 
     # Counterfactual CF5: Blind 3D Spine zero-regression check (`r_detrend` at t=0.02, 3D=off)
@@ -1667,8 +1899,13 @@ def evaluate_paired_val_mse_for_model(
 
     return {
         "n_val": N,
-        "noise_digest": noise_digest,
+        "noise_digest_full_sha256": noise_digest,
         **proto_results,
+        "stratified_by_existing_depth_and_source": {
+            "note": "Non-pooled paired contrasts separated by (repo_id, existing_depth) and split_name to distinguish extraction-history origin from reasoning depth.",
+            "by_repo_and_existing_depth": by_repo_and_origin,
+            "by_split": by_split_strat,
+        },
         "cf1_shuffled_depth_label": cf1,
         "cf2_truncated_deep_vs_quick": cf2,
         "cf3_optics_observed_absent_muted": cf3,

@@ -250,10 +250,12 @@ def test_store_warmup_freeze_paired_mse_and_ode_sampler_on_tiny_dit(tmp_path: Pa
     assert compute_param_fingerprint(frozen_p) == fp_frozen_0, "Frozen trunk drifted under DifferentialMuonAdamOptimizer!"
     assert compute_param_fingerprint(warmup_p) != fp_toggle_0, "Zero-born toggle parameters failed to wake up!"
 
-    # Test paired val MSE + CF1–CF5 on tiny val dict!
+    # Test paired val MSE + CF1–CF5 + provenance-stratified fresh-vs-fresh readouts!
     val_data = {
         "sample_ids": [f"val_{i}" for i in range(4)],
-        "split_names": ["megalith_cc0_v3", "wave_c_z_anime_clear", "infinigen_3d_v2_clean", "wave_d_z_text_scenes"],
+        "repo_ids": ["AbstractPhil/lucia-diffusion-train-set"] * 2 + ["AbstractPhil/synth-image"] * 2,
+        "split_names": ["megalith_cc0_v3", "wave_c_z_anime_clear", "pd12m_modern_w2", "qwen_deepfashion_fused"],
+        "existing_depths": ["medium", "medium", "deep", "deep"],
         "latents": torch.randn((4, 32, lat_h, lat_w), dtype=torch.float16),
         "u_l0": torch.randn((4, UNDERTONE_CHANNELS, lat_h, lat_w), dtype=torch.float16),
         "cm_l2": torch.zeros((4, gh, gw), dtype=torch.uint8),
@@ -270,11 +272,15 @@ def test_store_warmup_freeze_paired_mse_and_ode_sampler_on_tiny_dit(tmp_path: Pa
         dit, val_data, u_pt["uncond_emb"], u_pt["uncond_mask"],
         has_reasoning_toggle=True, device=torch.device("cpu"), batch_size=2,
     )
+    assert len(ev["noise_digest_full_sha256"]) == 64
     assert ev["matched_geometry_3d_off"]["valid"] is True
     assert ev["matched_geometry_3d_off"]["geometry_mode"] == "3d_off"
     assert ev["matched_geometry_3d_on"]["valid"] is True
     assert ev["matched_geometry_3d_on"]["geometry_mode"] == "3d_on"
     assert ev["full_uncond_inference_reference"]["geometry_mode"] == "full_uncond_3d_off"
+    strat = ev["stratified_by_existing_depth_and_source"]["by_repo_and_existing_depth"]
+    assert strat["AbstractPhil/lucia-diffusion-train-set::orig_medium"]["fresh_vs_fresh_contrast"]["label"] == "fresh_deep_vs_fresh_quick_on_orig_medium"
+    assert strat["AbstractPhil/synth-image::orig_deep"]["fresh_vs_fresh_contrast"]["label"] == "fresh_medium_vs_fresh_quick_on_orig_deep"
     assert ev["cf1_shuffled_depth_label"]["applicable"] is True
     assert len(ev["cf4_continuous_scene_scale_sweep"]) == 6
     assert ev["cf5_blind_3d_spine_zero_regression"]["n_checked"] == 4
@@ -299,3 +305,72 @@ def test_store_warmup_freeze_paired_mse_and_ode_sampler_on_tiny_dit(tmp_path: Pa
         )
         assert z_out.shape == (2, 32, lat_h, lat_w)
         assert torch.isfinite(z_out).all()
+
+
+def test_fail_closed_swapped_parquet_row_and_manifest_digest_mismatch(tmp_path: Path):
+    """bmo gate: reordered same-path Parquet shard MUST fail closed on sample_id check, and stale manifest hashes reject."""
+    import io
+    import pytest
+    from PIL import Image
+
+    def _png_bytes(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), rgb).save(buf, format="PNG")
+        return buf.getvalue()
+
+    pq_p = tmp_path / "shard_0000.parquet"
+    b_red, b_blue = _png_bytes((220, 20, 20)), _png_bytes((20, 20, 220))
+    pq.write_table(
+        pa.table({"sample_id": ["img_a", "img_b"], "image_bytes": [b_red, b_blue]}),
+        pq_p,
+    )
+    # Exact aligned read succeeds
+    pils = r3.read_verified_shard_images(pq_p, [(0, "img_a", "sp"), (1, "img_b", "sp")], resolution=16)
+    assert len(pils) == 2 and pils[0].getpixel((8, 8))[0] > 200 and pils[1].getpixel((8, 8))[2] > 200
+
+    # Swap rows inside the SAME Parquet path -> MUST fail closed BEFORE VAE encoding!
+    pq.write_table(
+        pa.table({"sample_id": ["img_b", "img_a"], "image_bytes": [b_blue, b_red]}),
+        pq_p,
+    )
+    with pytest.raises(ValueError, match="alignment MISMATCH"):
+        r3.read_verified_shard_images(pq_p, [(0, "img_a", "sp"), (1, "img_b", "sp")], resolution=16)
+
+    # Manifest digest & frozen holdout equality fail-closed test
+    f_sw2 = tmp_path / "sw2.parquet"
+    f_td = tmp_path / "td.parquet"
+    f_corp = tmp_path / "corp.parquet"
+    f_hold = tmp_path / "holdout.txt"
+    f_sw2.write_bytes(b"sw2_v1")
+    f_td.write_bytes(b"td_v1")
+    f_corp.write_bytes(b"corp_v1")
+    f_hold.write_text("h1\nh2\n", encoding="utf-8")
+
+    man = {
+        "outputs": {"sample_weights_v2_parquet_sha256": r3._sha256_file(f_sw2)},
+        "inputs": {
+            "all_417k_triple_depth_parquet_sha256": r3._sha256_file(f_td),
+            "corpus_text_columns_parquet_sha256": r3._sha256_file(f_corp),
+        },
+    }
+    res = r3.verify_rebalance_v2_manifest_against_files(
+        sw2_manifest=man, sw2_parquet=f_sw2, triple_depth_parquet=f_td, corpus_parquet=f_corp,
+        holdout_ids_file=f_hold, sw2_holdout_ids=["h2", "h1"],
+    )
+    assert len(res["sample_weights_v2_sha256"]) == 64
+
+    # Mutate 1 byte of sw2 -> fails closed!
+    f_sw2.write_bytes(b"sw2_v2")
+    with pytest.raises(ValueError, match="sample_weights_v2.parquet SHA-256 mismatch"):
+        r3.verify_rebalance_v2_manifest_against_files(
+            sw2_manifest=man, sw2_parquet=f_sw2, triple_depth_parquet=f_td, corpus_parquet=f_corp,
+            holdout_ids_file=f_hold, sw2_holdout_ids=["h1", "h2"],
+        )
+
+    # Restore sw2, mismatch frozen holdout IDs -> fails closed!
+    f_sw2.write_bytes(b"sw2_v1")
+    with pytest.raises(ValueError, match="Frozen holdout ID mismatch"):
+        r3.verify_rebalance_v2_manifest_against_files(
+            sw2_manifest=man, sw2_parquet=f_sw2, triple_depth_parquet=f_td, corpus_parquet=f_corp,
+            holdout_ids_file=f_hold, sw2_holdout_ids=["h1", "h3"],
+        )

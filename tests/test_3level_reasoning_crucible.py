@@ -218,3 +218,9 @@ def test_mse_validator_fails_closed_on_empty_missing_unequal_nonfinite_and_misma
     assert res_ok["paired_deltas"]["deep_vs_medium"]["win_rate_pct"] == 100.0
     assert res_ok["paired_deltas"]["deep_vs_medium"]["mean_delta_exact"] < 0.0
     assert len(res_ok["paired_deltas"]["deep_vs_medium"]["ci95"]) == 2
+
+    # 7. strict=True MUST reject missing sample_ids or pairing_metadata (no unverified scientific pass!)
+    with pytest.raises(ValueError, match="sample_ids_by_condition"):
+        summarize_monotonic_depth_mse(base, pairing_metadata_by_condition=meta_clean, strict=True)
+    with pytest.raises(ValueError, match="pairing_metadata_by_condition"):
+        summarize_monotonic_depth_mse(base, sample_ids_by_condition=ids_ok, strict=True)
