@@ -372,6 +372,7 @@ def build_or_load_3level_cache_ddp(
     seed: int,
     hf_token: str = "",
     local_shards_dir: Optional[Path] = None,
+    match_production_split_weights: bool = False,
 ) -> Tuple[Path, Path, torch.Tensor, torch.Tensor, Dict[str, Any]]:
     """Build or verify a cryptographically-stamped multi-depth (`quick/medium/deep`) tensor cache."""
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -508,15 +509,77 @@ def build_or_load_3level_cache_ddp(
                 raise RuntimeError(f"Sanitizer boundary violation on {rec['sample_id']}!")
 
         # Image-first weighted draw WITHOUT replacement via Gumbel-top-K using `sample_weight_v2`!
+        # When `match_production_split_weights=True`, calibrate draw weights across splits so the selected
+        # subset matches the exact full-corpus `sample_weights_v2` split proportions (e.g., ~56% real photos,
+        # ~1% glyph cards) instead of raw shard-size bias across the 16-split roster.
         rng_np = np.random.default_rng(int(seed) + 17)
         train_pool.sort(key=lambda r: r["sample_id"])
         val_rows.sort(key=lambda r: r["sample_id"])
         if len(train_pool) > int(max_train_rows):
-            w_arr = np.array([max(1e-6, r["sample_weight_v2"]) for r in train_pool], dtype=np.float64)
-            u_arr = rng_np.uniform(1e-12, 1.0 - 1e-12, size=len(train_pool))
-            keys = np.log(w_arr) - np.log(-np.log(u_arr))  # exact weighted reservoir sampling!
-            top_idx = np.argsort(-keys)[: int(max_train_rows)]
-            train_selected = [train_pool[int(i)] for i in sorted(top_idx.tolist())]
+            if match_production_split_weights:
+                # Compute exact full-corpus (non-holdout) weight share per split from sw2
+                full_split_w: Dict[str, float] = collections.defaultdict(float)
+                for sp_f, w_f, h_f in zip(
+                    t_sw2["split_name"].to_pylist(),
+                    sw2_w.tolist(),
+                    sw2_hold,
+                ):
+                    if not bool(h_f) and float(w_f) > 0.0:
+                        full_split_w[str(sp_f)] += float(w_f)
+                # Restrict to splits present in train_pool and allocate exact integer quotas
+                pool_by_sp: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+                for rec in train_pool:
+                    pool_by_sp[rec["split_name"]].append(rec)
+                active_sps = sorted(pool_by_sp.keys())
+                raw_shares = {sp: max(1e-9, full_split_w.get(sp, 1.0)) for sp in active_sps}
+                tot_sh = sum(raw_shares.values())
+                quotas = {
+                    sp: min(len(pool_by_sp[sp]), max(1, int(round(int(max_train_rows) * raw_shares[sp] / tot_sh))))
+                    for sp in active_sps
+                }
+                # Redistribute surplus/deficit proportionally across uncapped splits (deterministic order)
+                for _ in range(8):
+                    diff = int(max_train_rows) - sum(quotas.values())
+                    if diff == 0:
+                        break
+                    elig = [sp for sp in active_sps if (quotas[sp] < len(pool_by_sp[sp]) if diff > 0 else quotas[sp] > 1)]
+                    if not elig:
+                        break
+                    elig_tot = sum(raw_shares[sp] for sp in elig)
+                    step_sign = 1 if diff > 0 else -1
+                    rem = abs(diff)
+                    for sp in sorted(elig, key=lambda s: -raw_shares[s]):
+                        if rem <= 0:
+                            break
+                        room = (len(pool_by_sp[sp]) - quotas[sp]) if step_sign > 0 else (quotas[sp] - 1)
+                        take = min(room, max(1, int(round(abs(diff) * raw_shares[sp] / max(elig_tot, 1e-9)))), rem)
+                        quotas[sp] += step_sign * take
+                        rem -= take
+                train_selected = []
+                for sp in active_sps:
+                    sub_p = pool_by_sp[sp]
+                    q_n = quotas[sp]
+                    if len(sub_p) <= q_n:
+                        picked = list(sub_p)
+                    else:
+                        w_s = np.array([max(1e-6, r["sample_weight_v2"]) for r in sub_p], dtype=np.float64)
+                        u_s = rng_np.uniform(1e-12, 1.0 - 1e-12, size=len(sub_p))
+                        keys_s = np.log(w_s) - np.log(-np.log(u_s))
+                        idx_s = np.argsort(-keys_s)[:q_n]
+                        picked = [sub_p[int(i)] for i in sorted(idx_s.tolist())]
+                    # Subset is already drawn proportionally to production split share * sample_weight_v2;
+                    # set store draw weight to 1.0 so minibatch sampling does not double-square sample_weight_v2.
+                    for r_pk in picked:
+                        r_copy = dict(r_pk)
+                        r_copy["sample_weight_v2"] = 1.0
+                        train_selected.append(r_copy)
+                train_selected.sort(key=lambda r: r["sample_id"])
+            else:
+                w_arr = np.array([max(1e-6, r["sample_weight_v2"]) for r in train_pool], dtype=np.float64)
+                u_arr = rng_np.uniform(1e-12, 1.0 - 1e-12, size=len(train_pool))
+                keys = np.log(w_arr) - np.log(-np.log(u_arr))  # exact weighted reservoir sampling!
+                top_idx = np.argsort(-keys)[: int(max_train_rows)]
+                train_selected = [train_pool[int(i)] for i in sorted(top_idx.tolist())]
         else:
             train_selected = list(train_pool)
 
@@ -550,6 +613,8 @@ def build_or_load_3level_cache_ddp(
             "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
             "shard_parquet_sha256s": shard_hashes,
         }
+        if match_production_split_weights:
+            extra_bindings["match_production_split_weights"] = True
         prov_digest = compute_cache_provenance_digest(
             ordered_sample_ids=ordered_ids,
             resolution=int(resolution),
@@ -1151,6 +1216,7 @@ def train_3level_arm_ddp(
     device: torch.device,
     seed: int,
     arch: str = "706m",
+    toggle_lr_mult: float = 1.0,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Train one matched-seed 3-level reasoning arm (`Arm R0` content-only vs `Arm R1` zero-born toggle)."""
     if hasattr(torch, "_dynamo"):
@@ -1228,6 +1294,25 @@ def train_3level_arm_ddp(
     if use_reasoning_toggle:
         assert "scene_encoder.level_emb.weight" in grp_info["manifest"]["scene_adam"], "level_emb MUST be in scene_adam!"
         assert "scene_encoder.level_facet_gate" in grp_info["manifest"]["scene_adam"], "level_facet_gate MUST be in scene_adam!"
+        if float(toggle_lr_mult) != 1.0:
+            t_ids = {id(dit.scene_encoder.level_emb.weight), id(dit.scene_encoder.level_facet_gate)}
+            t_params = []
+            for g in groups:
+                kept = []
+                for p in g["params"]:
+                    if id(p) in t_ids:
+                        t_params.append(p)
+                    else:
+                        kept.append(p)
+                g["params"] = kept
+            groups = [g for g in groups if g["params"]]
+            groups.append({
+                "name": "scene_toggle_adam",
+                "params": t_params,
+                "lr": float(lr) * float(toggle_lr_mult),
+                "weight_decay": 0.0,
+                "muon": False,
+            })
 
     all_params = list(dit.parameters())
     syncer = td.AsyncBucketedGradSync(all_params, dit.blocks, device=device, sync_dtype="fp32", blocks_per_bucket=4)
@@ -1388,6 +1473,7 @@ def train_3level_arm_ddp(
         "resolution": int(resolution),
         "common_init_param_fingerprint": common_init_fp,
         "use_reasoning_toggle": bool(use_reasoning_toggle),
+        "toggle_lr_mult": float(toggle_lr_mult),
         "warmup_freeze_steps": eff_warmup_freeze,
         "trunk_update_steps": trunk_update_steps,
         "zero_birth_max_abs_diff": zero_birth_max_diff,
@@ -1436,16 +1522,16 @@ def sample_reasoning_ode(
     depth_contrast_scale: float = 0.0,
     decomposition: str = "unified",   # "unified" | "3branch" | "4corner"
     guidance_mode: str = "apg",
-    apg_eta: float = 0.15,
-    apg_norm_cap: float = 15.0,
-    cfg_zero_star: bool = True,
-    cfg_interval: Tuple[float, float] = (0.15, 0.88),
-    steps: int = 18,
+    apg_eta: float = 0.35,
+    apg_norm_cap: float = 2.5,
+    cfg_zero_star: bool = False,
+    cfg_interval: Optional[Tuple[float, float]] = None,
+    steps: int = 20,
     shift: float = 1.5,
     seed: int = 1000,
     device: torch.device = torch.device("cuda"),
 ) -> torch.Tensor:
-    """Self-contained 18-step DPM-Solver++ 2M sampler wiring `apply_reasoning_strength_guidance` cleanly."""
+    """Self-contained 20-step DPM-Solver++ 2M sampler wiring `apply_reasoning_strength_guidance` cleanly."""
     B = int(cond.shape[0])
     gh, gw = lat_h // 2, lat_w // 2
     g = torch.Generator(device=device).manual_seed(int(seed))
@@ -1498,7 +1584,7 @@ def sample_reasoning_ode(
         t_vec = torch.full((B,), t_cur, device=device, dtype=torch.float32)
         x_tok, _, _ = _patchify_4d(x, 2)
 
-        in_cfg = (cfg_interval[0] <= t_cur <= cfg_interval[1])
+        in_cfg = True if cfg_interval is None else (cfg_interval[0] <= t_cur <= cfg_interval[1])
         v_pos = _v_eval(x_tok, t_vec, pc, pm, scene_tuple, scene_scale)
 
         if not in_cfg:
@@ -2122,13 +2208,13 @@ def evaluate_3level_battery(
         "A red fox standing in a sunlit pine forest",
         "A yellow vintage bus packed with fluffy dogs and cats on a sunny lane",
         "A sunlit wooden cafe table beside a bright window",
-        "An editorial studio portrait photograph of an adult man in his thirties",
+        "A warm sunlit living room with a linen sofa and oak coffee table",
     ]
     r4_negs = [
         "anime, cartoon, illustration, drawing, cel-shaded",
         "photorealistic, photograph, dslr camera, realistic",
         "coffee mug, cup, laptop, phone, teacup",
-        "glasses, sunglasses, beard, mustache, hat",
+        "potted plant, television, floor lamp, rug",
     ]
     r4_pc, r4_pm = _enc_text(r4_prompts)
     r4_nc, r4_nm = _enc_text(r4_negs)
@@ -2139,15 +2225,27 @@ def evaluate_3level_battery(
 
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
 
-    # Pick 4 visually diverse holdout indices spanning different splits for R1/R2/R3/R5
+    # Pick 4 visually diverse, rich holdout indices spanning key domains (photo, COCO, anime, street) for R1/R2/R3/R5
     seen_sp: set = set()
     vis_idxs: List[int] = []
+    preferred_splits = (
+        "megalith_cc0_v3",
+        "scenedoc_translated_coco2017",
+        "wave_c_z_anime_clear",
+        "pxhere_cc0_v3",
+    )
+    for pref_sp in preferred_splits:
+        for idx, sp in enumerate(val_data["split_names"]):
+            if sp == pref_sp and sp not in seen_sp:
+                seen_sp.add(sp)
+                vis_idxs.append(idx)
+                break
     for idx, sp in enumerate(val_data["split_names"]):
+        if len(vis_idxs) >= 4:
+            break
         if sp not in seen_sp:
             seen_sp.add(sp)
             vis_idxs.append(idx)
-        if len(vis_idxs) >= 4:
-            break
     while len(vis_idxs) < min(4, len(val_data["sample_ids"])):
         vis_idxs.append(len(vis_idxs))
 
@@ -2255,8 +2353,8 @@ def evaluate_3level_battery(
 
         # Sheet R4: Uncond + Decoupled Negative Prompting Zero-Regression (Bare, 3-Br Std Neg, x0-APG Neg)
         im_r4_bare = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, seed=404, device=device), mean_32, std_32, device)
-        im_r4_std = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, neg_cond=r4_nc, neg_mask=r4_nm, neg_scale=2.2, guidance_mode="standard", seed=404, device=device), mean_32, std_32, device)
-        im_r4_apg = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, neg_cond=r4_nc, neg_mask=r4_nm, neg_scale=2.2, guidance_mode="apg", seed=404, device=device), mean_32, std_32, device)
+        im_r4_std = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, neg_cond=r4_nc, neg_mask=r4_nm, neg_scale=2.5, guidance_mode="standard", seed=404, device=device), mean_32, std_32, device)
+        im_r4_apg = _pil_from_norm_latent(vae, sample_reasoning_ode(dit, lat_h=lat_h, lat_w=lat_w, cond=r4_pc, cmask=r4_pm, uncond=unc_e, umask=unc_m, neg_cond=r4_nc, neg_mask=r4_nm, neg_scale=2.5, guidance_mode="apg", seed=404, device=device), mean_32, std_32, device)
         r4_rows.append((f"{arm_name}\nBare", im_r4_bare))
         r4_rows.append((f"{arm_name}\n3Br-Std Neg", im_r4_std))
         r4_rows.append((f"{arm_name}\nx0-APG Neg", im_r4_apg))
@@ -2300,7 +2398,7 @@ def evaluate_3level_battery(
         "sheet_R1_4level_toggle": _make_grid(r1_rows, ["Text-Only (off)", "Quick (low)", "Medium (mid)", "Deep (high)", "Deep 4-Corner"], f"R1: 4-Level Reasoning Strength Toggle ({resolution}px)"),
         "sheet_R2_dose_and_strength_sweep": _make_grid(r2_rows, ["0.00", "0.25 / 0.20", "0.50 / 0.40", "0.75 / 0.60", "1.00 / 0.80", "1.25 / 1.00"], f"R2: Continuous scene_scale & reasoning_strength Dial ({resolution}px)"),
         "sheet_R3_counterfactual_and_guidance": _make_grid(r3_rows, ["Deep (d=3)", "Shuffled (d=1)", "Trunc-Deep", "3-Branch", "4-Corner", "Deep-Quick +0.6"], f"R3: Counterfactuals & Decoupled Guidance ({resolution}px)"),
-        "sheet_R4_uncond_and_neg_zero_regression": _make_grid(r4_rows, ["Fox (-anime)", "PetBus (-photo)", "Cafe (-mug/lap)", "Portrait (-glass)"], f"R4: Uncond & Decoupled Negative Prompting Zero-Regression ({resolution}px)"),
+        "sheet_R4_uncond_and_neg_zero_regression": _make_grid(r4_rows, ["Fox (-anime)", "PetBus (-photo)", "Cafe (-mug/lap)", "LivingRm (-plant/rug)"], f"R4: Uncond & Decoupled Negative Prompting Zero-Regression ({resolution}px)"),
         "sheet_R5_optics_absent_muted_observed": _make_grid(r5_rows, ["Text Only", "OPTICS Muted", "OPTICS Absent/Inf", "OPTICS Observed"], f"R5: 5-Facet OPTICS Absent/Inferred vs Muted vs Observed ({resolution}px)"),
     }
     for sname, im in sheets.items():
@@ -2347,6 +2445,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--micro-batch", type=int, default=32)
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=8.0e-5)
+    ap.add_argument("--toggle-lr-mult", type=float, default=1.0)
+    ap.add_argument("--match-production-split-weights", action="store_true", default=False)
     ap.add_argument("--compile-arms", action="store_true", default=True)
     ap.add_argument("--no-compile-arms", dest="compile_arms", action="store_false")
     ap.add_argument("--seed", type=int, default=2026)
@@ -2393,6 +2493,7 @@ def main() -> int:
         device=device,
         seed=int(args.seed),
         hf_token=hf_tok,
+        match_production_split_weights=bool(args.match_production_split_weights),
     )
     if args.mode == "cache":
         if dist.is_initialized():
@@ -2430,6 +2531,7 @@ def main() -> int:
                 micro_batch=int(args.micro_batch),
                 grad_accum=int(args.grad_accum),
                 lr=float(args.lr),
+                toggle_lr_mult=float(args.toggle_lr_mult),
                 use_compile=bool(args.compile_arms),
                 rank=rank,
                 world=world,
