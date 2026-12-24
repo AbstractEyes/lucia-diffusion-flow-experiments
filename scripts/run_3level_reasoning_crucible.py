@@ -2176,11 +2176,13 @@ def evaluate_3level_battery(
         if has_toggle and getattr(dit.scene_encoder, "level_emb", None) is not None:
             le_w = dit.scene_encoder.level_emb.weight.detach().float().cpu()
             lfg = getattr(dit.scene_encoder, "level_facet_gate", None)
+            lfg_t = (lfg.weight if hasattr(lfg, "weight") else lfg).detach().float().cpu() if lfg is not None else None
             q_metrics["toggle_param_stats"] = {
                 "level_emb_l2_norm": round(float(le_w.norm().item()), 6),
                 "level_emb_row_l2_norms": [round(float(le_w[i].norm().item()), 6) for i in range(int(le_w.shape[0]))],
-                "level_facet_gate_weight_l2_norm": round(float(lfg.weight.detach().float().norm().item()), 6) if lfg is not None else None,
-                "level_facet_gate_bias_abs_max": round(float(lfg.bias.detach().float().abs().max().item()), 6) if (lfg is not None and lfg.bias is not None) else None,
+                "level_facet_gate_l2_norm": round(float(lfg_t.norm().item()), 6) if lfg_t is not None else None,
+                "level_facet_gate_abs_max": round(float(lfg_t.abs().max().item()), 6) if lfg_t is not None else None,
+                "level_facet_gate_matrix": [[round(float(x), 5) for x in row] for row in lfg_t.tolist()] if lfg_t is not None else None,
             }
         per_image_by_arm[arm_name] = arm_pi
         metrics["arms"][arm_name] = q_metrics
