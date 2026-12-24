@@ -2311,6 +2311,19 @@ def evaluate_3level_battery(
     return metrics
 
 
+def verify_arm_common_init_fingerprints(arm_train_recs: Mapping[str, Mapping[str, Any]]) -> str:
+    """Fail-closed check that every trained arm shares identical `common_init_param_fingerprint`."""
+    fps = {
+        a: str(r.get("common_init_param_fingerprint", "") or "")
+        for a, r in arm_train_recs.items()
+    }
+    if not fps or any(not fp for fp in fps.values()):
+        raise RuntimeError(f"Missing common_init_param_fingerprint in arm receipts: {fps}")
+    if len(set(fps.values())) != 1:
+        raise RuntimeError(f"Fail-closed common init fingerprint mismatch across arms: {fps}")
+    return next(iter(fps.values()))
+
+
 # --------------------------------------------------------------------------- CLI Entrypoint
 
 def parse_args() -> argparse.Namespace:
@@ -2430,20 +2443,11 @@ def main() -> int:
                     json.dumps(rec, indent=2), encoding="utf-8"
                 )
         if rank == 0:
-            fps = {
-                a: str(r.get("common_init_param_fingerprint", "") or "")
-                for a, r in arm_train_recs.items()
-            }
-            if any(not fp for fp in fps.values()):
-                raise RuntimeError(f"Missing common_init_param_fingerprint in arm receipts: {fps}")
-            if len(set(fps.values())) != 1:
-                raise RuntimeError(
-                    f"Fail-closed common init fingerprint mismatch across arms: {fps}"
-                )
+            fp_verified = verify_arm_common_init_fingerprints(arm_train_recs)
             common_init_fp_verified = True
             print(
-                f"[INIT-VERIFY] Exact common_init_param_fingerprint equality VERIFIED across {list(fps.keys())}: "
-                f"{next(iter(fps.values()))[:16]}...",
+                f"[INIT-VERIFY] Exact common_init_param_fingerprint equality VERIFIED across "
+                f"{list(arm_train_recs.keys())}: {fp_verified[:16]}...",
                 flush=True,
             )
     else:

@@ -487,3 +487,33 @@ def test_stage_pinned_init_checkpoint_local_sha256(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
         r3.stage_pinned_init_checkpoint(str(tmp_path / "missing.safetensors"), cache_d, resolution=256, rank=0)
 
+
+def test_common_init_fingerprint_gate_uses_returned_receipt_key():
+    """bmo gate: verify_arm_common_init_fingerprints must match the exact key emitted by train_3level_arm_ddp."""
+    import pytest
+
+    fp = "f1f51d5f46f6" + "0" * 52
+    rec_r0 = {
+        "arm": "arm_r0_content",
+        "resolution": 256,
+        "common_init_param_fingerprint": fp,
+        "use_reasoning_toggle": False,
+    }
+    rec_r1 = {
+        "arm": "arm_r1_toggle",
+        "resolution": 256,
+        "common_init_param_fingerprint": fp,
+        "use_reasoning_toggle": True,
+    }
+    assert r3.verify_arm_common_init_fingerprints({"arm_r0_content": rec_r0, "arm_r1_toggle": rec_r1}) == fp
+
+    with pytest.raises(RuntimeError, match="mismatch"):
+        r3.verify_arm_common_init_fingerprints({
+            "arm_r0_content": rec_r0,
+            "arm_r1_toggle": {**rec_r1, "common_init_param_fingerprint": "deadbeef" + "0" * 56},
+        })
+
+    with pytest.raises(RuntimeError, match="Missing common_init_param_fingerprint"):
+        r3.verify_arm_common_init_fingerprints({"arm_r0_content": {"arm": "arm_r0_content"}})
+
+
