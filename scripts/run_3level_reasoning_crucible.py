@@ -2173,6 +2173,15 @@ def evaluate_3level_battery(
             batch_size=(32 if resolution <= 256 else 12),
             out_per_image=arm_pi,
         )
+        if has_toggle and getattr(dit.scene_encoder, "level_emb", None) is not None:
+            le_w = dit.scene_encoder.level_emb.weight.detach().float().cpu()
+            lfg = getattr(dit.scene_encoder, "level_facet_gate", None)
+            q_metrics["toggle_param_stats"] = {
+                "level_emb_l2_norm": round(float(le_w.norm().item()), 6),
+                "level_emb_row_l2_norms": [round(float(le_w[i].norm().item()), 6) for i in range(int(le_w.shape[0]))],
+                "level_facet_gate_weight_l2_norm": round(float(lfg.weight.detach().float().norm().item()), 6) if lfg is not None else None,
+                "level_facet_gate_bias_abs_max": round(float(lfg.bias.detach().float().abs().max().item()), 6) if (lfg is not None and lfg.bias is not None) else None,
+            }
         per_image_by_arm[arm_name] = arm_pi
         metrics["arms"][arm_name] = q_metrics
         g0 = q_metrics["matched_geometry_3d_off"]
@@ -2414,20 +2423,24 @@ def main() -> int:
             )
             arm_ckpts[arm_name] = (str(ckpt_p), use_toggle)
             arm_train_recs[arm_name] = rec
+            if rank == 0:
+                (out_dir / f"train_receipt_{arm_name}.json").write_text(
+                    json.dumps(rec, indent=2), encoding="utf-8"
+                )
         if rank == 0:
             fps = {
-                a: str(r.get("common_init_param_sha256", "") or "")
+                a: str(r.get("common_init_param_fingerprint", "") or "")
                 for a, r in arm_train_recs.items()
             }
             if any(not fp for fp in fps.values()):
-                raise RuntimeError(f"Missing common_init_param_sha256 in arm receipts: {fps}")
+                raise RuntimeError(f"Missing common_init_param_fingerprint in arm receipts: {fps}")
             if len(set(fps.values())) != 1:
                 raise RuntimeError(
                     f"Fail-closed common init fingerprint mismatch across arms: {fps}"
                 )
             common_init_fp_verified = True
             print(
-                f"[INIT-VERIFY] Exact common_init_param_sha256 equality VERIFIED across {list(fps.keys())}: "
+                f"[INIT-VERIFY] Exact common_init_param_fingerprint equality VERIFIED across {list(fps.keys())}: "
                 f"{next(iter(fps.values()))[:16]}...",
                 flush=True,
             )
@@ -2436,6 +2449,9 @@ def main() -> int:
             use_toggle = ("toggle" in arm_name) or ("r1" in arm_name)
             ckpt_p = out_dir / f"crucible_3level_{args.resolution}px_{arm_name}_phema_g8.safetensors"
             arm_ckpts[arm_name] = (str(ckpt_p), use_toggle)
+            rec_p = out_dir / f"train_receipt_{arm_name}.json"
+            if rec_p.is_file():
+                arm_train_recs[arm_name] = json.loads(rec_p.read_text(encoding="utf-8"))
 
     if args.mode in ("all", "eval") and rank == 0:
         eval_specs: List[Tuple[str, str, bool]] = [("init_baseline", pinned_init_ckpt, False)]
