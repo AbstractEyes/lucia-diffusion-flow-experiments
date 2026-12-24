@@ -374,3 +374,43 @@ def test_fail_closed_swapped_parquet_row_and_manifest_digest_mismatch(tmp_path: 
             sw2_manifest=man, sw2_parquet=f_sw2, triple_depth_parquet=f_td, corpus_parquet=f_corp,
             holdout_ids_file=f_hold, sw2_holdout_ids=["h1", "h3"],
         )
+
+
+def test_select_crucible_holdout_cli_is_strictly_torch_free(tmp_path: Path):
+    """bmo orchestrator gate: CPU holdout selector MUST run with torch/safetensors/geofractal blocked."""
+    import subprocess
+
+    b1 = tmp_path / "bal_v1"
+    b1.mkdir()
+    td_pq = tmp_path / "td.parquet"
+    out_d = tmp_path / "cruc_out"
+    sids = [f"s_{i:02d}" for i in range(12)]
+    splits = ["megalith_cc0_v3"] * 6 + ["wave_c_z_anime_clear"] * 6
+    pq.write_table(pa.table({"sample_id": sids, "split_name": splits}), b1 / "corpus_text_columns.parquet")
+    pq.write_table(
+        pa.table({
+            "sample_id": sids,
+            "repo_id": ["AbstractPhil/lucia-diffusion-train-set"] * 12,
+            "split_name": splits,
+            "shard_path": ["data/a/sh0.parquet"] * 6 + ["data/b/sh0.parquet"] * 6,
+            "row_index": pa.array(list(range(6)) + list(range(6)), type=pa.int32()),
+            "wf_quick": [True] * 12,
+            "wf_medium": [True] * 12,
+            "wf_deep": [True] * 12,
+        }),
+        td_pq,
+    )
+    script_p = _ROOT / "scripts" / "core_v2_factory" / "select_crucible_holdout.py"
+    code = (
+        "import runpy, sys\n"
+        "for mod in ('torch', 'safetensors', 'geofractal', 'diffusers', 'transformers'):\n"
+        "    sys.modules[mod] = None\n"
+        f"sys.argv = [{str(script_p)!r}, '--balancer-v1-dir', {str(b1)!r}, '--triple-depth-parquet', {str(td_pq)!r}, "
+        f"'--out-dir', {str(out_d)!r}, '--val-size', '4', '--shards-per-split', '1']\n"
+        f"runpy.run_path({str(script_p)!r}, run_name='__main__')\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Torch-free selector failed: {res.stderr}"
+    assert (out_d / "crucible_holdout_ids.txt").is_file()
+    assert (out_d / "crucible_shard_roster.json").is_file()
+    assert len((out_d / "crucible_holdout_ids.txt").read_text(encoding="utf-8").splitlines()) == 4
