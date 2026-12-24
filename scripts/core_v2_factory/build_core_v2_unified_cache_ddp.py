@@ -62,6 +62,7 @@ from lucia_flow_exp.chicken_run.corpus import (  # noqa: E402
 )
 from lucia_flow_exp.chicken_run.core_v2_store import (  # noqa: E402
     BUCKET_LIST_BY_STAGE,
+    bucket_index_for_stage,
     build_master_core_v2_index,
 )
 from lucia_flow_exp.chicken_run.reasoning_crucible import (  # noqa: E402
@@ -242,6 +243,13 @@ def run_text_phase_ddp(
         return
 
     t0 = time.monotonic()
+    if device.type == "cuda":
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / 1e9
+        if vram_gb < 44.0:
+            prompt_bs = min(int(prompt_bs), 96)
+            doc_bs = min(int(doc_bs), 64)
+        if rank == 0:
+            print(f"[TEXT-CACHE] VRAM={vram_gb:.1f}GB | prompt_bs={prompt_bs} | doc_bs={doc_bs} | world={world}", flush=True)
     base_id = "Qwen/Qwen3.5-2B"
     lora_id = "AbstractPhil/qwen3.5-2b-think-symbolic-image"
     tok = AutoTokenizer.from_pretrained(base_id)
@@ -504,6 +512,22 @@ def run_vision_phase_ddp(
         return
 
     t0 = time.monotonic()
+    vram_gb = (torch.cuda.get_device_properties(device).total_memory / 1e9) if device.type == "cuda" else 0.0
+    if vram_gb >= 75.0 or device.type != "cuda":
+        bs_256, bs_512, bs_1024, bs_v1024 = 64, 24, 8, 6
+    elif vram_gb >= 44.0:
+        bs_256, bs_512, bs_1024, bs_v1024 = 48, 16, 4, 4
+    else:
+        bs_256, bs_512, bs_1024, bs_v1024 = 32, 12, 2, 2
+    local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", str(max(1, world)))))
+    decode_workers = min(8, max(2, (os.cpu_count() or 16) // local_world))
+    if rank == 0:
+        print(
+            f"[VISION-CACHE] VRAM={vram_gb:.1f}GB | vae_dtype={vae_dtype} | world={world} | "
+            f"bs=(256:{bs_256}, 512:{bs_512}, 1024:{bs_1024}) | decode_workers={decode_workers}",
+            flush=True,
+        )
+
     v_dt = torch.bfloat16 if (str(vae_dtype).lower() == "bf16" and device.type == "cuda") else torch.float32
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=v_dt).to(device).eval().requires_grad_(False)
     if device.type == "cuda":
@@ -513,7 +537,7 @@ def run_vision_phase_ddp(
 
     dl_dir = Path(tempfile.gettempdir()) / f"core_v2_vis_dl_r{rank}"
     dl_dir.mkdir(parents=True, exist_ok=True)
-    decode_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    decode_pool = concurrent.futures.ThreadPoolExecutor(max_workers=decode_workers)
     dl_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
     def _encode_vae_bucket(pils_b: Sequence[Image.Image], bs: int) -> torch.Tensor:
@@ -626,10 +650,29 @@ def run_vision_phase_ddp(
             except OSError:
                 pass
 
+        # Resolve bucket indices defensively from actual decoded image dimensions if metadata width/height <= 0
+        row_b256: List[int] = []
+        row_b512: List[int] = []
+        row_b1024: List[int] = []
+        for li, r in enumerate(rows):
+            iw, ih = raw_pils[li].size
+            b256 = int(r["b256"])
+            b512 = int(r["b512"])
+            b1024 = int(r["b1024"])
+            if b256 < 0:
+                b256 = max(0, bucket_index_for_stage(iw, ih, "256"))
+            if b512 < 0:
+                b512 = max(0, bucket_index_for_stage(iw, ih, "512"))
+            if b1024 < 0 and (int(r.get("width", 0)) <= 0 or int(r.get("height", 0)) <= 0):
+                b1024 = bucket_index_for_stage(iw, ih, "1024")
+            row_b256.append(b256)
+            row_b512.append(b512)
+            row_b1024.append(b1024)
+
         # 1. Shared 512px-grid 3D undertones + 512px latents (every row has a valid 512 bucket!)
         b512_groups: Dict[int, List[int]] = collections.defaultdict(list)
-        for li, r in enumerate(rows):
-            b512_groups[int(r["b512"])].append(li)
+        for li, bi in enumerate(row_b512):
+            b512_groups[bi].append(li)
 
         u0_by_b, u2_by_b, cm0_by_b, cm2_by_b = {}, {}, {}, {}
         lat512_by_b, idx512_by_b = {}, {}
@@ -640,10 +683,10 @@ def run_vision_phase_ddp(
         for bi, loc_idxs in sorted(b512_groups.items()):
             spec = BUCKETS_512[bi]
             pils_b = list(decode_pool.map(lambda li: _fit_resize_rgb(raw_pils[li], spec.width, spec.height), loc_idxs))
-            lat512_by_b[spec.name] = _encode_vae_bucket(pils_b, bs=24)
+            lat512_by_b[spec.name] = _encode_vae_bucket(pils_b, bs=bs_512)
             idx512_by_b[spec.name] = torch.tensor(loc_idxs, dtype=torch.int32)
             u0_b, u2_b, cm0_b, cm2_b, dstd_b = _encode_geo512_bucket(
-                pils_b, spec.lat_h, spec.lat_w, seed_base=seed + sid * 10000 + bi * 2000
+                pils_b, spec.lat_h, spec.lat_w, seed_base=seed + sid * 10000 + bi * 2000, bs=bs_512
             )
             u0_by_b[spec.name] = u0_b
             u2_by_b[spec.name] = u2_b
@@ -669,7 +712,7 @@ def run_vision_phase_ddp(
 
         _atomic_torch_save({
             "shard_id": torch.tensor(sid, dtype=torch.int32),
-            "bucket_ids": torch.tensor([int(r["b512"]) for r in rows], dtype=torch.int16),
+            "bucket_ids": torch.tensor(row_b512, dtype=torch.int16),
             "latents_by_bucket": lat512_by_b,
             "row_indices_by_bucket": idx512_by_b,
         }, vis_dir / f"s{sid:04d}_lat512.pt")
@@ -677,18 +720,18 @@ def run_vision_phase_ddp(
 
         # 2. 256px multi-aspect latents
         b256_groups: Dict[int, List[int]] = collections.defaultdict(list)
-        for li, r in enumerate(rows):
-            b256_groups[int(r["b256"])].append(li)
+        for li, bi in enumerate(row_b256):
+            b256_groups[bi].append(li)
         lat256_by_b, idx256_by_b = {}, {}
         for bi, loc_idxs in sorted(b256_groups.items()):
             spec = BUCKETS_256[bi]
             pils_b = list(decode_pool.map(lambda li: _fit_resize_rgb(raw_pils[li], spec.width, spec.height), loc_idxs))
-            lat256_by_b[spec.name] = _encode_vae_bucket(pils_b, bs=64)
+            lat256_by_b[spec.name] = _encode_vae_bucket(pils_b, bs=bs_256)
             idx256_by_b[spec.name] = torch.tensor(loc_idxs, dtype=torch.int32)
             del pils_b
         _atomic_torch_save({
             "shard_id": torch.tensor(sid, dtype=torch.int32),
-            "bucket_ids": torch.tensor([int(r["b256"]) for r in rows], dtype=torch.int16),
+            "bucket_ids": torch.tensor(row_b256, dtype=torch.int16),
             "latents_by_bucket": lat256_by_b,
             "row_indices_by_bucket": idx256_by_b,
         }, vis_dir / f"s{sid:04d}_lat256.pt")
@@ -696,21 +739,22 @@ def run_vision_phase_ddp(
 
         # 3. 1024px multi-aspect latents (ONLY eligible rows with min_side >= 768!)
         if include_1024:
+            if device.type == "cuda" and vram_gb < 44.0:
+                torch.cuda.empty_cache()
             b1024_groups: Dict[int, List[int]] = collections.defaultdict(list)
-            for li, r in enumerate(rows):
-                bi = int(r["b1024"])
+            for li, bi in enumerate(row_b1024):
                 if bi >= 0:
                     b1024_groups[bi].append(li)
             lat1024_by_b, idx1024_by_b = {}, {}
             for bi, loc_idxs in sorted(b1024_groups.items()):
                 spec = BUCKETS_1024[bi]
                 pils_b = list(decode_pool.map(lambda li: _fit_resize_rgb(raw_pils[li], spec.width, spec.height), loc_idxs))
-                lat1024_by_b[spec.name] = _encode_vae_bucket(pils_b, bs=8)
+                lat1024_by_b[spec.name] = _encode_vae_bucket(pils_b, bs=bs_1024)
                 idx1024_by_b[spec.name] = torch.tensor(loc_idxs, dtype=torch.int32)
                 del pils_b
             _atomic_torch_save({
                 "shard_id": torch.tensor(sid, dtype=torch.int32),
-                "bucket_ids": torch.tensor([int(r["b1024"]) for r in rows], dtype=torch.int16),
+                "bucket_ids": torch.tensor(row_b1024, dtype=torch.int16),
                 "latents_by_bucket": lat1024_by_b,
                 "row_indices_by_bucket": idx1024_by_b,
             }, vis_dir / f"s{sid:04d}_lat1024.pt")
@@ -752,9 +796,9 @@ def run_vision_phase_ddp(
 
         # Compute 512px square 3D once, then resize cleanly for 256px / 1024px val caches!
         pils_512_sq = [_fit_resize_rgb(im, 512, 512) for im in val_pils_clean]
-        u0_512, u2_512, cm0_512, cm2_512, _ = _encode_geo512_bucket(pils_512_sq, 64, 64, seed_base=seed + 999999, bs=16)
+        u0_512, u2_512, cm0_512, cm2_512, _ = _encode_geo512_bucket(pils_512_sq, 64, 64, seed_base=seed + 999999, bs=min(16, bs_512))
 
-        for st_k, res_px, bs_v in (("256", 256, 32), ("512", 512, 16), ("1024", 1024, 6)):
+        for st_k, res_px, bs_v in (("256", 256, min(32, bs_256)), ("512", 512, min(16, bs_512)), ("1024", 1024, bs_v1024)):
             if st_k not in stages_to_build:
                 continue
             out_vp = vis_dir / f"val256_vision_{st_k}.pt"
