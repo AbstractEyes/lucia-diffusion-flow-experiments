@@ -21,6 +21,7 @@ import collections
 import concurrent.futures
 import datetime as dt
 import gc
+import hashlib
 import io
 import json
 import math
@@ -1540,6 +1541,38 @@ def run_pipeline(
         batch_size=minilm_batch_size,
         onnx_file=minilm_onnx_file,
     )
+    # Write cryptographic provenance sidecar binding the embedding NPY to exact ordered IDs & texts
+    prov_path = cache_emb.with_suffix(".provenance.json")
+    if cache_emb.is_file() and (not minilm_meta.get("cached", False) or not prov_path.is_file()):
+        h_file = hashlib.sha256()
+        with cache_emb.open("rb") as _fh:
+            while True:
+                _b = _fh.read(8 * 1024 * 1024)
+                if not _b:
+                    break
+                h_file.update(_b)
+        h_ids = hashlib.sha256()
+        h_txts = hashlib.sha256()
+        for r, txt in zip(rows, embed_texts):
+            h_ids.update(str(r["sample_id"]).encode("utf-8"))
+            h_ids.update(b"\n")
+            tb = str(txt).encode("utf-8")
+            h_txts.update(len(tb).to_bytes(8, "little"))
+            h_txts.update(tb)
+        prov_payload = {
+            "schema_version": 1,
+            "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "producer": "columnar_prompt_load_balancer",
+            "embedding_npy_name": cache_emb.name,
+            "embedding_npy_sha256": h_file.hexdigest(),
+            "shape": [int(emb.shape[0]), int(emb.shape[1])],
+            "dtype": "float16",
+            "n_rows": len(rows),
+            "ordered_sample_ids_sha256": h_ids.hexdigest(),
+            "ordered_embed_texts_sha256": h_txts.hexdigest(),
+            "minilm_meta": minilm_meta,
+        }
+        prov_path.write_text(json.dumps(prov_payload, indent=2), encoding="utf-8")
     del embed_texts
     gc.collect()
 
