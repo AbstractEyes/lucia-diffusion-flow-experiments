@@ -414,3 +414,76 @@ def test_select_crucible_holdout_cli_is_strictly_torch_free(tmp_path: Path):
     assert (out_d / "crucible_holdout_ids.txt").is_file()
     assert (out_d / "crucible_shard_roster.json").is_file()
     assert len((out_d / "crucible_holdout_ids.txt").read_text(encoding="utf-8").splitlines()) == 4
+
+
+def test_cross_arm_paired_contrasts_and_did_fail_closed():
+    """bmo paired outcome gate: R1-R0 and stratified fresh-vs-fresh DiD compute exact paired stats & fail closed on mismatch."""
+    import pytest
+
+    base_meta = {
+        "n_val": 4,
+        "noise_digest_full_sha256": "a" * 64,
+        "sample_ids": ["s0", "s1", "s2", "s3"],
+        "repo_ids": ["repo_a", "repo_a", "repo_b", "repo_b"],
+        "split_names": ["sp_m", "sp_m", "sp_d", "sp_d"],
+        "existing_depths": ["medium", "medium", "deep", "deep"],
+        "pairing_digests": {
+            "3d_off": {"uncond": "d0", "text_only": "d1", "quick": "d2", "medium": "d3", "deep": "d4"},
+            "3d_on": {"uncond": "e0", "text_only": "e1", "quick": "e2", "medium": "e3", "deep": "e4"},
+        },
+    }
+    # R0 has deep-quick = -0.05; R1 has deep-quick = -0.10 -> DiD = -0.05 (favoring R1)
+    r0_mse = {
+        "uncond": [1.0, 1.0, 1.0, 1.0],
+        "text_only": [0.9, 0.9, 0.9, 0.9],
+        "quick": [0.80, 0.80, 0.80, 0.80],
+        "medium": [0.77, 0.77, 0.76, 0.76],
+        "deep": [0.75, 0.75, 0.75, 0.75],
+    }
+    r1_mse = {
+        "uncond": [1.0, 1.0, 1.0, 1.0],
+        "text_only": [0.9, 0.9, 0.9, 0.9],
+        "quick": [0.80, 0.80, 0.80, 0.80],
+        "medium": [0.75, 0.75, 0.73, 0.73],
+        "deep": [0.70, 0.70, 0.70, 0.70],
+    }
+    per_img = {
+        "arm_r0_content": {**base_meta, "has_reasoning_toggle": False, "mse_by_mode": {"3d_off": r0_mse, "3d_on": r0_mse}},
+        "arm_r1_toggle": {**base_meta, "has_reasoning_toggle": True, "mse_by_mode": {"3d_off": r1_mse, "3d_on": r1_mse}},
+    }
+    out = r3.compute_cross_arm_paired_contrasts(per_img)
+    assert out["applicable"] is True
+    assert out["conditional_on_single_training_seed"] is True
+    g0 = out["by_geometry_mode"]["3d_off"]
+    assert abs(g0["direct_arm_a_minus_arm_b"]["deep"]["mean_delta"] - (-0.05)) < 1e-6
+    assert abs(g0["difference_in_differences_all"]["deep_minus_quick_did"]["mean_delta"] - (-0.05)) < 1e-6
+    # Stratified fresh-vs-fresh DiDs:
+    # orig_medium -> deep-quick DiD = -0.05; orig_deep -> medium-quick DiD = (-0.07) - (-0.04) = -0.03
+    strat = g0["stratified_by_repo_and_existing_depth"]
+    assert abs(strat["repo_a::orig_medium"]["fresh_vs_fresh_did"]["mean_delta"] - (-0.05)) < 1e-6
+    assert abs(strat["repo_b::orig_deep"]["fresh_vs_fresh_did"]["mean_delta"] - (-0.03)) < 1e-6
+
+    # Fail-closed on noise_digest mismatch
+    bad = {
+        "arm_r0_content": per_img["arm_r0_content"],
+        "arm_r1_toggle": {**per_img["arm_r1_toggle"], "noise_digest_full_sha256": "b" * 64},
+    }
+    with pytest.raises(ValueError, match="noise_digest mismatch"):
+        r3.compute_cross_arm_paired_contrasts(bad)
+
+
+def test_stage_pinned_init_checkpoint_local_sha256(tmp_path: Path):
+    """bmo init-pinning gate: stage_pinned_init_checkpoint hashes local init snapshot and fails closed if missing."""
+    import pytest
+
+    ckpt = tmp_path / "init.safetensors"
+    ckpt.write_bytes(b"pinned_weights_v1")
+    cache_d = tmp_path / "cache"
+    p_out, prov = r3.stage_pinned_init_checkpoint(str(ckpt), cache_d, resolution=256, rank=0)
+    assert Path(p_out) == ckpt.resolve()
+    assert prov["file_sha256"] == r3._sha256_file_local(ckpt)
+    assert (cache_d / "pinned_init_256px.provenance.json").is_file()
+
+    with pytest.raises(FileNotFoundError):
+        r3.stage_pinned_init_checkpoint(str(tmp_path / "missing.safetensors"), cache_d, resolution=256, rank=0)
+

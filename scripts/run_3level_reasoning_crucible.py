@@ -1018,6 +1018,116 @@ class TripleDepthCrucibleStore:
         }
 
 
+# --------------------------------------------------------------------------- Revision-Pinned Local Init Staging
+
+def _sha256_file_local(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def stage_pinned_init_checkpoint(
+    init_ckpt: str,
+    cache_dir: Path,
+    *,
+    resolution: int,
+    hf_token: str = "",
+    rank: int = 0,
+) -> Tuple[str, Dict[str, Any]]:
+    """Stage ONE revision-pinned local immutable init checkpoint shared by init_baseline, Arm R0, and Arm R1.
+
+    If `init_ckpt` is a `repo_id::subpath` Hub reference, resolves the exact Hub commit SHA once on rank 0,
+    downloads pinned to `revision=commit_sha`, copies atomically into `cache_dir`, and writes a `.provenance.json`
+    sidecar recording Hub repo, commit SHA, filename, and local file SHA-256.
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    prov_path = cache_dir / f"pinned_init_{int(resolution)}px.provenance.json"
+    local_target = cache_dir / f"pinned_init_{int(resolution)}px.safetensors"
+
+    if rank == 0:
+        if "::" not in str(init_ckpt):
+            src_p = Path(str(init_ckpt))
+            if not src_p.is_file():
+                raise FileNotFoundError(f"Local init checkpoint does not exist: {src_p}")
+            file_sha = _sha256_file_local(src_p)
+            prov = {
+                "source": str(init_ckpt),
+                "source_type": "local_file",
+                "repo_id": None,
+                "subpath": None,
+                "hf_commit_sha": None,
+                "local_path": str(src_p.resolve()),
+                "file_sha256": file_sha,
+                "staged_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            prov_path.write_text(json.dumps(prov, indent=2), encoding="utf-8")
+        else:
+            from huggingface_hub import HfApi, hf_hub_download
+
+            repo_id, subpath = str(init_ckpt).split("::", 1)
+            api = HfApi(token=hf_token or None)
+            info = api.model_info(repo_id)
+            commit_sha = str(getattr(info, "sha", "") or "")
+            if not commit_sha:
+                raise RuntimeError(f"Could not resolve Hub commit SHA for init repo {repo_id}")
+
+            reused = False
+            if local_target.is_file() and prov_path.is_file():
+                try:
+                    prev = json.loads(prov_path.read_text(encoding="utf-8"))
+                    if (
+                        prev.get("source") == str(init_ckpt)
+                        and prev.get("hf_commit_sha") == commit_sha
+                        and _sha256_file_local(local_target) == prev.get("file_sha256")
+                    ):
+                        reused = True
+                except Exception:
+                    reused = False
+
+            if not reused:
+                dl_p = Path(
+                    hf_hub_download(
+                        repo_id=repo_id,
+                        filename=subpath,
+                        revision=commit_sha,
+                        token=hf_token or None,
+                    )
+                )
+                tmp_p = local_target.with_suffix(".safetensors.tmp")
+                shutil.copyfile(dl_p, tmp_p)
+                os.replace(tmp_p, local_target)
+                file_sha = _sha256_file_local(local_target)
+                prov = {
+                    "source": str(init_ckpt),
+                    "source_type": "huggingface_hub_pinned",
+                    "repo_id": repo_id,
+                    "subpath": subpath,
+                    "hf_commit_sha": commit_sha,
+                    "local_path": str(local_target.resolve()),
+                    "file_sha256": file_sha,
+                    "staged_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+                prov_path.write_text(json.dumps(prov, indent=2), encoding="utf-8")
+            else:
+                prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            print(
+                f"[INIT-PIN] Staged immutable init {prov['local_path']} | "
+                f"repo={repo_id}@{commit_sha[:12]} | sha256={prov['file_sha256'][:16]}... | reused={reused}",
+                flush=True,
+            )
+
+    if dist.is_initialized():
+        dist.barrier()
+
+    prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    pinned_path = str(prov["local_path"])
+    if not Path(pinned_path).is_file():
+        raise FileNotFoundError(f"Pinned init checkpoint missing after staging: {pinned_path}")
+    return pinned_path, prov
+
+
 # --------------------------------------------------------------------------- Matched-Seed Arm Trainer (Arm R0 vs R1)
 
 def train_3level_arm_ddp(
@@ -1504,6 +1614,7 @@ def evaluate_paired_val_mse_for_model(
     device: torch.device,
     batch_size: int = 32,
     seed: int = 9001,
+    out_per_image: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run strictly paired matched-noise & matched-geometry validation MSE + counterfactual probes CF1–CF5."""
     dit.eval()
@@ -1605,6 +1716,7 @@ def evaluate_paired_val_mse_for_model(
     # Protocol A (matched-geometry 3D=OFF) & Protocol B (matched-geometry 3D=ON) — strictly separated!
     proto_results: Dict[str, Any] = {}
     raw_mse_by_proto: Dict[str, Dict[str, List[float]]] = {}
+    pairing_digests_by_mode: Dict[str, Dict[str, str]] = {}
     for proto_name, g_on in (("matched_geometry_3d_off", False), ("matched_geometry_3d_on", True)):
         plans = build_matched_geometry_eval_plans(geometry_on=g_on)
         g_tag = "3d_on" if g_on else "3d_off"
@@ -1625,6 +1737,10 @@ def evaluate_paired_val_mse_for_model(
                 sample_ids=ex_ids, timesteps=ex_ts, noise_digest=ex_nh, geometry_mode=g_tag
             )
         raw_mse_by_proto[proto_name] = mse_map
+        pairing_digests_by_mode[g_tag] = {
+            k: hashlib.sha256(json.dumps(meta_map[k], sort_keys=True).encode("utf-8")).hexdigest()
+            for k in meta_map
+        }
         proto_results[proto_name] = summarize_monotonic_depth_mse(
             mse_map,
             sample_ids_by_condition=ids_map,
@@ -1698,11 +1814,18 @@ def evaluate_paired_val_mse_for_model(
 
     # Counterfactual CF1: Shuffled depth label on FIXED `deep` doc (causal test of categorical level_emb!)
     cf1: Dict[str, Any] = {"applicable": bool(has_reasoning_toggle)}
+    cf_vectors: Dict[str, List[float]] = {}
     if has_reasoning_toggle:
         m_d3, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=3)
         m_d2, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=2)
         m_d1, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=1)
         m_d0, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep", use_3d=False, reasoning_level=0)
+        cf_vectors.update({
+            "cf1_deep_doc_lvl3": m_d3,
+            "cf1_deep_doc_lvl2": m_d2,
+            "cf1_deep_doc_lvl1": m_d1,
+            "cf1_deep_doc_lvl0": m_d0,
+        })
         cf1.update({
             "mean_mse_fixed_deep_doc_by_level": {
                 "level_3_deep": round(sum(m_d3) / N, 6),
@@ -1718,6 +1841,7 @@ def evaluate_paired_val_mse_for_model(
     m_q = g0_raw["quick"]
     m_dt, _, _, _ = _eval_branch(use_text=True, scene_key="sec_deep_trunc", use_3d=False, reasoning_level=1)
     m_d = g0_raw["deep"]
+    cf_vectors["cf2_truncated_deep"] = m_dt
     cf2 = {
         "mean_mse_native_quick": round(sum(m_q) / N, 6),
         "mean_mse_truncated_deep": round(sum(m_dt) / N, 6),
@@ -1732,6 +1856,8 @@ def evaluate_paired_val_mse_for_model(
     m_opt_mut, _, _, _ = _eval_branch(
         use_text=True, scene_key="sec_deep_no_optics", use_3d=False, reasoning_level=3, facet_scales=muted_optics_scales
     )
+    cf_vectors["cf3_optics_absent_inferred"] = m_opt_abs
+    cf_vectors["cf3_optics_muted"] = m_opt_mut
     cf3 = {
         "mean_mse_optics_observed": round(sum(m_opt_obs) / N, 6),
         "mean_mse_optics_absent_inferred": round(sum(m_opt_abs) / N, 6),
@@ -1772,6 +1898,25 @@ def evaluate_paired_val_mse_for_model(
                 r_detrends.append(float(compute_depth_gauges(p_d[bi], g_d[bi])["r_detrend"]))
     cf5 = {"blind_3d_spine_r_detrend_mean": round(sum(r_detrends) / max(1, len(r_detrends)), 4), "n_checked": len(r_detrends)}
 
+    if out_per_image is not None:
+        out_per_image.clear()
+        out_per_image.update({
+            "n_val": N,
+            "has_reasoning_toggle": bool(has_reasoning_toggle),
+            "noise_digest_full_sha256": noise_digest,
+            "sample_ids": sample_ids,
+            "repo_ids": repo_ids,
+            "split_names": split_names,
+            "existing_depths": existing_depths,
+            "pairing_digests": pairing_digests_by_mode,
+            "mse_by_mode": {
+                "3d_off": raw_mse_by_proto["matched_geometry_3d_off"],
+                "3d_on": raw_mse_by_proto["matched_geometry_3d_on"],
+                "full_uncond": full_u_mses,
+                "counterfactuals_3d_off": cf_vectors,
+            },
+        })
+
     return {
         "n_val": N,
         "noise_digest_full_sha256": noise_digest,
@@ -1786,6 +1931,112 @@ def evaluate_paired_val_mse_for_model(
         "cf3_optics_observed_absent_muted": cf3,
         "cf4_continuous_scene_scale_sweep": cf4_sweep,
         "cf5_blind_3d_spine_zero_regression": cf5,
+    }
+
+
+def compute_cross_arm_paired_contrasts(
+    per_image_by_arm: Mapping[str, Mapping[str, Any]],
+    *,
+    arm_a: str = "arm_r1_toggle",
+    arm_b: str = "arm_r0_content",
+) -> Dict[str, Any]:
+    """Compute zero-extra-forward paired cross-arm contrasts (`arm_a - arm_b`) and difference-in-differences.
+
+    Fails closed if `sample_ids`, `noise_digest_full_sha256`, or matched-geometry `pairing_digests` differ.
+    Negative `mean_delta` means `arm_a` (`arm_r1_toggle`) achieved lower MSE (or stronger depth gain) than `arm_b`.
+    """
+    if arm_a not in per_image_by_arm or arm_b not in per_image_by_arm:
+        return {
+            "applicable": False,
+            "reason": f"Missing arm(s): have={sorted(per_image_by_arm.keys())}, need=({arm_a}, {arm_b})",
+        }
+
+    rec_a = per_image_by_arm[arm_a]
+    rec_b = per_image_by_arm[arm_b]
+    if list(rec_a["sample_ids"]) != list(rec_b["sample_ids"]):
+        raise ValueError(f"Cross-arm sample_ids mismatch between {arm_a} and {arm_b}")
+    if rec_a["noise_digest_full_sha256"] != rec_b["noise_digest_full_sha256"]:
+        raise ValueError(f"Cross-arm noise_digest mismatch between {arm_a} and {arm_b}")
+    for g_mode in ("3d_off", "3d_on"):
+        if rec_a["pairing_digests"].get(g_mode) != rec_b["pairing_digests"].get(g_mode):
+            raise ValueError(f"Cross-arm pairing_digests[{g_mode}] mismatch between {arm_a} and {arm_b}")
+
+    N = len(rec_a["sample_ids"])
+    repo_ids = list(rec_a["repo_ids"])
+    existing_depths = list(rec_a["existing_depths"])
+    conds = ("uncond", "text_only", "quick", "medium", "deep")
+
+    def _did_stats(
+        a_hi: Sequence[float], a_lo: Sequence[float], b_hi: Sequence[float], b_lo: Sequence[float]
+    ) -> Dict[str, Any]:
+        # Per-image depth gain in arm_a vs arm_b: (a_hi - a_lo) - (b_hi - b_lo)
+        # Negative = arm_a gets a LARGER MSE reduction from lo -> hi than arm_b!
+        gain_a = [float(x) - float(y) for x, y in zip(a_hi, a_lo)]
+        gain_b = [float(x) - float(y) for x, y in zip(b_hi, b_lo)]
+        return compute_paired_delta_stats(gain_a, gain_b)
+
+    by_geom: Dict[str, Any] = {}
+    for g_mode in ("3d_off", "3d_on"):
+        ma = rec_a["mse_by_mode"][g_mode]
+        mb = rec_b["mse_by_mode"][g_mode]
+        direct = {k: compute_paired_delta_stats(ma[k], mb[k]) for k in conds}
+        did_all = {
+            "deep_minus_quick_did": _did_stats(ma["deep"], ma["quick"], mb["deep"], mb["quick"]),
+            "medium_minus_quick_did": _did_stats(ma["medium"], ma["quick"], mb["medium"], mb["quick"]),
+            "deep_minus_medium_did": _did_stats(ma["deep"], ma["medium"], mb["deep"], mb["medium"]),
+            "deep_minus_text_did": _did_stats(ma["deep"], ma["text_only"], mb["deep"], mb["text_only"]),
+        }
+        grp_ro: Dict[Tuple[str, str], List[int]] = collections.defaultdict(list)
+        for i in range(N):
+            grp_ro[(repo_ids[i], existing_depths[i])].append(i)
+        strat_did: Dict[str, Any] = {}
+        for (rp_id, ex_d), idxs in sorted(grp_ro.items()):
+            entry: Dict[str, Any] = {
+                "n": len(idxs),
+                "direct_arm_a_minus_arm_b": {
+                    k: compute_paired_delta_stats([ma[k][i] for i in idxs], [mb[k][i] for i in idxs])
+                    for k in ("text_only", "quick", "medium", "deep")
+                },
+                "deep_minus_quick_did": _did_stats(
+                    [ma["deep"][i] for i in idxs], [ma["quick"][i] for i in idxs],
+                    [mb["deep"][i] for i in idxs], [mb["quick"][i] for i in idxs],
+                ),
+                "medium_minus_quick_did": _did_stats(
+                    [ma["medium"][i] for i in idxs], [ma["quick"][i] for i in idxs],
+                    [mb["medium"][i] for i in idxs], [mb["quick"][i] for i in idxs],
+                ),
+            }
+            if ex_d == "medium":
+                entry["fresh_vs_fresh_did"] = {
+                    "contrast": "(deep - quick in R1) - (deep - quick in R0) on orig_medium [both fresh FP8]",
+                    **entry["deep_minus_quick_did"],
+                }
+            elif ex_d == "deep":
+                entry["fresh_vs_fresh_did"] = {
+                    "contrast": "(medium - quick in R1) - (medium - quick in R0) on orig_deep [both fresh FP8]",
+                    **entry["medium_minus_quick_did"],
+                }
+            strat_did[f"{rp_id}::orig_{ex_d}"] = entry
+        by_geom[g_mode] = {
+            "pairing_digests": rec_a["pairing_digests"][g_mode],
+            "direct_arm_a_minus_arm_b": direct,
+            "difference_in_differences_all": did_all,
+            "stratified_by_repo_and_existing_depth": strat_did,
+        }
+
+    return {
+        "applicable": True,
+        "arm_a": arm_a,
+        "arm_b": arm_b,
+        "n_val": N,
+        "noise_digest_full_sha256": rec_a["noise_digest_full_sha256"],
+        "conditional_on_single_training_seed": True,
+        "interpretation_note": (
+            f"Paired per-image contrasts ({arm_a} minus {arm_b}) on identical validation images, timesteps, and noise draws. "
+            "Negative mean_delta favors arm_a (lower MSE or larger depth MSE reduction). "
+            "95% paired CIs reflect holdout-image sampling variance conditional on this single matched training seed."
+        ),
+        "by_geometry_mode": by_geom,
     }
 
 
@@ -1900,6 +2151,7 @@ def evaluate_3level_battery(
         vis_idxs.append(len(vis_idxs))
 
     r1_rows, r2_rows, r3_rows, r4_rows, r5_rows = [], [], [], [], []
+    per_image_by_arm: Dict[str, Dict[str, Any]] = {}
     optics_fid = FACET_TO_ID["optics"]
     muted_optics = torch.ones((5,), device=device, dtype=torch.float32)
     muted_optics[optics_fid] = 0.0
@@ -1913,11 +2165,14 @@ def evaluate_3level_battery(
         td.load_resume_weights(dit, ckpt_path, hf_token=hf_token or None)
         dit.eval()
 
-        # 1. Quantitative paired MSE + CF1–CF5
+        # 1. Quantitative paired MSE + CF1–CF5 (also captures per-image error vectors with ZERO extra forwards)
+        arm_pi: Dict[str, Any] = {}
         q_metrics = evaluate_paired_val_mse_for_model(
             dit, val_data, unc_e, unc_m, has_reasoning_toggle=has_toggle, device=device,
             batch_size=(32 if resolution <= 256 else 12),
+            out_per_image=arm_pi,
         )
+        per_image_by_arm[arm_name] = arm_pi
         metrics["arms"][arm_name] = q_metrics
         g0 = q_metrics["matched_geometry_3d_off"]
         print(
@@ -2015,6 +2270,20 @@ def evaluate_3level_battery(
     del vae
     gc.collect()
 
+    # Save compact per-image paired outcomes table + compute zero-extra-forward cross-arm R1 vs R0 & DiD contrasts!
+    paired_p = out_dir / f"crucible_3level_{resolution}px_paired_outcomes.json"
+    paired_payload = {
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "resolution": int(resolution),
+        "arms": per_image_by_arm,
+    }
+    paired_p.write_text(json.dumps(paired_payload), encoding="utf-8")
+    metrics["paired_outcomes_path"] = str(paired_p)
+    metrics["cross_arm_paired_contrasts"] = compute_cross_arm_paired_contrasts(
+        per_image_by_arm, arm_a="arm_r1_toggle", arm_b="arm_r0_content"
+    )
+    print(f"  [PAIRED] Saved compact per-image paired outcomes -> {paired_p}", flush=True)
+
     sheets = {
         "sheet_R1_4level_toggle": _make_grid(r1_rows, ["Text-Only (off)", "Quick (low)", "Medium (mid)", "Deep (high)", "Deep 4-Corner"], f"R1: 4-Level Reasoning Strength Toggle ({resolution}px)"),
         "sheet_R2_dose_and_strength_sweep": _make_grid(r2_rows, ["0.00", "0.25 / 0.20", "0.50 / 0.40", "0.75 / 0.60", "1.00 / 0.80", "1.25 / 1.00"], f"R2: Continuous scene_scale & reasoning_strength Dial ({resolution}px)"),
@@ -2082,7 +2351,7 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     hf_tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
-    init_ckpt = args.init_ckpt or (DEFAULT_INIT_CKPT_256 if args.resolution == 256 else DEFAULT_INIT_CKPT_512)
+    init_ckpt_spec = args.init_ckpt or (DEFAULT_INIT_CKPT_256 if args.resolution == 256 else DEFAULT_INIT_CKPT_512)
     stage_tag = args.upload_stage_tag or f"crucible_3level_{args.resolution}px"
 
     shards_dir, val_cache_p, mean_32, std_32, sel_meta = build_or_load_3level_cache_ddp(
@@ -2105,9 +2374,19 @@ def main() -> int:
             dist.destroy_process_group()
         return 0
 
+    # Stage ONE revision-pinned immutable local init checkpoint ONCE for init_baseline, R0, and R1!
+    pinned_init_ckpt, pinned_init_prov = stage_pinned_init_checkpoint(
+        init_ckpt_spec,
+        Path(args.cache_dir),
+        resolution=int(args.resolution),
+        hf_token=hf_tok,
+        rank=rank,
+    )
+
     requested_arms = [a.strip() for a in str(args.arms).split(",") if a.strip()]
     arm_ckpts: Dict[str, Tuple[str, bool]] = {}
     arm_train_recs: Dict[str, Any] = {}
+    common_init_fp_verified: Optional[bool] = None
 
     if args.mode in ("all", "train"):
         store = TripleDepthCrucibleStore(shards_dir)
@@ -2117,7 +2396,7 @@ def main() -> int:
                 arm_name=arm_name,
                 use_reasoning_toggle=use_toggle,
                 warmup_freeze_steps=int(args.warmup_freeze_steps),
-                init_ckpt=init_ckpt,
+                init_ckpt=pinned_init_ckpt,
                 hf_token=hf_tok,
                 store=store,
                 out_dir=out_dir,
@@ -2134,6 +2413,23 @@ def main() -> int:
             )
             arm_ckpts[arm_name] = (str(ckpt_p), use_toggle)
             arm_train_recs[arm_name] = rec
+        if rank == 0:
+            fps = {
+                a: str(r.get("common_init_param_sha256", "") or "")
+                for a, r in arm_train_recs.items()
+            }
+            if any(not fp for fp in fps.values()):
+                raise RuntimeError(f"Missing common_init_param_sha256 in arm receipts: {fps}")
+            if len(set(fps.values())) != 1:
+                raise RuntimeError(
+                    f"Fail-closed common init fingerprint mismatch across arms: {fps}"
+                )
+            common_init_fp_verified = True
+            print(
+                f"[INIT-VERIFY] Exact common_init_param_sha256 equality VERIFIED across {list(fps.keys())}: "
+                f"{next(iter(fps.values()))[:16]}...",
+                flush=True,
+            )
     else:
         for arm_name in requested_arms:
             use_toggle = ("toggle" in arm_name) or ("r1" in arm_name)
@@ -2141,7 +2437,7 @@ def main() -> int:
             arm_ckpts[arm_name] = (str(ckpt_p), use_toggle)
 
     if args.mode in ("all", "eval") and rank == 0:
-        eval_specs: List[Tuple[str, str, bool]] = [("init_baseline", init_ckpt, False)]
+        eval_specs: List[Tuple[str, str, bool]] = [("init_baseline", pinned_init_ckpt, False)]
         for arm_name in requested_arms:
             p_str, use_t = arm_ckpts[arm_name]
             eval_specs.append((arm_name, p_str, use_t))
@@ -2160,7 +2456,9 @@ def main() -> int:
         full_out = {
             "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "resolution": int(args.resolution),
-            "init_ckpt": init_ckpt,
+            "init_ckpt": init_ckpt_spec,
+            "pinned_init_provenance": pinned_init_prov,
+            "common_init_fingerprint_verified": common_init_fp_verified,
             "cache_provenance": sel_meta,
             "arms_train": arm_train_recs,
             "eval_battery": eval_metrics,
@@ -2172,7 +2470,7 @@ def main() -> int:
         if args.upload_hf and hf_tok:
             from huggingface_hub import HfApi
             api = HfApi(token=hf_tok)
-            for lp in [m_path] + [Path(sp) for sp in eval_metrics["sheet_paths"].values()]:
+            for lp in [m_path, Path(eval_metrics["paired_outcomes_path"])] + [Path(sp) for sp in eval_metrics["sheet_paths"].values()]:
                 api.upload_file(
                     path_or_fileobj=str(lp),
                     path_in_repo=f"stages/{stage_tag}/{lp.name}",
