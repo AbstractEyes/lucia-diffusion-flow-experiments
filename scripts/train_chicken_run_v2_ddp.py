@@ -1031,7 +1031,7 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
                     datasets=sorted(idx_j["split_train_counts"].keys()),
                     receipt=eval_rec,
                 )
-                upload_hf_automodel(exp_dir, repo_id=args.hf_upload_repo, token=hf_tok)
+                upload_hf_automodel(exp_dir, repo_id=args.hf_upload_repo, token=hf_tok, private=True)
                 print(f"[HF] Exported private AutoModel -> https://huggingface.co/{args.hf_upload_repo}", flush=True)
 
     if dist.is_initialized():
