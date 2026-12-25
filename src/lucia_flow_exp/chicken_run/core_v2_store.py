@@ -508,6 +508,7 @@ class CoreV2WindowedStore:
         modality_mix: ThreeLevelModalityMix = CORE_V2_PRODUCTION_MIX,
         active_3d_prob: float = 0.30,
         async_rotate: bool = True,
+        split_weight_mults: Optional[Mapping[str, float]] = None,
     ) -> None:
         self.cache_root = Path(cache_root)
         self.stage = str(stage)
@@ -519,6 +520,11 @@ class CoreV2WindowedStore:
         self.modality_mix = modality_mix
         self.active_3d_prob = float(active_3d_prob)
         self.async_rotate = bool(async_rotate)
+        self.split_weight_mults: Dict[str, float] = {
+            str(k).strip(): max(0.0, float(v))
+            for k, v in (split_weight_mults or {}).items()
+            if str(k).strip()
+        }
 
         self.index = json.loads((self.cache_root / "cache_index.json").read_text(encoding="utf-8"))
         self.shard_specs: List[Dict[str, Any]] = json.loads(
@@ -645,10 +651,13 @@ class CoreV2WindowedStore:
         seen_sids: set = set()
         for bdl in self._active:
             seen_sids.add(bdl.shard_id)
+            sp_mult = float(self.split_weight_mults.get(bdl.split_name, 1.0))
+            if sp_mult <= 0.0:
+                continue
             for loc_r, (bname, lat_pos) in bdl.lat_row_pos.items():
                 if bdl.holdout[loc_r]:
                     continue
-                w = float(bdl.weights[loc_r])
+                w = float(bdl.weights[loc_r]) * sp_mult
                 if w <= 0.0:
                     continue
                 b_entries[bname].append((bdl, loc_r, lat_pos))
@@ -658,10 +667,11 @@ class CoreV2WindowedStore:
         for bname, donor in self._pinned_donors.items():
             if len(b_entries.get(bname, ())) > 0:
                 continue
+            d_mult = max(1e-6, float(self.split_weight_mults.get(donor.split_name, 1.0)))
             for loc_r, (bn, lat_pos) in donor.lat_row_pos.items():
                 if bn != bname or donor.holdout[loc_r]:
                     continue
-                w = float(donor.weights[loc_r])
+                w = float(donor.weights[loc_r]) * d_mult
                 if w <= 0.0:
                     continue
                 b_entries[bname].append((donor, loc_r, lat_pos))

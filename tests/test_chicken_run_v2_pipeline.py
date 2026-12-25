@@ -387,3 +387,41 @@ def test_stage0_cache_builder_imports_and_helpers():
         for attr in attrs:
             assert hasattr(mod_ref, attr), f"Missing {mod_ref.__name__}.{attr}"
 
+
+def test_polish_split_weight_mults_and_modality_mix(tmp_path: Path):
+    mults = v2.parse_split_weight_mults("wave_c_z_anime_clear=2.2, wave_d_z_text_scenes=2.5")
+    assert mults == {"wave_c_z_anime_clear": 2.2, "wave_d_z_text_scenes": 2.5}
+    assert v2.parse_split_weight_mults("") == {}
+
+    mix = v2.build_v2_modality_mix(p_text_only=0.22, p_scene_only=0.06)
+    assert abs(mix.p_uncond - 0.10) < 1e-6
+    assert abs(mix.p_text_only - 0.22) < 1e-6
+    assert abs(mix.p_scene_only - 0.06) < 1e-6
+    assert abs(mix.p_dual - 0.62) < 1e-6
+
+    cache_dir = _make_synthetic_core_v2_env(tmp_path, n_shards=4, rows_per_shard=8)
+    idx = json.loads((cache_dir / "cache_index.json").read_text(encoding="utf-8"))
+    splits = sorted(idx["split_train_counts"].keys())
+    assert len(splits) >= 2
+    boost_sp = splits[0]
+    store = CoreV2WindowedStore(
+        cache_dir,
+        stage="1024",
+        rank=0,
+        world_size=1,
+        seed=7,
+        window_shards=4,
+        rotate_count=1,
+        modality_mix=mix,
+        active_3d_prob=0.20,
+        async_rotate=False,
+        split_weight_mults={boost_sp: 5.0},
+    )
+    try:
+        assert store.split_weight_mults[boost_sp] == 5.0
+        bname = store.bucket_names[0]
+        mb = store.sample_microbatch_cpu(bname, batch_size=4, rng=random.Random(99))
+        assert mb["x0"].shape[0] == 4
+    finally:
+        store.close()
+

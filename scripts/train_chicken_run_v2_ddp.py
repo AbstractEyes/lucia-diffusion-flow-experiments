@@ -70,10 +70,55 @@ from lucia_flow_exp.chicken_run.core_v2_store import (  # noqa: E402
     CoreV2WindowedStore,
     move_v2_microbatch_to_device,
 )
+from lucia_flow_exp.chicken_run.reasoning_crucible import ThreeLevelModalityMix  # noqa: E402
 from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d  # noqa: E402
 import run_3level_reasoning_crucible as c3  # noqa: E402
 import run_core_imprint3d_stage_ab as ab  # noqa: E402
 import train_chicken_run_apache_ddp as td  # noqa: E402
+
+
+def parse_split_weight_mults(spec: str) -> Dict[str, float]:
+    """Parse comma-separated `split=mult` pairs (e.g. `wave_c_z_anime_clear=2.2,wave_d_z_text_scenes=2.5`)."""
+    out: Dict[str, float] = {}
+    for item in str(spec or "").split(","):
+        s = item.strip()
+        if not s:
+            continue
+        if "=" not in s:
+            raise ValueError(f"Invalid --split-weight-mults entry {s!r}; expected split=mult")
+        k, v = s.split("=", 1)
+        k = k.strip()
+        mv = float(v.strip())
+        if not k or mv < 0.0:
+            raise ValueError(f"Invalid --split-weight-mults pair {s!r}")
+        out[k] = mv
+    return out
+
+
+def build_v2_modality_mix(
+    *,
+    p_text_only: Optional[float] = None,
+    p_scene_only: Optional[float] = None,
+) -> ThreeLevelModalityMix:
+    """Resolve production or polish modality mix while preserving 10% uncond and depth proportions."""
+    if p_text_only is None and p_scene_only is None:
+        return CORE_V2_PRODUCTION_MIX
+    p_u = float(CORE_V2_PRODUCTION_MIX.p_uncond)
+    p_t = float(CORE_V2_PRODUCTION_MIX.p_text_only if p_text_only is None else p_text_only)
+    p_s = float(CORE_V2_PRODUCTION_MIX.p_scene_only if p_scene_only is None else p_scene_only)
+    p_d = round(1.0 - p_u - p_t - p_s, 6)
+    mix = ThreeLevelModalityMix(
+        p_uncond=p_u,
+        p_text_only=p_t,
+        p_scene_only=p_s,
+        p_dual=p_d,
+        p_depth_quick=CORE_V2_PRODUCTION_MIX.p_depth_quick,
+        p_depth_medium=CORE_V2_PRODUCTION_MIX.p_depth_medium,
+        p_depth_deep=CORE_V2_PRODUCTION_MIX.p_depth_deep,
+        p_facet_only=CORE_V2_PRODUCTION_MIX.p_facet_only,
+    )
+    mix.validate()
+    return mix
 
 DEFAULT_V2_HF_REPO = "AbstractPhil/lucia-diffusion-chicken-run-v2"
 
@@ -626,7 +671,12 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
     st_j = json.loads(Path(args.latent_stats_json).read_text(encoding="utf-8"))
     mean_32 = torch.tensor(st_j["mean_32"], dtype=torch.float32)
     std_32 = torch.tensor(st_j["std_32"], dtype=torch.float32)
-    stage_tag = f"stage_{stage}px"
+    stage_tag = str(args.run_tag).strip() if getattr(args, "run_tag", "") else f"stage_{stage}px"
+    split_weight_mults = parse_split_weight_mults(getattr(args, "split_weight_mults", ""))
+    modality_mix = build_v2_modality_mix(
+        p_text_only=getattr(args, "p_text_only", None),
+        p_scene_only=getattr(args, "p_scene_only", None),
+    )
     final_g8 = out_dir / f"chicken_run_v2_{args.arch}_{stage_tag}_phema_g8.safetensors"
     final_g16 = out_dir / f"chicken_run_v2_{args.arch}_{stage_tag}_phema_g16.safetensors"
 
@@ -671,20 +721,23 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
             seed=int(args.seed),
             window_shards=window_shards,
             rotate_count=int(args.rotate_count),
-            modality_mix=CORE_V2_PRODUCTION_MIX,
+            modality_mix=modality_mix,
             active_3d_prob=active_3d_prob,
             async_rotate=True,
+            split_weight_mults=split_weight_mults,
         )
 
         eff_batch = micro_batch * grad_accum * world
         if rank == 0:
             print(
-                f"\n=== CHICKEN-RUN-V2 ({args.arch.upper()} | STAGE {stage}px | {world} GPUs | FRESH AUDITED LINEAGE) ===\n"
+                f"\n=== CHICKEN-RUN-V2 ({args.arch.upper()} | {stage_tag.upper()} | {world} GPUs | FRESH AUDITED LINEAGE) ===\n"
                 f"  hf_repo={args.hf_upload_repo} (private staging) | resume_ckpt={args.resume_ckpt or 'FRESH_RANDOM_INIT'}\n"
                 f"  params={sum(p.numel() for p in all_params):,} | toggle_lr_mult={args.toggle_lr_mult}x | w_3d={w_3d}\n"
                 f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch}\n"
-                f"  steps={steps:,} ({steps * eff_batch:,} views) | lr={lr:.1e} (muon {lr*args.muon_lr_ratio:.1e}) | shift={flow_shift}\n"
+                f"  steps={steps:,} ({steps * eff_batch:,} views) | lr={lr:.1e} (muon {lr*args.muon_lr_ratio:.1e}) | shift={flow_shift} | x0_w={x0_w} grad_w={grad_w}\n"
                 f"  grad_ckpt={grad_ckpt} (every={grad_ckpt_every}) | compile={bool(args.compile)} | patch_mask={patch_mask_ratio:.2f} (end={patch_mask_end_frac:.2f})\n"
+                f"  modality_mix=uncond:{modality_mix.p_uncond:.2f}/text:{modality_mix.p_text_only:.2f}/scene:{modality_mix.p_scene_only:.2f}/dual:{modality_mix.p_dual:.2f}\n"
+                f"  split_weight_mults={split_weight_mults or 'default_v2'}\n"
                 f"  cont_scene_scale_prob={args.continuous_scene_scale_prob:.2f} | window_shards={store.window_shards}/{len(store.all_shard_ids)}\n"
                 f"  buckets_probs={dict(zip(store.bucket_names, [round(x, 4) for x in store.bucket_probs]))}\n"
                 f"  active_window_counts={store.active_bucket_counts()}",
@@ -911,6 +964,7 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
             )
             train_rec = {
                 "codename": "chicken-run-v2",
+                "run_tag": stage_tag,
                 "lineage": "fresh_audited_core_v2_417k_32splits_from_step0",
                 "arch": args.arch,
                 "stage": stage,
@@ -924,12 +978,22 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
                 "lr": float(lr),
                 "muon_lr_ratio": float(args.muon_lr_ratio),
                 "toggle_lr_mult": float(args.toggle_lr_mult),
+                "x0_weight": float(x0_w),
+                "grad_weight": float(grad_w),
+                "grad_ckpt_every": int(grad_ckpt_every),
                 "flow_shift": float(flow_shift),
                 "w_3d": float(w_3d),
                 "active_3d_prob": float(active_3d_prob),
                 "continuous_scene_scale_prob": float(cont_sc_prob),
                 "patch_mask_ratio": float(patch_mask_ratio),
                 "patch_mask_end_frac": float(patch_mask_end_frac),
+                "modality_mix": {
+                    "p_uncond": float(modality_mix.p_uncond),
+                    "p_text_only": float(modality_mix.p_text_only),
+                    "p_scene_only": float(modality_mix.p_scene_only),
+                    "p_dual": float(modality_mix.p_dual),
+                },
+                "split_weight_mults": split_weight_mults,
                 "grad_sync_overlap_hits": overlap_hits,
                 "grad_sync_fallback_hits": fallback_hits,
                 "non_finite_skips": non_finite_skips,
@@ -1064,6 +1128,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--w-3d", type=float, default=None)
     ap.add_argument("--active-3d-prob", type=float, default=None)
     ap.add_argument("--continuous-scene-scale-prob", type=float, default=0.10)
+    ap.add_argument("--p-text-only", type=float, default=None)
+    ap.add_argument("--p-scene-only", type=float, default=None)
+    ap.add_argument("--split-weight-mults", default="")
+    ap.add_argument("--run-tag", default="")
     ap.add_argument("--patch-mask-ratio", type=float, default=None)
     ap.add_argument("--patch-mask-end-frac", type=float, default=None)
     ap.add_argument("--grad-checkpointing", dest="grad_checkpointing", action="store_true", default=None)
