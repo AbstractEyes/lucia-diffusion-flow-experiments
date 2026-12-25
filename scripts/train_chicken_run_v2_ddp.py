@@ -931,7 +931,7 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
                             try:
                                 from huggingface_hub import HfApi
                                 api = HfApi(token=hf_tok)
-                                api.create_repo(args.hf_upload_repo, repo_type="model", private=True, exist_ok=True)
+                                api.create_repo(args.hf_upload_repo, repo_type="model", private=False, exist_ok=True)
                                 api.upload_file(
                                     path_or_fileobj=str(ckpt_mid),
                                     path_in_repo=f"stages/{stage_tag}/{ckpt_mid.name}",
@@ -1047,7 +1047,7 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
         if hf_tok and args.upload_hf:
             from huggingface_hub import HfApi
             api = HfApi(token=hf_tok)
-            api.create_repo(args.hf_upload_repo, repo_type="model", private=True, exist_ok=True)
+            api.create_repo(args.hf_upload_repo, repo_type="model", private=False, exist_ok=True)
             uploads = [
                 out_dir / f"train_receipt_stage_{stage}px.json",
                 out_dir / f"eval_metrics_stage_{stage}px.json",
@@ -1095,8 +1095,8 @@ def run_v2_stage(args: argparse.Namespace, rank: int, world: int, device: torch.
                     datasets=sorted(idx_j["split_train_counts"].keys()),
                     receipt=eval_rec,
                 )
-                upload_hf_automodel(exp_dir, repo_id=args.hf_upload_repo, token=hf_tok, private=True)
-                print(f"[HF] Exported private AutoModel -> https://huggingface.co/{args.hf_upload_repo}", flush=True)
+                upload_hf_automodel(exp_dir, repo_id=args.hf_upload_repo, token=hf_tok, private=False)
+                print(f"[HF] Exported public AutoModel -> https://huggingface.co/{args.hf_upload_repo}", flush=True)
 
     if dist.is_initialized():
         dist.barrier()
