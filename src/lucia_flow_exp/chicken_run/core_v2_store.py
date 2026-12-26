@@ -477,13 +477,47 @@ class _LoadedShardBundle:
                 self.lat_row_pos[int(loc_r)] = (str(bname), int(pos_i))
 
 
+_LIBC_HANDLE: Any = None
+
+
+def _drop_file_page_cache(path: Path) -> None:
+    """Advise the Linux kernel not to retain read-once `.pt` shards in container cgroup page cache."""
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _reclaim_host_memory() -> None:
+    """Run Python GC and glibc malloc_trim(0) so evicted shard buffers & VMAs return to the OS immediately."""
+    global _LIBC_HANDLE
+    import gc
+    gc.collect()
+    try:
+        if _LIBC_HANDLE is None:
+            import ctypes
+            _LIBC_HANDLE = ctypes.CDLL("libc.so.6")
+        _LIBC_HANDLE.malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _load_one_shard_bundle(cache_root: Path, shard_id: int, split_name: str, stage: str) -> _LoadedShardBundle:
     lat_p = cache_root / "vision" / f"s{shard_id:04d}_lat{stage}.pt"
     geo_p = cache_root / "vision" / f"s{shard_id:04d}_geo512.pt"
     txt_p = cache_root / "text_3depth" / f"s{shard_id:04d}.pt"
     lat = torch.load(lat_p, map_location="cpu", weights_only=True)
+    _drop_file_page_cache(lat_p)
     geo = torch.load(geo_p, map_location="cpu", weights_only=True)
+    _drop_file_page_cache(geo_p)
     txt = torch.load(txt_p, map_location="cpu", weights_only=True)
+    _drop_file_page_cache(txt_p)
     return _LoadedShardBundle(shard_id, split_name, lat, geo, txt, stage)
 
 
@@ -589,7 +623,7 @@ class CoreV2WindowedStore:
         self._rebuild_active_tables()
 
         self._io_pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
-            concurrent.futures.ThreadPoolExecutor(max_workers=2) if (self.async_rotate and not self._full_resident) else None
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) if (self.async_rotate and not self._full_resident) else None
         )
         self._pending_futs: List[concurrent.futures.Future] = []
 
@@ -714,12 +748,16 @@ class CoreV2WindowedStore:
             return 0
         loaded = [f.result() for f in self._pending_futs]
         self._pending_futs = []
+        evicted: List[_LoadedShardBundle] = []
         with self._lock:
             for bdl in loaded:
                 if len(self._active) >= self.window_shards:
-                    self._active.popleft()
+                    evicted.append(self._active.popleft())
                 self._active.append(bdl)
             self._rebuild_active_tables()
+        if evicted:
+            evicted.clear()
+            _reclaim_host_memory()
         return len(loaded)
 
     def rotate_sync(self) -> int:
@@ -731,12 +769,16 @@ class CoreV2WindowedStore:
             _load_one_shard_bundle(self.cache_root, sid, self.spec_by_id[sid]["split_name"], self.stage)
             for sid in next_ids
         ]
+        evicted: List[_LoadedShardBundle] = []
         with self._lock:
             for bdl in loaded:
                 if len(self._active) >= self.window_shards:
-                    self._active.popleft()
+                    evicted.append(self._active.popleft())
                 self._active.append(bdl)
             self._rebuild_active_tables()
+        if evicted:
+            evicted.clear()
+            _reclaim_host_memory()
         return len(loaded)
 
     def close(self) -> None:

@@ -391,10 +391,14 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         t0 = time.monotonic()
 
         try:
+            rank_stagger = rank * max(1, rotate_every // max(1, world)) if rotate_every > 0 else 0
+            half_rot = max(1, rotate_every // 2) if rotate_every > 0 else 0
             for step in range(steps):
-                if rotate_every > 0 and step > 0 and (step % rotate_every == 0):
-                    trait_store.start_async_rotation()
-                    replay_store.start_async_rotation()
+                if rotate_every > 0 and step > 0:
+                    if ((step + rank_stagger) % rotate_every) == 0:
+                        trait_store.start_async_rotation()
+                    if ((step + rank_stagger + half_rot) % rotate_every) == 0:
+                        replay_store.start_async_rotation()
                 trait_store.finish_rotation_if_ready(wait=False)
                 replay_store.finish_rotation_if_ready(wait=False)
 
@@ -415,9 +419,9 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                     last_bkt = ("R:" if is_rep else "T:") + bkt_name
 
                     raw_b = (
-                        replay_store.sample_microbatch_cpu(bkt_name, micro_batch, rng_local, pin_memory=use_ac)
+                        replay_store.sample_microbatch_cpu(bkt_name, micro_batch, rng_local, pin_memory=False)
                         if is_rep
-                        else trait_store.sample_microbatch_cpu(bkt_name, micro_batch, rng_local, pin_memory=use_ac)
+                        else trait_store.sample_microbatch_cpu(bkt_name, micro_batch, rng_local, pin_memory=False)
                     )
                     batch = _move_v21_batch_to_device(raw_b, device, replay_teacher_weight=float(args.replay_teacher_weight))
                     x0 = batch["x0"]
@@ -538,11 +542,20 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                     sps = (step + 1) / el
                     vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
                     eta_m = ((steps - (step + 1)) / max(sps, 1e-6)) / 60.0
+                    mem_tag = ""
+                    if step == 0 or ((step + 1) % 200 == 0) or (step + 1) == steps:
+                        try:
+                            cg_p = Path("/sys/fs/cgroup/memory.current")
+                            cg_gib = (int(cg_p.read_text().strip()) / (1024 ** 3)) if cg_p.is_file() else -1.0
+                            n_vma = sum(1 for _ in open("/proc/self/maps", "rb"))
+                            mem_tag = f" | cg={cg_gib:.0f}G vma={n_vma}"
+                        except Exception:
+                            mem_tag = ""
                     print(
                         f"  [v2.1 {run_tag} | st {step+1:4d}/{steps} | {last_bkt:11s}] "
                         f"vel={np.mean(hist_vel[-40:]):.4f} grad={np.mean(hist_grad[-40:]):.4f} "
                         f"anc={np.mean(hist_anc[-40:]):.4f} l3d={np.mean(hist_l3d[-40:]):.4f} | "
-                        f"gn={float(gnorm_t.item()):.2f} lr={lr_mult:.3f} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_m:.1f}m",
+                        f"gn={float(gnorm_t.item()):.2f} lr={lr_mult:.3f} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_m:.1f}m{mem_tag}",
                         flush=True,
                     )
 
@@ -843,10 +856,17 @@ def main() -> int:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     try:
-        return run_v21_masked_finetune(args, rank, world, device)
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        rc = run_v21_masked_finetune(args, rank, world, device)
+    except BaseException:
+        import traceback
+        print(f"[FATAL RANK {rank}] Unhandled exception in v2.1 trainer (failing fast without NCCL deadlock):", file=sys.stderr, flush=True)
+        traceback.print_exc()
+        sys.stderr.flush()
+        sys.stdout.flush()
+        os._exit(1)
+    if dist.is_initialized():
+        dist.destroy_process_group()
+    return rc
 
 
 if __name__ == "__main__":

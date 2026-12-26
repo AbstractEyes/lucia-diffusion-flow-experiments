@@ -33,6 +33,8 @@ import torch
 
 from lucia_flow_exp.chicken_run.core_v2_store import (
     BUCKET_LIST_BY_STAGE,
+    _drop_file_page_cache,
+    _reclaim_host_memory,
     _resize_undertone_and_cm,
 )
 from lucia_flow_exp.chicken_run.corpus import (
@@ -62,9 +64,15 @@ class _LoadedV21Shard:
 
 
 def _load_one_v21_shard(cache_root: Path, shard_id: int, split_name: str) -> _LoadedV21Shard:
-    vis = torch.load(cache_root / "vision_v21" / f"s{shard_id:04d}_lat1024_masks.pt", map_location="cpu", weights_only=True)
-    geo = torch.load(cache_root / "vision_v21" / f"s{shard_id:04d}_geo512.pt", map_location="cpu", weights_only=True)
-    txt = torch.load(cache_root / "text_v21" / f"s{shard_id:04d}.pt", map_location="cpu", weights_only=False)
+    vis_p = cache_root / "vision_v21" / f"s{shard_id:04d}_lat1024_masks.pt"
+    geo_p = cache_root / "vision_v21" / f"s{shard_id:04d}_geo512.pt"
+    txt_p = cache_root / "text_v21" / f"s{shard_id:04d}.pt"
+    vis = torch.load(vis_p, map_location="cpu", weights_only=True)
+    _drop_file_page_cache(vis_p)
+    geo = torch.load(geo_p, map_location="cpu", weights_only=True)
+    _drop_file_page_cache(geo_p)
+    txt = torch.load(txt_p, map_location="cpu", weights_only=False)
+    _drop_file_page_cache(txt_p)
     return _LoadedV21Shard(shard_id, split_name, vis, geo, txt)
 
 
@@ -152,7 +160,7 @@ class V21TraitWindowedStore:
         self._active: collections.deque[_LoadedV21Shard] = collections.deque()
         self._pinned_donors: Dict[str, _LoadedV21Shard] = {}
         self._io_pool: Optional[concurrent.futures.ThreadPoolExecutor] = (
-            concurrent.futures.ThreadPoolExecutor(max_workers=2) if (async_rotate and not self._full_resident) else None
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) if (async_rotate and not self._full_resident) else None
         )
         self._pending_futs: List[concurrent.futures.Future] = []
 
@@ -242,12 +250,16 @@ class V21TraitWindowedStore:
             return 0
         loaded = [f.result() for f in self._pending_futs]
         self._pending_futs = []
+        evicted: List[_LoadedV21Shard] = []
         with self._lock:
             for bdl in loaded:
                 if len(self._active) >= self.window_shards:
-                    self._active.popleft()
+                    evicted.append(self._active.popleft())
                 self._active.append(bdl)
             self._rebuild_active_tables()
+        if evicted:
+            evicted.clear()
+            _reclaim_host_memory()
         return len(loaded)
 
     def close(self) -> None:
