@@ -72,9 +72,10 @@ for _p in (str(_REPO_SRC), str(_SCRIPTS_DIR), str(_CORE_V2_DIR), str(_THIS_DIR))
         sys.path.insert(0, _p)
 
 
-# Target clean surviving quotas per split after adversarial QC (sum = 32,000)
+# Target clean surviving quotas per split after adversarial QC (sum = 42,000)
 V21_SYNTH_TARGET_QUOTAS: Dict[str, int] = {
     "v21_synth_hands_apache": 12000,
+    "v21_synth_fullbody_poses_apache": 10000,
     "v21_synth_race_mst_light_apache": 6000,
     "v21_synth_niche_ocr_apache": 6000,
     "v21_synth_multi_entity_apache": 8000,
@@ -807,6 +808,7 @@ def run_stage_qc(args: argparse.Namespace) -> int:
             qwen_race: List[Tuple[Dict[str, Any], Image.Image, Dict[str, Any]]] = []
             qwen_niche: List[Tuple[Dict[str, Any], Image.Image, str]] = []
             qwen_multi: List[Tuple[Dict[str, Any], Image.Image]] = []
+            qwen_poses: List[Tuple[Dict[str, Any], Image.Image]] = []
 
             for r in rows:
                 sid = str(r["sample_id"])
@@ -841,6 +843,9 @@ def run_stage_qc(args: argparse.Namespace) -> int:
                     mpr["hand_arb"] = hand_arb_info
                     crop, crop_box = _crop_native_hand(im, centers[0] if centers else wrist, best_bb, crop_size=384)
                     qwen_hands.append((r, crop, crop_box, mpr))
+
+                elif sp == "v21_synth_fullbody_poses_apache":
+                    qwen_poses.append((r, im))
 
                 elif sp == "v21_synth_race_mst_light_apache":
                     skin = mpr.get("skin") or {}
@@ -1007,6 +1012,45 @@ def run_stage_qc(args: argparse.Namespace) -> int:
                         kept_rows.append(r)
                     else:
                         rej_counts["multi_vlm_reject"] += 1
+
+            # ---- Qwen3.5-9B Gate 5: Adversarial Full-Body Integer Limb-Count & Pose Gate ----
+            if qwen_poses:
+                p_imgs = [x[1] for x in qwen_poses]
+                p_prompts = [
+                    (
+                        f"Adversarial anatomical limb-topology audit for pose '{x[0]['trie_leaf']}' ({x[0]['domain']} style). "
+                        "Count EVERY visible head, arm, and leg carefully — inspect knees, thighs, elbows, ankles, and feet for extra limbs, "
+                        "merged limbs, twisted joints, or duplicate heads. "
+                        'Return ONLY JSON: {"heads":<int>,"arms":<int>,"legs":<int>,"extra_limb":<0 or 1>,"deformed":<0 or 1>,"pose_ok":<0 or 1>}. '
+                        "Set pose_ok=1 ONLY if the pose clearly matches the requested stance AND anatomy is 100% intact (1 head, <=2 arms, <=2 legs, zero extra/merged limbs)."
+                    )
+                    for x in qwen_poses
+                ]
+                outs = judge.ask_batch_json(p_imgs, p_prompts, batch_size=jb, max_new_tokens=60, max_side=640)
+                full_leg_leaves = {
+                    "crouching", "low_angle_fullbody", "kneeling_tying", "midair_jump",
+                    "running_stride", "contrapposto", "seated_crosslegged", "overhead_reach",
+                    "back_view_ots", "reclining", "anime_dynamic_action",
+                }
+                for (r, _im), jout in zip(qwen_poses, outs):
+                    heads = int(jout.get("heads") or 0)
+                    arms = int(jout.get("arms") or 0)
+                    legs = int(jout.get("legs") or 0)
+                    extra = int(jout.get("extra_limb") or 0) == 1
+                    deformed = int(jout.get("deformed") or 0) == 1
+                    pose_ok = int(jout.get("pose_ok") or 0) == 1
+                    leg_req = (legs == 2) if (str(r["trie_leaf"]) in full_leg_leaves) else (legs <= 2)
+                    if heads == 1 and (1 <= arms <= 2) and leg_req and (not extra) and (not deformed) and pose_ok:
+                        r["qc_pass"] = True
+                        r["mp_hand_bboxes_json"] = "[]"
+                        r["mp_bone_sanity"] = 0.0
+                        r["face_ita_deg"] = float("nan")
+                        r["face_mst"] = -1
+                        r["ocr_read"] = ""
+                        r["qc_json"] = json.dumps({"vlm": jout})
+                        kept_rows.append(r)
+                    else:
+                        rej_counts["pose_limb_reject"] += 1
 
             total_pass += len(kept_rows)
             out_pq = qc_dir / f"qc_{pq_p.name}"

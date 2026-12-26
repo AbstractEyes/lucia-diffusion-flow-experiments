@@ -630,9 +630,141 @@ def build_v21_synth_multi_entity_plan(n_candidates: int = 10000, base_seed: int 
     return out[:n_candidates]
 
 
+def build_v21_synth_fullbody_poses_plan(n_candidates: int = 12500, base_seed: int = 21500) -> List[V21SynthPromptItem]:
+    """12,500 candidates (-> 10,000 strict integer-limb-gated full-body poses across all 13 Phase 0 failure modes)."""
+    rng = random.Random(base_seed)
+    pose_specs: Tuple[Tuple[str, str, str, Tuple[Tuple[int, int], ...]], ...] = (
+        (
+            "crouching", "photo",
+            "Full-body natural daylight candid photograph of a {subj} wearing {outfit} and clean sneakers, crouching low on the balls of both feet {env} inspecting {ground_prop}, crystal-clear coherent knee flexion, exactly two intact arms and two intact legs",
+            ((896, 1152), (1024, 1024)),
+        ),
+        (
+            "low_angle_fullbody", "photo",
+            "Dramatic low-angle worm's-eye full-body daylight photograph looking upward from ground level at a {subj} wearing {outfit} standing confidently on {overlook_loc} against a bright open sky, single clear head, exactly two intact arms and two intact legs",
+            ((768, 1280), (896, 1152)),
+        ),
+        (
+            "kneeling_tying", "photo",
+            "Crisp outdoor full-body sports photograph of a {subj} in athletic sportswear kneeling cleanly down on one knee {track_loc} tying the laces of a running shoe with both hands, unmistakable anatomically coherent bent knee, one back knee, two legs and two arms",
+            ((1024, 1024), (1152, 896)),
+        ),
+        (
+            "midair_jump", "photo",
+            "High-shutter-speed full-body dance and athletics photograph capturing a {subj} wearing fitted activewear suspended cleanly mid-air in an athletic diagonal leap {studio_loc}, arms extended gracefully, exactly two legs and two arms cleanly separated against the background",
+            ((896, 1152), (1024, 1024)),
+        ),
+        (
+            "running_stride", "photo",
+            "Sharp full-body outdoor action photograph of a {subj} wearing athletic running clothes sprinting mid-stride along {track_loc}, natural opposite arm-and-leg swing, clean full body from head to running shoes, exactly two arms and two legs",
+            ((1152, 896), (1024, 1024)),
+        ),
+        (
+            "contrapposto", "photo",
+            "Clean full-body head-to-toe studio and outdoor fashion photograph of a {subj} wearing {outfit} and trousers standing naturally in classic contrapposto with weight shifted onto one straight leg and the opposite knee slightly bent, one hand resting on hip, symmetric natural pelvis, two arms and two legs",
+            ((768, 1280), (896, 1152)),
+        ),
+        (
+            "seated_crosslegged", "photo",
+            "Warm sunlit full-body interior photograph of a {subj} wearing {outfit} sitting comfortably cross-legged on a woven rug {indoor_loc} holding an open hardcover book in their lap, clean coherent crossed legs, two hands, and relaxed posture",
+            ((1024, 1024), (896, 1152)),
+        ),
+        (
+            "arms_crossed", "photo",
+            "Sharp three-quarter portrait photograph of a {subj} wearing {outfit} standing confidently {env} with both arms neatly folded across the chest, distinct left and right elbows and hands tucked naturally without merged sleeves",
+            ((896, 1152), (1024, 1024)),
+        ),
+        (
+            "overhead_reach", "photo",
+            "Natural candid full-body photograph of a {subj} wearing {outfit} standing on tiptoe reaching both arms high overhead to take {high_prop} from an upper wooden shelf {indoor_loc}, clear anatomical shoulders, exactly two raised arms and two standing legs",
+            ((768, 1280), (896, 1152)),
+        ),
+        (
+            "back_view_ots", "photo",
+            "Cinematic full-body back-view over-the-shoulder daylight photograph of a {subj} wearing {outfit} walking away down {path_loc} while turning their head gently back over one shoulder to glance at the camera, natural rear posture, clean ankles and shoes, two arms and two legs",
+            ((768, 1280), (896, 1152)),
+        ),
+        (
+            "birds_eye_topdown", "photo",
+            "Crisp straight-down vertical overhead bird's-eye photograph looking directly down at a {subj} wearing {outfit} working at a wooden counter {counter_act}, clean top-down perspective of head, shoulders, and exactly two arms and two hands",
+            ((1024, 1024), (1152, 896)),
+        ),
+        (
+            "reclining", "photo",
+            "Relaxed sunlit full-body interior photograph of a {subj} wearing {outfit} lounging reclined sideways across a linen sofa propped up on one elbow reading a magazine, coherent torso, hips, and exactly two natural legs extending cleanly to the feet",
+            ((1280, 768), (1152, 896)),
+        ),
+        (
+            "anime_dynamic_action", "anime",
+            "1person, solo, full body, dynamic high-action modern anime illustration of a {subj} in a flowing modern jacket executing a crisp spinning high kick or athletic parkour vault in a sunlit stone courtyard, razor-sharp anime linework, single head, exactly two arms and two legs",
+            ((896, 1152), (1024, 1024)),
+        ),
+    )
+    ground_props = ("ripe red tomatoes on a backyard vine", "a small blooming wildflower patch", "a vintage brass lantern on stone steps", "fresh herbs in a raised cedar planter", "a smooth river pebble beside a wooden bridge")
+    overlook_locs = ("a rocky coastal overlook", "stone plaza steps beside modernist concrete arches", "a sunlit wooden pier railing", "a grassy hillside ridge trail")
+    track_locs = ("on a red athletic running track", "along a sunlit coastal wooden boardwalk", "on a tree-lined park gravel path", "along a quiet sunlit riverfront promenade")
+    studio_locs = ("across a sunlit hardwood dance studio with tall windows", "across a grassy sunlit park lawn", "on a sandy sunlit beach at morning tide", "in an airy bright concrete gymnastics hall")
+    indoor_locs = ("in a cozy sunlit library lined with oak bookshelves", "in a bright Scandinavian living room with tall windows", "inside an artisan ceramic and woodworking studio", "in a sunny plant-filled conservatory")
+    high_props = ("a linen-bound hardcover book", "a woven storage basket", "a ceramic teapot", "a folded wool blanket")
+    path_locs = ("a golden autumn tree-lined park pathway", "a sunlit cobblestone European lane", "a breezy coastal wooden boardwalk", "a quiet cedar forest trail")
+    counter_acts = ("pouring steamed milk into a ceramic latte cup", "chopping fresh herbs on an oak cutting board", "arranging watercolor brushes beside a sketchbook", "kneading artisan sourdough bread on a floured table")
+
+    out: List[V21SynthPromptItem] = []
+    for i in range(n_candidates):
+        leaf, dom, tpl, bkts = pose_specs[i % len(pose_specs)]
+        d_key, _, mst_rng, ita_rng, demo_descs = DEMOGRAPHICS[(i // len(pose_specs)) % len(DEMOGRAPHICS)]
+        subj = rng.choice(demo_descs)
+        outfit = rng.choice(OUTFITS)
+        env = rng.choice(ENVIRONMENTS)
+        l_key, l_desc = rng.choice(LIGHTING_MODES)
+        w, h = rng.choice(bkts)
+
+        if dom == "anime":
+            pool = "z_anime_clear" if ((i // len(pose_specs)) % 2 == 0) else "z_anime_distill8"
+        else:
+            pool = "z_turbo_photo"
+
+        pr = tpl.format(
+            subj=subj,
+            outfit=outfit,
+            env=env,
+            ground_prop=rng.choice(ground_props),
+            overlook_loc=rng.choice(overlook_locs),
+            track_loc=rng.choice(track_locs),
+            studio_loc=rng.choice(studio_locs),
+            indoor_loc=rng.choice(indoor_locs),
+            high_prop=rng.choice(high_props),
+            path_loc=rng.choice(path_locs),
+            counter_act=rng.choice(counter_acts),
+        )
+        if dom == "photo":
+            pr = f"{pr}, {l_desc}, natural camera optics, zero extra limbs."
+        sid = f"v21p_{i:05d}_{leaf[:8]}_{dom}"
+        out.append(V21SynthPromptItem(
+            sample_id=sid,
+            split="v21_synth_fullbody_poses_apache",
+            pool_model=pool,
+            trie_pillar="full_body_limbs",
+            trie_leaf=leaf,
+            domain=dom,
+            width=w,
+            height=h,
+            seed=_det_seed(sid, base_seed),
+            prompt=pr,
+            expected_people=1,
+            demographic_key=d_key,
+            target_mst_range=mst_rng,
+            target_ita_range=ita_rng,
+            lighting_key=l_key,
+            complexity_tier=3,
+        ))
+    return out
+
+
 def build_all_v21_synth_plans(scale: float = 1.0) -> Dict[str, List[V21SynthPromptItem]]:
     return {
         "v21_synth_hands_apache": build_v21_synth_hands_plan(max(24, int(round(15000 * scale)))),
+        "v21_synth_fullbody_poses_apache": build_v21_synth_fullbody_poses_plan(max(24, int(round(12500 * scale)))),
         "v21_synth_race_mst_light_apache": build_v21_synth_race_mst_plan(max(24, int(round(7200 * scale)))),
         "v21_synth_niche_ocr_apache": build_v21_synth_niche_ocr_plan(max(24, int(round(7500 * scale)))),
         "v21_synth_multi_entity_apache": build_v21_synth_multi_entity_plan(max(24, int(round(10000 * scale)))),

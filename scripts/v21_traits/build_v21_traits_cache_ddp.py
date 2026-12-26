@@ -73,12 +73,13 @@ for _p in (str(_REPO_SRC), str(_SCRIPTS_DIR), str(_CORE_V2_DIR), str(_THIS_DIR))
 # Base Phase 0 weakness sampling priority by dataset split (can be overridden dynamically in Phase 2/3!)
 V21_DEFAULT_SPLIT_WEIGHTS: Dict[str, float] = {
     "v21_synth_hands_apache": 2.20,
+    "v21_synth_fullbody_poses_apache": 2.10,
     "v21_synth_multi_entity_apache": 1.65,
     "v21_synth_race_mst_light_apache": 1.45,
     "v21_synth_niche_ocr_apache": 1.35,
-    "v21_owned_apache_wave9_synth": 1.25,
-    "v21_megalith_cc0_traits": 1.00,
-    "v21_pd12m_cc0_traits": 1.05,
+    "v21_owned_apache_wave9_synth": 0.50,
+    "v21_megalith_cc0_traits": 0.0,  # Quarantined after Phase 1A visual audit (~50% watermarks/PIP-frames/empty landscapes)
+    "v21_pd12m_cc0_traits": 1.00,
     "v21_pxhere_cc0_traits": 1.00,
 }
 
@@ -284,6 +285,9 @@ def run_phase_index(args: argparse.Namespace) -> int:
     for ds_dir in sorted(p for p in src_root.iterdir() if p.is_dir() and not p.name.startswith("_")):
         ds_name = ds_dir.name
         if allow_splits and ds_name not in allow_splits:
+            continue
+        if (not allow_splits) and float(V21_DEFAULT_SPLIT_WEIGHTS.get(ds_name, 1.0)) <= 0.0:
+            print(f"[INDEX SKIP] Quarantined / zero-weight split skipped: {ds_name}", flush=True)
             continue
         pqs = sorted(ds_dir.glob("shard_*.parquet"))
         if not pqs:
