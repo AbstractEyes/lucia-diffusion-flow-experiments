@@ -532,6 +532,10 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         if dist.is_initialized():
             dist.barrier()
 
+    # Tear down NCCL BEFORE rank-0 dual eval (~30m) so ranks 1..world-1 exit cleanly with zero barrier timeout risk!
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
     # End-of-run Dual Evaluation Gate on Rank 0: Core v2 256-holdout + Unified v2.1 Trait Battery!
     if args.mode in ("all", "eval") and rank == 0:
         eval_ckpt = Path(args.eval_ckpt) if args.eval_ckpt else final_g8
@@ -547,7 +551,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 flow_shift=float(args.flow_shift),
                 out_dir=out_dir / "eval_core_v2",
                 device=device,
-                seed=int(args.seed),
+                hf_token=hf_tok,
             )
         if not args.skip_trait_eval:
             print(f"\n=== [EVAL 2/2] Unified v2.1 Master Trait Battery (156 imgs + Pass D5 Limb Audit) ===", flush=True)
@@ -562,11 +566,10 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "--cfg-scale", "4.0",
                 "--guidance-mode", "apg",
                 "--flow-shift", str(args.flow_shift),
+                "--include-v21-extended",
             ]
             subprocess.check_call(eval_cmd)
 
-    if dist.is_initialized():
-        dist.barrier()
     return 0
 
 

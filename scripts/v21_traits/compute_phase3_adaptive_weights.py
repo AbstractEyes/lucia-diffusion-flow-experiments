@@ -19,31 +19,53 @@ from pathlib import Path
 from typing import Any, Dict
 
 
+# Map eval_v2_trait_weakness_battery subcategory keys -> exact v21_prompt_factory `trie_leaf` names stored in text_v21!
+EVAL_SUBCAT_TO_TRIE_LEAVES: Dict[str, tuple[str, ...]] = {
+    "foreshortened": ("foreshortened_reach",),
+    "gesture": ("gesture_peace_point_thumb",),
+    "hand_on_face": ("hand_on_face",),
+    "hanging_sides": ("hanging_sides",),
+    "open_palm": ("open_palm",),
+    "power_grasp": ("power_grasp",),
+    "precision_grip": ("precision_grip",),
+    "two_hand": ("two_hand_action",),
+    "birds_eye": ("birds_eye_topdown",),
+    "low_angle": ("low_angle_fullbody",),
+    "human_pet_prop_3entity": ("human_pet_prop_coexistence", "three_entity_rgb_order"),
+    "race_contrast": ("race_contrast_pair",),
+    "ocr_text_short": ("bare_ocr_sign",),
+    "ocr_text_two_word": ("bare_ocr_sign",),
+    "prosthetic_arm": ("bionic_prosthetic",),
+    "wheelchair": ("manual_wheelchair",),
+}
+
+
 def compute_adaptive_weights(
     phase0_report: Dict[str, Any],
     phase2_report: Dict[str, Any],
     *,
     core_v2_delta: float = 0.0,
 ) -> Dict[str, Any]:
-    s0_map: Dict[str, float] = {}
-    s1_map: Dict[str, float] = {}
-
     def _collect_subcats(rep: Dict[str, Any]) -> Dict[str, float]:
         out: Dict[str, float] = {}
         by_sub = rep.get("by_subcategory") or {}
         for k, v in by_sub.items():
-            if isinstance(v, dict):
-                sc = v.get("mean_score") if v.get("mean_score") is not None else v.get("score")
-            else:
-                sc = v
+            sc = v.get("mean_score") if isinstance(v, dict) else v
+            if sc is None and isinstance(v, dict):
+                sc = v.get("score")
             if sc is not None:
                 out[str(k)] = float(sc)
-        # Also collect per-item subcategories if by_subcategory absent
         if not out:
             buckets: Dict[str, list] = {}
-            for it in rep.get("items") or []:
+            rows = rep.get("per_prompt") or rep.get("items") or []
+            for it in rows:
                 sub = str(it.get("subcategory") or "")
-                sc = it.get("final_score") if it.get("final_score") is not None else it.get("score")
+                jv = it.get("judge_verdict") if isinstance(it.get("judge_verdict"), dict) else {}
+                sc = (
+                    jv.get("final_score")
+                    if jv.get("final_score") is not None
+                    else (it.get("final_score") if it.get("final_score") is not None else it.get("score"))
+                )
                 if sub and sc is not None:
                     buckets.setdefault(sub, []).append(float(sc))
             for k, vals in buckets.items():
@@ -55,9 +77,9 @@ def compute_adaptive_weights(
 
     leaf_mults: Dict[str, float] = {}
     diagnostics: Dict[str, Dict[str, Any]] = {}
-    for leaf in sorted(set(s0_map.keys()) | set(s1_map.keys())):
-        s0 = float(s0_map.get(leaf, 0.40))
-        s1 = float(s1_map.get(leaf, s0))
+    for sub in sorted(set(s0_map.keys()) | set(s1_map.keys())):
+        s0 = float(s0_map.get(sub, 0.40))
+        s1 = float(s1_map.get(sub, s0))
         eta = (s1 - s0) / max(0.05, 1.0 - s0)
         if s1 < 0.65:
             rule, mult = ("A_stubborn_boost", 2.10 if eta < 0.35 else 1.65)
@@ -67,14 +89,19 @@ def compute_adaptive_weights(
             rule, mult = ("B_near_gate", 1.00)
         else:
             rule, mult = ("C_saturated_taper", 0.70)
-        leaf_mults[leaf] = round(mult, 3)
-        diagnostics[leaf] = {
+        m_val = round(mult, 3)
+        # Emit BOTH the eval subcategory name AND mapped exact v21_prompt_factory trie_leaf keys!
+        target_leaves = EVAL_SUBCAT_TO_TRIE_LEAVES.get(sub, (sub,))
+        for lf in set((sub,) + target_leaves):
+            leaf_mults[lf] = max(leaf_mults.get(lf, 0.0), m_val) if lf in leaf_mults else m_val
+        diagnostics[sub] = {
+            "mapped_trie_leaves": list(target_leaves),
             "s0": round(s0, 4),
             "s1": round(s1, 4),
             "delta": round(s1 - s0, 4),
             "eta": round(eta, 4),
             "rule": rule,
-            "mult": round(mult, 3),
+            "mult": m_val,
         }
 
     # Rule D: Preservation Guard
