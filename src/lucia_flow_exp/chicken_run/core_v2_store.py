@@ -508,16 +508,133 @@ def _reclaim_host_memory() -> None:
         pass
 
 
-def _load_one_shard_bundle(cache_root: Path, shard_id: int, split_name: str, stage: str) -> _LoadedShardBundle:
+def safe_torch_load_from_fuse(
+    src_path: Path,
+    *,
+    weights_only: bool = True,
+    persist_nvme_subdir: Optional[str] = None,
+    chunk_bytes: int = 4 * 1024 * 1024,
+    max_retries: int = 6,
+) -> Any:
+    """Load a `.pt` file without issuing unchunked concurrent C++ `pread()` calls directly against `/workspace` FUSE.
+
+    When `V21_NVME_CACHE_DIR` is set (or `src_path` lives under `/workspace/`), this helper:
+      1. If `persist_nvme_subdir` is provided and the verified file already exists in local NVMe cache,
+         loads straight from local NVMe with ZERO FUSE traffic and ZERO lock contention.
+      2. Otherwise acquires a cross-rank `fcntl.flock` (`/content/nvme_cache/.fuse_io.lock`) so at most
+         ONE calm sequential 4 MiB reader touches `/workspace` FUSE across all 4 DDP ranks at any instant,
+         copies the file in bounded 4 MiB chunks (with 6x retry + backoff on transient FUSE `ENOMEM`/`EIO`),
+         drops source page cache via `posix_fadvise`, then runs `torch.load` strictly on local NVMe.
+    """
+    import fcntl
+    import time as _time
+
+    src = Path(src_path)
+    nvme_env = os.environ.get("V21_NVME_CACHE_DIR", "").strip()
+    is_ws = str(src).startswith("/workspace/")
+    if not nvme_env and not is_ws:
+        obj = torch.load(src, map_location="cpu", weights_only=weights_only)
+        _drop_file_page_cache(src)
+        return obj
+
+    nvme_root = Path(nvme_env or "/content/nvme_cache")
+    nvme_root.mkdir(parents=True, exist_ok=True)
+    lock_path = nvme_root / ".fuse_io.lock"
+
+    if persist_nvme_subdir:
+        cache_dir = nvme_root / persist_nvme_subdir
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        # Preserve parent/name to avoid collisions across vision/ and text/ subdirs
+        cache_key = f"{src.parent.name}__{src.name}"
+        local_target = cache_dir / cache_key
+    else:
+        tmp_dir = nvme_root / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        local_target = tmp_dir / f"p{os.getpid()}_t{threading.get_ident()}_{src.parent.name}__{src.name}"
+
+    expected_size = src.stat().st_size
+
+    def _copy_chunked_locked(dst: Path, *, is_persistent: bool) -> Path:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, max_retries + 1):
+            cur_chunk = chunk_bytes if attempt <= 2 else max(1024 * 1024, chunk_bytes // 4)
+            tmp_dst = dst.with_suffix(dst.suffix + f".part.{os.getpid()}.{threading.get_ident()}")
+            try:
+                with open(lock_path, "a+") as lf:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                    try:
+                        if is_persistent and dst.is_file() and dst.stat().st_size == expected_size:
+                            return dst
+                        copied = 0
+                        with open(src, "rb", buffering=0) as sf, open(tmp_dst, "wb", buffering=0) as df:
+                            while True:
+                                buf = sf.read(cur_chunk)
+                                if not buf:
+                                    break
+                                df.write(buf)
+                                copied += len(buf)
+                        _drop_file_page_cache(src)
+                        if copied != expected_size:
+                            raise OSError(f"Short read from {src}: got {copied} bytes, expected {expected_size}")
+                        os.replace(tmp_dst, dst)
+                        return dst
+                    finally:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError as exc:
+                last_exc = exc
+                try:
+                    tmp_dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                wait_s = min(45.0, 2.5 * (2 ** (attempt - 1)))
+                print(
+                    f"[FUSE-RETRY] {src} attempt={attempt}/{max_retries} errno={getattr(exc, 'errno', None)} "
+                    f"({exc}) — sleeping {wait_s:.1f}s",
+                    flush=True,
+                )
+                if attempt < max_retries:
+                    _time.sleep(wait_s)
+        raise RuntimeError(f"Failed chunked FUSE copy for {src} after {max_retries} attempts: {last_exc}") from last_exc
+
+    # Fast path for persistent NVMe cache hit (no lock, no FUSE touch)
+    if persist_nvme_subdir and local_target.is_file() and local_target.stat().st_size == expected_size:
+        try:
+            obj = torch.load(local_target, map_location="cpu", weights_only=weights_only)
+            _drop_file_page_cache(local_target)
+            return obj
+        except Exception:
+            try:
+                local_target.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    staged = _copy_chunked_locked(local_target, is_persistent=bool(persist_nvme_subdir))
+    try:
+        obj = torch.load(staged, map_location="cpu", weights_only=weights_only)
+        _drop_file_page_cache(staged)
+        return obj
+    finally:
+        if not persist_nvme_subdir:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _load_one_shard_bundle(
+    cache_root: Path,
+    shard_id: int,
+    split_name: str,
+    stage: str,
+    *,
+    persist_nvme_subdir: Optional[str] = None,
+) -> _LoadedShardBundle:
     lat_p = cache_root / "vision" / f"s{shard_id:04d}_lat{stage}.pt"
     geo_p = cache_root / "vision" / f"s{shard_id:04d}_geo512.pt"
     txt_p = cache_root / "text_3depth" / f"s{shard_id:04d}.pt"
-    lat = torch.load(lat_p, map_location="cpu", weights_only=True)
-    _drop_file_page_cache(lat_p)
-    geo = torch.load(geo_p, map_location="cpu", weights_only=True)
-    _drop_file_page_cache(geo_p)
-    txt = torch.load(txt_p, map_location="cpu", weights_only=True)
-    _drop_file_page_cache(txt_p)
+    lat = safe_torch_load_from_fuse(lat_p, weights_only=True, persist_nvme_subdir=persist_nvme_subdir)
+    geo = safe_torch_load_from_fuse(geo_p, weights_only=True, persist_nvme_subdir=persist_nvme_subdir)
+    txt = safe_torch_load_from_fuse(txt_p, weights_only=True, persist_nvme_subdir=persist_nvme_subdir)
     return _LoadedShardBundle(shard_id, split_name, lat, geo, txt, stage)
 
 
@@ -564,7 +681,11 @@ class CoreV2WindowedStore:
         self.shard_specs: List[Dict[str, Any]] = json.loads(
             (self.cache_root / "shard_specs.json").read_text(encoding="utf-8")
         )
-        u = torch.load(self.cache_root / "text_3depth" / "uncond.pt", map_location="cpu", weights_only=True)
+        u = safe_torch_load_from_fuse(
+            self.cache_root / "text_3depth" / "uncond.pt",
+            weights_only=True,
+            persist_nvme_subdir="shared_meta",
+        )
         self.uncond_emb: torch.Tensor = u["uncond_emb"]
         self.uncond_mask: torch.Tensor = u["uncond_mask"]
 
@@ -603,17 +724,16 @@ class CoreV2WindowedStore:
         self._queue: collections.deque = collections.deque()
         self._refill_queue()
 
-        # Load initial window sequentially (parallelized across 4 I/O threads for fast boot)
+        # Load initial window sequentially via FUSE-safe chunked NVMe staging (zero concurrent FUSE storms!)
         init_ids = [self._pop_next_shard_id() for _ in range(self.window_shards)]
         self._lock = threading.Lock()
         self._active: collections.deque = collections.deque()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            futs = [
-                ex.submit(_load_one_shard_bundle, self.cache_root, sid, self.spec_by_id[sid]["split_name"], self.stage)
-                for sid in init_ids
-            ]
-            for f in futs:
-                self._active.append(f.result())
+        for i_s, sid in enumerate(init_ids):
+            self._active.append(
+                _load_one_shard_bundle(self.cache_root, sid, self.spec_by_id[sid]["split_name"], self.stage)
+            )
+            if self.rank == 0 and ((i_s + 1) % 4 == 0 or (i_s + 1) == len(init_ids)):
+                print(f"  [REPLAY-INIT rank=0] Loaded {i_s + 1}/{len(init_ids)} initial replay shards", flush=True)
 
         # Per-bucket flat index + cumulative weight table over active window
         self._pinned_donors: Dict[str, _LoadedShardBundle] = {}
@@ -645,7 +765,8 @@ class CoreV2WindowedStore:
                 self._pinned_donors[bname] = active_by_id[sid]
             else:
                 self._pinned_donors[bname] = _load_one_shard_bundle(
-                    self.cache_root, sid, best_sp["split_name"], self.stage
+                    self.cache_root, sid, best_sp["split_name"], self.stage,
+                    persist_nvme_subdir="replay_donors",
                 )
 
     def _refill_queue(self) -> None:

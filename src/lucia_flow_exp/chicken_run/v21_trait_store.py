@@ -36,6 +36,7 @@ from lucia_flow_exp.chicken_run.core_v2_store import (
     _drop_file_page_cache,
     _reclaim_host_memory,
     _resize_undertone_and_cm,
+    safe_torch_load_from_fuse,
 )
 from lucia_flow_exp.chicken_run.corpus import (
     ALL_CHICKEN_BUCKETS,
@@ -67,12 +68,10 @@ def _load_one_v21_shard(cache_root: Path, shard_id: int, split_name: str) -> _Lo
     vis_p = cache_root / "vision_v21" / f"s{shard_id:04d}_lat1024_masks.pt"
     geo_p = cache_root / "vision_v21" / f"s{shard_id:04d}_geo512.pt"
     txt_p = cache_root / "text_v21" / f"s{shard_id:04d}.pt"
-    vis = torch.load(vis_p, map_location="cpu", weights_only=True)
-    _drop_file_page_cache(vis_p)
-    geo = torch.load(geo_p, map_location="cpu", weights_only=True)
-    _drop_file_page_cache(geo_p)
-    txt = torch.load(txt_p, map_location="cpu", weights_only=False)
-    _drop_file_page_cache(txt_p)
+    # Persist all 49 core_v2_1_traits shards (~116 GB total) in shared local NVMe across all 4 ranks!
+    vis = safe_torch_load_from_fuse(vis_p, weights_only=True, persist_nvme_subdir="v21_traits")
+    geo = safe_torch_load_from_fuse(geo_p, weights_only=True, persist_nvme_subdir="v21_traits")
+    txt = safe_torch_load_from_fuse(txt_p, weights_only=False, persist_nvme_subdir="v21_traits")
     return _LoadedV21Shard(shard_id, split_name, vis, geo, txt)
 
 
@@ -106,7 +105,7 @@ class V21TraitWindowedStore:
         self.bg_teacher_weight = float(bg_teacher_weight)
         self.roi_power = max(0.5, float(roi_power))
 
-        unc = torch.load(uncond_pt, map_location="cpu", weights_only=True)
+        unc = safe_torch_load_from_fuse(uncond_pt, weights_only=True, persist_nvme_subdir="shared_meta")
         self.uncond_emb: torch.Tensor = unc["uncond_emb"].to(dtype=torch.bfloat16)
         self.uncond_mask: torch.Tensor = unc["uncond_mask"].to(dtype=torch.bool)
 
@@ -165,16 +164,10 @@ class V21TraitWindowedStore:
         self._pending_futs: List[concurrent.futures.Future] = []
 
         init_ids = [self._pop_next_id() for _ in range(self.window_shards)]
-        if len(init_ids) > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(init_ids))) as init_pool:
-                loaded_init = list(init_pool.map(
-                    lambda s: _load_one_v21_shard(self.cache_root, s, self.spec_by_id[s]["split_name"]),
-                    init_ids,
-                ))
-            self._active.extend(loaded_init)
-        else:
-            for sid in init_ids:
-                self._active.append(_load_one_v21_shard(self.cache_root, sid, self.spec_by_id[sid]["split_name"]))
+        for i_s, sid in enumerate(init_ids):
+            self._active.append(_load_one_v21_shard(self.cache_root, sid, self.spec_by_id[sid]["split_name"]))
+            if self.rank == 0 and ((i_s + 1) % 4 == 0 or (i_s + 1) == len(init_ids)):
+                print(f"  [TRAIT-INIT rank=0] Loaded {i_s + 1}/{len(init_ids)} initial trait shards", flush=True)
         # Pin one donor per bucket so every rank can ALWAYS sample any bucket without failure
         for bn in self.bucket_names:
             for bdl in self._active:
