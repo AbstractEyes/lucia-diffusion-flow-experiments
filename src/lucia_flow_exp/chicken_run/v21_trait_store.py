@@ -155,8 +155,16 @@ class V21TraitWindowedStore:
         self._pending_futs: List[concurrent.futures.Future] = []
 
         init_ids = [self._pop_next_id() for _ in range(self.window_shards)]
-        for sid in init_ids:
-            self._active.append(_load_one_v21_shard(self.cache_root, sid, self.spec_by_id[sid]["split_name"]))
+        if len(init_ids) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(init_ids))) as init_pool:
+                loaded_init = list(init_pool.map(
+                    lambda s: _load_one_v21_shard(self.cache_root, s, self.spec_by_id[s]["split_name"]),
+                    init_ids,
+                ))
+            self._active.extend(loaded_init)
+        else:
+            for sid in init_ids:
+                self._active.append(_load_one_v21_shard(self.cache_root, sid, self.spec_by_id[sid]["split_name"]))
         # Pin one donor per bucket so every rank can ALWAYS sample any bucket without failure
         for bn in self.bucket_names:
             for bdl in self._active:
@@ -267,7 +275,7 @@ class V21TraitWindowedStore:
         gh, gw = lat_h // 2, lat_w // 2
 
         lats_list, sw_list, ta_list = [], [], []
-        u_ins, u_gts, cm_ins = [], [], []
+        u_ins, u_gts, cm_ins, cm_l2s = [], [], [], []
         looses, actives, valid_spine = [], [], []
         c_rows, s_rows = [], []
         lvl_ids, facet_only, is_uncond_row = [], [], []
@@ -322,6 +330,7 @@ class V21TraitWindowedStore:
             u_ins.append(u_in_i)
             u_gts.append(u0_i)
             cm_ins.append(cm_in_i)
+            cm_l2s.append(cm2_i)
             looses.append(loose_i)
             actives.append(act_i)
             valid_spine.append(has_valid_3d and (not is_unc))
@@ -398,6 +407,7 @@ class V21TraitWindowedStore:
                     sec_valid[i, :ns] = True
 
         batch = {
+            "spec": spec,
             "bucket_name": use_bn,
             "x0": torch.stack(lats_list, dim=0),
             "spatial_weight": torch.stack(sw_list, dim=0),
@@ -405,6 +415,7 @@ class V21TraitWindowedStore:
             "u_in": torch.stack(u_ins, dim=0),
             "u_gt": torch.stack(u_gts, dim=0),
             "cm_in": torch.stack(cm_ins, dim=0),
+            "cm_l2": torch.stack(cm_l2s, dim=0),
             "loose": torch.tensor(looses, dtype=torch.float32),
             "active": torch.tensor(actives, dtype=torch.float32),
             "valid_3d_spine": torch.tensor(valid_spine, dtype=torch.bool),
