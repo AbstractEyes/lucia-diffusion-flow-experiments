@@ -824,15 +824,21 @@ def run_stage_qc(args: argparse.Namespace) -> int:
                         rej_counts["hand_no_mp_loc"] += 1
                         continue
                     best_bb = None
+                    hand_arb_info: Dict[str, Any] = {}
                     if bboxes:
                         # Pick largest visible hand bbox & verify ResolutionPotentialArbitrator (>= 9 patch tokens)
                         best_bb = max(bboxes, key=lambda b: max(0.0, (b[2] - b[0]) * (b[3] - b[1])))
-                        bw, bh = max(1.0, best_bb[2] - best_bb[0]), max(1.0, best_bb[3] - best_bb[1])
-                        roi_cov = (bw * bh) / float(max(1, im.width * im.height))
-                        dec = arb.assess("hand_anatomy", roi_cov, im.width, im.height)
-                        if not dec.feasible:
+                        dec = arb.arbitrate_roi("hand", best_bb, img_w=im.width, img_h=im.height)
+                        hand_arb_info = {
+                            "area_tokens": dec.area_tokens,
+                            "min_side_px": dec.min_side_px,
+                            "status": dec.status,
+                            "assigned_weight": dec.assigned_weight,
+                        }
+                        if dec.status == "SUB_RESOLUTION":
                             rej_counts["hand_subres_nyquist"] += 1
                             continue
+                    mpr["hand_arb"] = hand_arb_info
                     crop, crop_box = _crop_native_hand(im, centers[0] if centers else wrist, best_bb, crop_size=384)
                     qwen_hands.append((r, crop, crop_box, mpr))
 
@@ -900,7 +906,7 @@ def run_stage_qc(args: argparse.Namespace) -> int:
                         r["face_ita_deg"] = float("nan")
                         r["face_mst"] = -1
                         r["ocr_read"] = ""
-                        r["qc_json"] = json.dumps({"hand_crop_box": crop_box, "vlm": jout})
+                        r["qc_json"] = json.dumps({"hand_crop_box": crop_box, "hand_arb": mpr.get("hand_arb") or {}, "vlm": jout})
                         kept_rows.append(r)
                     else:
                         rej_counts["hand_vlm_reject"] += 1
