@@ -430,7 +430,7 @@ def _detect_gdino_rois(
     return out_all
 
 
-def run_phase_seg_cap(args: argparse.Namespace) -> int:
+def run_phase_seg_cap(args: argparse.Namespace, *, only_substep: Optional[str] = None) -> int:
     import pyarrow as pa
     import pyarrow.parquet as pq
     import torch
@@ -459,8 +459,11 @@ def run_phase_seg_cap(args: argparse.Namespace) -> int:
         shard_specs = shard_specs[: int(args.max_shards)]
 
     my_specs = [sp for sp in shard_specs if (int(sp["shard_id"]) % world) == rank]
-    pending_seg = [sp for sp in my_specs if not (meta_dir / f"s{int(sp['shard_id']):04d}_seg.parquet").is_file()]
-    pending_cap = [sp for sp in my_specs if not (meta_dir / f"s{int(sp['shard_id']):04d}_seg_cap.parquet").is_file()]
+    do_seg = only_substep in (None, "seg")
+    do_tri = only_substep in (None, "triformat")
+    do_luc = only_substep in (None, "lucia3d")
+    pending_seg = [sp for sp in my_specs if not (meta_dir / f"s{int(sp['shard_id']):04d}_seg.parquet").is_file()] if do_seg else []
+    pending_cap = [sp for sp in my_specs if not (meta_dir / f"s{int(sp['shard_id']):04d}_seg_cap.parquet").is_file()] if (do_tri or do_luc) else []
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     mp_python = str(args.mp_python) if Path(args.mp_python).is_file() else sys.executable
@@ -625,11 +628,13 @@ def run_phase_seg_cap(args: argparse.Namespace) -> int:
         return HFLuciaEngine(model_src, batch_size=bs)
 
     # ---------------- Sub-step 2B: Tri-Format Conditioning (`Qwen/Qwen3.5-9B`) ----------------
-    pending_tri = [sp for sp in pending_cap if not (meta_dir / f"s{int(sp['shard_id']):04d}_triformat.parquet").is_file()]
+    pending_tri = [sp for sp in pending_cap if not (meta_dir / f"s{int(sp['shard_id']):04d}_triformat.parquet").is_file()] if do_tri else []
     if pending_tri:
         t_t0 = time.monotonic()
         print(f"[TRIFORMAT r{rank}/{world}] Loading {BASE_MODEL_ID} for {len(pending_tri)} shards...", flush=True)
         eng_base = _build_vlm_engine(BASE_MODEL_ID, int(args.cap_batch_size))
+        if rank == 0:
+            Path("/tmp/vllm_r0_ready_triformat").write_text("ok\n", encoding="utf-8")
         try:
             for si, sp in enumerate(pending_tri):
                 sid_num = int(sp["shard_id"])
@@ -671,7 +676,7 @@ def run_phase_seg_cap(args: argparse.Namespace) -> int:
                     )
                     reqs.append({"image": im, "user_text": user_txt})
 
-                raw_outs, _ = eng_base.generate_requests(reqs, max_new_tokens=240)
+                raw_outs, _ = eng_base.generate_requests(reqs, max_new_tokens=280)
                 tri_rows: List[Dict[str, Any]] = []
                 for mr, raw in zip(seg_rows, raw_outs):
                     obj = _extract_json_obj(raw)
@@ -703,9 +708,11 @@ def run_phase_seg_cap(args: argparse.Namespace) -> int:
             gc.collect()
             torch.cuda.empty_cache()
         print(f"[TRIFORMAT r{rank}] DONE in {(time.monotonic()-t_t0)/60.0:.1f}m!", flush=True)
+    elif do_tri and rank == 0:
+        Path("/tmp/vllm_r0_ready_triformat").write_text("ok\n", encoding="utf-8")
 
     # ---------------- Sub-step 2C: Triple-Depth Lucia 9B v1.2 SceneDocs (`quick` / `medium` / `deep`) ----------------
-    if pending_cap:
+    if do_luc and pending_cap:
         t_l0 = time.monotonic()
         use_merged = Path(args.lucia_merged_dir).is_dir()
         model_src = args.lucia_merged_dir if use_merged else BASE_MODEL_ID
@@ -717,6 +724,8 @@ def run_phase_seg_cap(args: argparse.Namespace) -> int:
             from peft import PeftModel
             print(f"[LUCIA-3DEPTH r{rank}] Merging LoRA adapter {LORA_ADAPTER_ID}...", flush=True)
             eng_lucia.model = PeftModel.from_pretrained(eng_lucia.model, LORA_ADAPTER_ID).merge_and_unload().eval()
+        if rank == 0:
+            Path("/tmp/vllm_r0_ready_lucia3d").write_text("ok\n", encoding="utf-8")
         try:
             for si, sp in enumerate(pending_cap):
                 sid_num = int(sp["shard_id"])
@@ -737,7 +746,7 @@ def run_phase_seg_cap(args: argparse.Namespace) -> int:
                     imgs_512.append(im)
 
                 sd_by_depth: Dict[str, List[str]] = {}
-                for depth_key, max_tok in (("simple", 200), ("medium", 340), ("deep", 560)):
+                for depth_key, max_tok in (("simple", 256), ("medium", 448), ("deep", 768)):
                     reqs_d = []
                     for im, mr, tr in zip(imgs_512, seg_rows, tri_rows):
                         inc_let = bool(mr["ocr_read"] or mr["expected_ocr"])
@@ -779,6 +788,8 @@ def run_phase_seg_cap(args: argparse.Namespace) -> int:
             gc.collect()
             torch.cuda.empty_cache()
         print(f"[LUCIA-3DEPTH r{rank}] DONE in {(time.monotonic()-t_l0)/60.0:.1f}m!", flush=True)
+    elif do_luc and rank == 0:
+        Path("/tmp/vllm_r0_ready_lucia3d").write_text("ok\n", encoding="utf-8")
 
     return 0
 
@@ -949,8 +960,8 @@ def run_phase_text(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- Phase 4: 1024px Latents + Dual-Aligned 64x64 Masks + Geo512
 
 def _render_mask_overlay_audit_sheet(samples: Sequence[Tuple[Image.Image, np.ndarray, np.ndarray, str]], out_path: Path) -> None:
-    """Render 24 diverse [Original | 64x64 Weakness Spatial Weight Heatmap | Entity Cluster Map] triplets!"""
-    picked = list(samples[:16])
+    """Render up to 24 diverse [Original | 64x64 Weakness Spatial Weight Heatmap | Entity Cluster Map] triplets!"""
+    picked = list(samples[:24])
     if not picked:
         return
     cols = 4
@@ -1043,6 +1054,7 @@ def run_phase_vision(args: argparse.Namespace) -> int:
     l2_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 
     audit_samples: List[Tuple[Image.Image, np.ndarray, np.ndarray, str]] = []
+    per_split_audit: collections.Counter = collections.Counter()
     t0 = time.monotonic()
     bs_1024 = int(args.vae_batch_size)
     bs_512 = max(16, bs_1024 * 2)
@@ -1119,9 +1131,11 @@ def run_phase_vision(args: argparse.Namespace) -> int:
                     ta_l.append(torch.from_numpy(dual["teacher_anchor_mask"]).to(torch.float16))
                     ec_l.append(torch.from_numpy(dual["token_cluster_map"]).clamp(0, MAX_CLUSTERS).to(torch.uint8))
                     wu_l.append(torch.from_numpy(dual["weakness_union_mask"].astype(np.uint8)))
-                    if rank == 0 and len(audit_samples) < 16 and (row_i % max(1, n_rows // 3) == 0):
-                        lbl = f"{sp['split_name'][:18]}|{mr['trie_leaf'][:16]}|cov={dual['maskable_fraction']:.2f}"
+                    sp_nm = str(sp["split_name"])
+                    if rank == 0 and len(audit_samples) < 24 and per_split_audit[sp_nm] < 4 and (row_i % max(1, n_rows // 4) == 0):
+                        lbl = f"{sp_nm[:18]}|{mr['trie_leaf'][:16]}|cov={dual['maskable_fraction']:.2f}"
                         audit_samples.append((im_b.copy(), dual["raw_spatial_weight"], dual["token_cluster_map"], lbl))
+                        per_split_audit[sp_nm] += 1
 
                 sw_by_bkt[bname] = torch.stack(sw_l, dim=0)
                 ta_by_bkt[bname] = torch.stack(ta_l, dim=0)
@@ -1200,13 +1214,17 @@ def run_phase_vision(args: argparse.Namespace) -> int:
 
 
 def run_phase_all(args: argparse.Namespace) -> int:
-    """Orchestrate index (r0) -> seg_cap (world GPUs) -> text (world GPUs) -> vision (world GPUs)."""
+    """Orchestrate index (r0) -> process-isolated seg -> triformat -> lucia3d -> text -> vision (world GPUs)."""
     world = int(args.world)
     script_p = str(Path(__file__).resolve())
     run_phase_index(args)
 
-    for ph in ("seg_cap", "text", "vision"):
+    for ph in ("seg", "triformat", "lucia3d", "text", "vision"):
         print(f"\n================ [PHASE 1B: {ph.upper()} | world={world}] ================", flush=True)
+        ready_sentinel = Path(f"/tmp/vllm_r0_ready_{ph}")
+        if ph in ("triformat", "lucia3d") and ready_sentinel.exists():
+            ready_sentinel.unlink()
+
         procs: List[Tuple[int, subprocess.Popen]] = []
         for r in range(world):
             env = os.environ.copy()
@@ -1227,6 +1245,7 @@ def run_phase_all(args: argparse.Namespace) -> int:
                 "--cap-batch-size", str(args.cap_batch_size),
                 "--lucia-batch-size", str(args.lucia_batch_size),
                 "--vlm-backend", str(args.vlm_backend),
+                "--vlm-quant", str(args.vlm_quant),
                 "--text-prompt-bs", str(args.text_prompt_bs),
                 "--text-doc-bs", str(args.text_doc_bs),
                 "--vae-batch-size", str(args.vae_batch_size),
@@ -1236,9 +1255,20 @@ def run_phase_all(args: argparse.Namespace) -> int:
             ]
             if args.splits:
                 cmd += ["--splits", str(args.splits)]
-            if ph == "seg_cap" and r > 0:
-                time.sleep(15)
-            procs.append((r, subprocess.Popen(cmd, env=env)))
+            p = subprocess.Popen(cmd, env=env)
+            procs.append((r, p))
+            if ph in ("triformat", "lucia3d"):
+                if r == 0 and world > 1:
+                    print(f"[PHASE 1B: {ph.upper()}] Waiting for rank 0 FlashInfer/vLLM init before spawning ranks 1..{world-1}...", flush=True)
+                    t_wait = time.monotonic()
+                    while time.monotonic() - t_wait < 240.0:
+                        if ready_sentinel.is_file() or (p.poll() is not None):
+                            break
+                        time.sleep(2)
+                    print(f"[PHASE 1B: {ph.upper()}] Rank 0 ready={ready_sentinel.is_file()} (waited {time.monotonic()-t_wait:.1f}s)", flush=True)
+                elif r > 0:
+                    time.sleep(3)
+
         failed = [(r, p.wait()) for r, p in procs]
         failed = [(r, rc) for r, rc in failed if rc != 0]
         if failed:
@@ -1250,7 +1280,7 @@ def run_phase_all(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mp-seg-manifest", nargs=2, metavar=("IN_JSON", "OUT_JSON"), default=None)
-    ap.add_argument("--phase", choices=("index", "seg_cap", "text", "vision", "all"), default="all")
+    ap.add_argument("--phase", choices=("index", "seg", "triformat", "lucia3d", "seg_cap", "text", "vision", "all"), default="all")
     ap.add_argument("--rank", type=int, default=0)
     ap.add_argument("--world", type=int, default=4)
     ap.add_argument("--src-root", default="/workspace/datasets/core_v2_1_traits")
@@ -1265,6 +1295,7 @@ def main() -> int:
     ap.add_argument("--cap-batch-size", type=int, default=24)
     ap.add_argument("--lucia-batch-size", type=int, default=24)
     ap.add_argument("--vlm-backend", choices=("auto", "vllm", "hf"), default="auto")
+    ap.add_argument("--vlm-quant", choices=("fp8", "none"), default="fp8")
     ap.add_argument("--text-prompt-bs", type=int, default=128)
     ap.add_argument("--text-doc-bs", type=int, default=96)
     ap.add_argument("--vae-batch-size", type=int, default=8)
@@ -1280,14 +1311,17 @@ def main() -> int:
         print(json.dumps({
             "gdino_prompt": GDINO_TEXT_PROMPT,
             "default_split_weights": V21_DEFAULT_SPLIT_WEIGHTS,
-            "phases": ["index", "seg_cap", "text", "vision"],
+            "phases": ["index", "seg", "triformat", "lucia3d", "text", "vision"],
+            "vlm_quant": args.vlm_quant,
         }, indent=2))
         return 0
 
     if args.phase == "index":
         return run_phase_index(args)
+    if args.phase in ("seg", "triformat", "lucia3d"):
+        return run_phase_seg_cap(args, only_substep=args.phase)
     if args.phase == "seg_cap":
-        return run_phase_seg_cap(args)
+        return run_phase_seg_cap(args, only_substep=None)
     if args.phase == "text":
         return run_phase_text(args)
     if args.phase == "vision":
