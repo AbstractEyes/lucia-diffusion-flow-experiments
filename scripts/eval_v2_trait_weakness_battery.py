@@ -66,13 +66,17 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-import torch
+try:
+    import torch
+except ImportError:  # lightweight MediaPipe-only venv worker
+    torch = None  # type: ignore[assignment]
 from PIL import Image, ImageDraw, ImageOps
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -1124,31 +1128,31 @@ def _extract_json_obj(raw: str) -> Dict[str, Any]:
 class Qwen9BStrictJudge:
     """100% Apache-2.0 `Qwen/Qwen3.5-9B` batched OOM-safe strict rubric visual auditor."""
 
-    def __init__(self, model_id: str = "Qwen/Qwen3.5-9B", device: torch.device = torch.device("cuda")) -> None:
+    def __init__(self, model_id: str = "Qwen/Qwen3.5-9B", device: Optional[torch.device] = None) -> None:
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
-        self.device = device
-        self.dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         self.processor = AutoProcessor.from_pretrained(model_id)
         self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.tokenizer.padding_side = "left"
-        self.model = AutoModelForImageTextToText.from_pretrained(model_id, dtype=self.dtype).to(device).eval()
+        self.model = AutoModelForImageTextToText.from_pretrained(model_id, dtype=self.dtype).to(self.device).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
 
-    @torch.no_grad()
     def _gen_chunk(self, texts: List[str], images: List[Image.Image], max_new_tokens: int) -> List[str]:
         try:
-            inputs = self.processor(text=texts, images=images, padding=True, return_tensors="pt").to(self.device)
-            plen = inputs["input_ids"].shape[1]
-            gen = self.model.generate(
-                **inputs,
-                max_new_tokens=int(max_new_tokens),
-                do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id,
-            )
+            with torch.no_grad():
+                inputs = self.processor(text=texts, images=images, padding=True, return_tensors="pt").to(self.device)
+                plen = inputs["input_ids"].shape[1]
+                gen = self.model.generate(
+                    **inputs,
+                    max_new_tokens=int(max_new_tokens),
+                    do_sample=False,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                )
             return self.processor.batch_decode(gen[:, plen:], skip_special_tokens=True)
         except torch.cuda.OutOfMemoryError:
             if len(texts) <= 1:
@@ -1158,7 +1162,6 @@ class Qwen9BStrictJudge:
             print(f"  [JUDGE OOM-SPLIT] {len(texts)} -> {mid} + {len(texts)-mid}", flush=True)
             return self._gen_chunk(texts[:mid], images[:mid], max_new_tokens) + self._gen_chunk(texts[mid:], images[mid:], max_new_tokens)
 
-    @torch.no_grad()
     def ask_batch_json(
         self,
         images: Sequence[Image.Image],
@@ -1517,22 +1520,45 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     # STAGE C: CPU Geometric & Colorimetric Audit (MediaPipe + Pure-Math CIELAB ITA°)
     # -------------------------------------------------------------------------
     t_c = time.monotonic()
-    mp_an = MediaPipeAnatomyAnalyzer()
-    print(f"[PHASE 0 · STEP C] MediaPipe available={mp_an.available} err={mp_an.error!r}", flush=True)
     mp_results: Dict[str, Dict[str, Any]] = {}
+    mp_py = Path(args.mp_python) if args.mp_python else None
+    if mp_py is not None and mp_py.is_file():
+        manifest_in = out_dir / "_mp_manifest_in.json"
+        manifest_out = out_dir / "_mp_manifest_out.json"
+        manifest_rows = [
+            {"id": it["id"], "category": it["category"], "path": str(tiles_dir / f"{it['id']}.png")}
+            for it in all_items
+            if it["category"] in ("hands", "race_skin", "pose")
+        ]
+        manifest_in.write_text(json.dumps(manifest_rows), encoding="utf-8")
+        print(f"[PHASE 0 · STEP C] Running isolated MediaPipe venv worker ({mp_py}) on {len(manifest_rows)} tiles...", flush=True)
+        cmd = [str(mp_py), str(Path(__file__).resolve()), "--mp-worker-manifest", str(manifest_in), "--mp-worker-out", str(manifest_out)]
+        proc_res = subprocess.run(cmd, capture_output=True, text=True)
+        if proc_res.stdout:
+            print(proc_res.stdout.strip(), flush=True)
+        if proc_res.returncode == 0 and manifest_out.is_file():
+            mp_results = json.loads(manifest_out.read_text(encoding="utf-8"))
+        else:
+            print(f"  [WARN] MediaPipe venv worker failed (rc={proc_res.returncode}): {(proc_res.stderr or '')[:240]} -> falling back in-process", flush=True)
+
+    if not mp_results:
+        mp_an = MediaPipeAnatomyAnalyzer()
+        print(f"[PHASE 0 · STEP C] In-process MediaPipe available={mp_an.available} err={mp_an.error!r}", flush=True)
+        for item in all_items:
+            tid = item["id"]
+            im = images_by_id[tid]
+            cat = item["category"]
+            rec: Dict[str, Any] = {}
+            if cat == "hands":
+                rec["mp_hands"] = mp_an.analyze_hands(im)
+            elif cat == "race_skin":
+                rec["cielab"] = mp_an.analyze_face_skin_ita(im)
+            elif cat == "pose":
+                rec["mp_pose"] = mp_an.analyze_pose(im)
+            mp_results[tid] = rec
+        mp_an.close()
     for item in all_items:
-        tid = item["id"]
-        im = images_by_id[tid]
-        cat = item["category"]
-        rec: Dict[str, Any] = {}
-        if cat == "hands":
-            rec["mp_hands"] = mp_an.analyze_hands(im)
-        elif cat == "race_skin":
-            rec["cielab"] = mp_an.analyze_face_skin_ita(im)
-        elif cat == "pose":
-            rec["mp_pose"] = mp_an.analyze_pose(im)
-        mp_results[tid] = rec
-    mp_an.close()
+        mp_results.setdefault(item["id"], {})
     print(f"[PHASE 0 · STEP C DONE] MediaPipe + CIELAB ITA° finished in {time.monotonic()-t_c:.1f}s", flush=True)
 
     # -------------------------------------------------------------------------
@@ -2002,6 +2028,30 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_mp_worker(manifest_in: Path, manifest_out: Path) -> int:
+    rows = json.loads(manifest_in.read_text(encoding="utf-8"))
+    mp_an = MediaPipeAnatomyAnalyzer()
+    print(f"  [MP-WORKER] mediapipe available={mp_an.available} err={mp_an.error!r} rows={len(rows)}", flush=True)
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        tid = str(row["id"])
+        cat = str(row["category"])
+        with Image.open(row["path"]) as im0:
+            im0.load()
+            im = im0.convert("RGB")
+        rec: Dict[str, Any] = {}
+        if cat == "hands":
+            rec["mp_hands"] = mp_an.analyze_hands(im)
+        elif cat == "race_skin":
+            rec["cielab"] = mp_an.analyze_face_skin_ita(im)
+        elif cat == "pose":
+            rec["mp_pose"] = mp_an.analyze_pose(im)
+        out[tid] = rec
+    mp_an.close()
+    manifest_out.write_text(json.dumps(out), encoding="utf-8")
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -2013,6 +2063,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--uncond-pt", default="/workspace/caches/core_v2_unified/text_3depth/uncond.pt")
     ap.add_argument("--out-dir", default="/workspace/runs/chicken_run_v21_phase0_audit")
     ap.add_argument("--judge-model", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--mp-python", default="/content/mp_venv/bin/python")
+    ap.add_argument("--mp-worker-manifest", default="")
+    ap.add_argument("--mp-worker-out", default="")
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--cfg-scale", type=float, default=4.0)
     ap.add_argument("--guidance-mode", default="apg", choices=["apg", "standard"])
@@ -2023,4 +2076,7 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_phase0_audit(parse_args()))
+    _args = parse_args()
+    if _args.mp_worker_manifest:
+        raise SystemExit(run_mp_worker(Path(_args.mp_worker_manifest), Path(_args.mp_worker_out)))
+    raise SystemExit(run_phase0_audit(_args))
