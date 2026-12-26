@@ -251,6 +251,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             split_weight_mults=split_mults,
             leaf_weight_mults=leaf_mults,
             bg_teacher_weight=float(args.bg_teacher_weight),
+            roi_power=float(args.roi_power),
         )
         replay_store = CoreV2WindowedStore(
             Path(args.replay_cache_dir),
@@ -274,7 +275,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         if rank == 0:
             print(
                 f"\n=== CHICKEN-RUN-V2.1 DIRECT REGULARIZED MASKED FINETUNE ({run_tag} | {world} GPUs) ===\n"
-                f"  patch_mask_ratio=0.00 (100% 4,096-token native 1024px) | low_t_frac={args.low_t_frac:.2f} [0.005..{args.low_t_max:.2f}]\n"
+                f"  patch_mask_ratio=0.00 (100% 4,096-token native 1024px) | low_t_frac={args.low_t_frac:.2f} [0.005..{args.low_t_max:.2f}] | roi_power={args.roi_power:.2f}\n"
                 f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch} | steps={steps:,} ({steps*eff_batch:,} views)\n"
                 f"  lr={args.lr:.1e} (muon {args.lr*args.muon_lr_ratio:.1e}) | grad_w={args.grad_weight} | w_3d={args.w_3d}\n"
                 f"  teacher_anchor: bg={args.bg_teacher_weight} replay={args.replay_teacher_weight} | replay_frac={replay_frac:.2f}\n"
@@ -607,6 +608,7 @@ def main() -> int:
     ap.add_argument("--replay-teacher-weight", type=float, default=0.15)
     ap.add_argument("--replay-frac", type=float, default=0.30)
     ap.add_argument("--w-3d", type=float, default=0.03)
+    ap.add_argument("--roi-power", type=float, default=1.0)
     ap.add_argument("--active-3d-prob", type=float, default=0.25)
     ap.add_argument("--continuous-scene-scale-prob", type=float, default=0.10)
     ap.add_argument("--grad-ckpt-every", type=int, default=1)

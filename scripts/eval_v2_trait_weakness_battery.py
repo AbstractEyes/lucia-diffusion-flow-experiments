@@ -1918,7 +1918,7 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             "Look aggressively for ANY AI anatomical horror:\n"
             "  - Extra limbs (3rd arm, 3rd leg, extra limb sprouting from torso/knee/crouch, detached floating hand)\n"
             "  - Extra or merged heads (two-headed person) OR animal head on a human body (e.g. dog-headed human)\n"
-            "  - Missing limbs (one-legged runner/wheelchair user when two legs should be visible)\n"
+            "  - Missing limbs (e.g. a one-legged runner/wheelchair user or missing arm on a visible torso — IMPORTANT: normal camera framing/cropping such as headshots, waist-up portraits, subjects standing behind tables/crates, or top-down close-ups of hands pouring coffee is NOT a missing limb; ONLY set missing_limb_detected=true if an uncropped body clearly lacks a limb that should be visible in frame!)\n"
             "  - Limbs attached to impossible joints (legs growing from armpits, fused Siamese bodies)\n"
             "Return ONLY valid JSON: {\"observed_heads\": int, \"observed_arms\": int, \"observed_legs\": int, "
             "\"extra_limb_detected\": bool, \"missing_limb_detected\": bool, \"head_or_body_horror\": bool, "

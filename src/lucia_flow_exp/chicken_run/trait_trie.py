@@ -212,13 +212,13 @@ class ConditioningRegime:
 # Distributed v2.1 Conditioning Mixture across Tags, Captions, Large Composites & Arm R1 Reasoning Strength
 V21_CONDITIONING_REGIMES: Tuple[ConditioningRegime, ...] = (
     ConditioningRegime("uncond",                  0.10,   1,   4, (0,),       False, False, False, False, 1),
-    ConditioningRegime("short_tags",              0.08,  12,  32, (0,),       True,  False, False, False, 1),
-    ConditioningRegime("plain_caption",           0.12,  24,  58, (0,),       False, True,  False, False, 1),
-    ConditioningRegime("tags_plus_caption",       0.10,  42,  95, (0,),       True,  True,  False, False, 2),
-    ConditioningRegime("large_composite",         0.10,  75, 160, (0,),       True,  True,  True,  False, 3),
+    ConditioningRegime("short_tags",              0.14,  12,  32, (0,),       True,  False, False, False, 1),
+    ConditioningRegime("plain_caption",           0.16,  24,  58, (0,),       False, True,  False, False, 1),
+    ConditioningRegime("tags_plus_caption",       0.12,  42,  95, (0,),       True,  True,  False, False, 2),
+    ConditioningRegime("large_composite",         0.08,  75, 160, (0,),       True,  True,  True,  False, 3),
     ConditioningRegime("scenedoc_only",           0.06,   1,   4, (1, 2, 3),  False, False, False, True,  2),
-    ConditioningRegime("caption_plus_scenedoc",   0.22,  24,  70, (1, 2, 3),  False, True,  False, True,  2),
-    ConditioningRegime("composite_plus_scenedoc", 0.22,  65, 160, (2, 3),     True,  True,  True,  True,  3),
+    ConditioningRegime("caption_plus_scenedoc",   0.18,  24,  70, (1, 2, 3),  False, True,  False, True,  2),
+    ConditioningRegime("composite_plus_scenedoc", 0.16,  65, 160, (2, 3),     True,  True,  True,  True,  3),
 )
 
 

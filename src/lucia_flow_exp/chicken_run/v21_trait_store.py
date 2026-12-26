@@ -86,6 +86,7 @@ class V21TraitWindowedStore:
         split_weight_mults: Optional[Mapping[str, float]] = None,
         leaf_weight_mults: Optional[Mapping[str, float]] = None,
         bg_teacher_weight: float = 0.10,
+        roi_power: float = 1.0,
     ) -> None:
         self.cache_root = Path(cache_root)
         self.rank = int(rank)
@@ -95,6 +96,7 @@ class V21TraitWindowedStore:
         self.split_weight_mults = {str(k): float(v) for k, v in (split_weight_mults or {}).items()}
         self.leaf_weight_mults = {str(k): float(v) for k, v in (leaf_weight_mults or {}).items()}
         self.bg_teacher_weight = float(bg_teacher_weight)
+        self.roi_power = max(0.5, float(roi_power))
 
         unc = torch.load(uncond_pt, map_location="cpu", weights_only=True)
         self.uncond_emb: torch.Tensor = unc["uncond_emb"].to(dtype=torch.bfloat16)
@@ -288,6 +290,9 @@ class V21TraitWindowedStore:
             vis, geo, txt = bdl.vis, bdl.geo, bdl.txt
             lats_list.append(vis["latents_by_bucket"][use_bn][lat_pos].float())
             sw_2d = vis["spatial_weight_by_bucket"][use_bn][lat_pos].float()
+            if abs(self.roi_power - 1.0) > 1e-3:
+                sw_2d = sw_2d.clamp(min=0.05).pow(self.roi_power)
+                sw_2d = sw_2d / sw_2d.mean().clamp(min=1e-4)
             wu_2d = vis["weakness_union_by_bucket"][use_bn][lat_pos].bool()
             ec_2d = vis["entity_cluster_by_bucket"][use_bn][lat_pos].long()
             # Recompute teacher_anchor cleanly from current bg_teacher_weight hyperparameter!
