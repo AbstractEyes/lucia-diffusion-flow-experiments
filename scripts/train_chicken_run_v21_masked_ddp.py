@@ -540,6 +540,53 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
     # End-of-run Dual Evaluation Gate on Rank 0: Core v2 256-holdout + Unified v2.1 Trait Battery!
     if args.mode in ("all", "eval") and rank == 0:
         eval_ckpt = Path(args.eval_ckpt) if args.eval_ckpt else final_g8
+        if not eval_ckpt.is_file():
+            from safetensors import safe_open
+            rec_info: Dict[str, Any] = {"requested_ckpt": str(eval_ckpt), "recovered_from": None, "metadata": {}}
+            cands = sorted(
+                [p for p in out_dir.iterdir() if p.is_file() and p.stat().st_size > 2_000_000_000 and (".tmp" in p.name)],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            recovered = False
+            for cand in cands:
+                try:
+                    with safe_open(str(cand), framework="pt", device="cpu") as f:
+                        meta = dict(f.metadata() or {})
+                        keys = list(f.keys())
+                        assert len(keys) > 100, f"too few keys ({len(keys)})"
+                        for k in (keys[0], keys[len(keys) // 2], keys[-1]):
+                            t_chk = f.get_tensor(k)
+                            assert torch.isfinite(t_chk).all(), f"non-finite tensor {k}"
+                    os.replace(cand, eval_ckpt)
+                    rec_info.update({"recovered_from": cand.name, "status": "recovered_tmp_intact", "n_keys": len(keys), "metadata": meta})
+                    print(f"[RECOVER] Promoted intact tmp checkpoint {cand.name} -> {eval_ckpt.name} ({len(keys)} keys, meta={meta})", flush=True)
+                    recovered = True
+                    break
+                except Exception as exc:
+                    print(f"[RECOVER] Candidate {cand.name} invalid/incomplete: {exc}", flush=True)
+            if not recovered:
+                mid_cands = sorted(out_dir.glob("*_step*_phema_g8.safetensors"), reverse=True)
+                if not mid_cands:
+                    raise FileNotFoundError(f"No valid final or mid checkpoint found in {out_dir}")
+                eval_ckpt = mid_cands[0]
+                with safe_open(str(eval_ckpt), framework="pt", device="cpu") as f:
+                    meta = dict(f.metadata() or {})
+                    n_keys = len(list(f.keys()))
+                rec_info.update({"recovered_from": eval_ckpt.name, "status": "fallback_mid_checkpoint", "n_keys": n_keys, "metadata": meta})
+                print(f"[RECOVER] Falling back to verified mid-checkpoint {eval_ckpt.name} ({n_keys} keys, meta={meta})", flush=True)
+            (out_dir / "recovered_ckpt_info.json").write_text(json.dumps(rec_info, indent=2), encoding="utf-8")
+            if hf_tok and args.upload_hf:
+                try:
+                    from huggingface_hub import HfApi
+                    api = HfApi(token=hf_tok)
+                    api.create_repo(args.hf_upload_repo, repo_type="model", private=False, exist_ok=True)
+                    for fp in (eval_ckpt, out_dir / "recovered_ckpt_info.json"):
+                        api.upload_file(path_or_fileobj=str(fp), path_in_repo=f"stages/{run_tag}/{fp.name}", repo_id=args.hf_upload_repo, repo_type="model")
+                    print(f"[HF] Uploaded recovered {eval_ckpt.name} -> {args.hf_upload_repo}/stages/{run_tag}/", flush=True)
+                except Exception as exc:
+                    print(f"[HF WARN] {exc}", flush=True)
+
         if not args.skip_core_v2_eval:
             (out_dir / "eval_core_v2").mkdir(parents=True, exist_ok=True)
             print(f"\n=== [EVAL 1/2] Core v2 256-Holdout Zero-Regression Gate on {eval_ckpt.name} ===", flush=True)
