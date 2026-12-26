@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Phase 2 & Phase 3 Direct Regularized Masked Finetune DDP Trainer for `chicken-run-v2.1` (1024px Native).
+
+Upgrades `AbstractPowered/lucia-diffusion-chicken-run-v2-1024-polished` in place via direct
+regularized masked velocity finetuning (NO edit-model A->B detour needed!) with 5 key upgrades:
+  1. Strictly `patch_mask_ratio = 0.0` (100% full 4,096-token native 1024px visibility on EVERY step!)
+     so global 2-arm/2-leg pose topology, hands, and left/right multi-entity boundaries are always seen whole.
+  2. 50/50 Dual-Regime Low-`t` Sampling:
+     - 50% `t ~ Uniform(0.005, 0.45)` (where fingers, irises, scars, vitiligo edges & OCR strokes form!)
+     - 50% shifted `logit_normal(flow_shift=3.0)` (preserving global composition, pose & lighting!)
+  3. Dual-Aligned 4,096-Token Masked Loss (`compute_v21_masked_flow_loss`):
+     - `w_t = 1.0` spatial-weighted velocity MSE (`spatial_weight` mean-normalized to `1.0` from
+       `ResolutionPotentialArbitrator`: `M_hand=4.0x`, `M_niche_ocr=3.0x`, `M_limbs_body=2.5x`,
+       `M_face_skin=2.5x`, `M_contact_halo=2.5x`)
+     - `(1 - t)^2`-weighted 2D spatial-gradient sharpness loss inside high-detail regions
+     - Frozen-Teacher Preservation Anchor (`v2-1024-polished` `pHEMA g=8` in BF16, 1.41 GB VRAM!):
+         * `0.0` inside weakness union on augmented rows (100% free to overwrite melted hands & extra limbs!)
+         * `lambda_bg = 0.10` outside weakness union on augmented rows
+         * `lambda_replay = 0.15` full-frame on the 30% Core v2 Preservation Replay stream!
+  4. `SceneBlobBridge` Per-Entity Routing:
+     - Feeds segmented `entity_cluster_map` (`1..8` left-to-right instances) into `imprint3d_token_cluster_map`
+       on multi-entity rows + keeps blind 3D spine loss (`w_3d = 0.03`).
+  5. Distributed Conditioning Mixture (`V21_CONDITIONING_REGIMES` x `Arm R1`) + Dynamic Phase 3 Leaf Reweighting
+     (`--leaf-weight-json`) + Public Single-Hub Logging (`AbstractPhil/lucia-diffusion-chicken-run-v2/stages/<run_tag>/`)!
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as dt
+import gc
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+if str(_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "scripts"))
+
+from geofractal.model.unified_flow_dit import (  # noqa: E402
+    PostHocEMA,
+    compute_subpredictor_3d_loss,
+)
+from lucia_flow_exp.chicken_run.core_v2_store import (  # noqa: E402
+    CORE_V2_PRODUCTION_MIX,
+    CoreV2WindowedStore,
+    move_v2_microbatch_to_device,
+)
+from lucia_flow_exp.chicken_run.v21_trait_store import V21TraitWindowedStore  # noqa: E402
+from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d, _unpatchify_4d  # noqa: E402
+import run_core_imprint3d_stage_ab as ab  # noqa: E402
+import train_chicken_run_apache_ddp as td  # noqa: E402
+import train_chicken_run_v2_ddp as v2t  # noqa: E402
+
+
+# --------------------------------------------------------------------------- Dual-Aligned Regularized Masked Flow Loss
+
+def compute_v21_masked_flow_loss(
+    v_pred_tok: torch.Tensor,
+    v_tgt_tok: torch.Tensor,
+    t: torch.Tensor,
+    gh: int,
+    gw: int,
+    *,
+    spatial_weight: torch.Tensor,
+    v_teacher_tok: Optional[torch.Tensor] = None,
+    teacher_anchor_mask: Optional[torch.Tensor] = None,
+    channels: int = 32,
+    patch_size: int = 2,
+    grad_weight: float = 0.25,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Strict fp32 v2.1 masked velocity + (1-t)^2 spatial-gradient sharpness + frozen-teacher preservation anchor."""
+    vp = v_pred_tok.float()
+    vt = v_tgt_tok.float()
+    sw = spatial_weight.float()  # [B, gh*gw, 1], mean-normalized to 1.0
+
+    # 1) Velocity MSE with uniform w_t = 1.0 (no t^2 upweight drowning low-t fingers!)
+    l_vel = ((vp - vt).pow(2) * sw).mean()
+
+    # 2) (1 - t)^2 weighted 2D spatial-gradient sharpness (crystallizes fingers, irises, scars, OCR strokes at low t!)
+    if grad_weight > 0.0 and int(vp.shape[1]) == int(gh * gw):
+        vp_4d = _unpatchify_4d(vp, gh, gw, channels=channels, patch_size=patch_size)
+        vt_4d = _unpatchify_4d(vt, gh, gw, channels=channels, patch_size=patch_size)
+        # Upsample patch spatial weight [B, 1, gh, gw] -> [B, 1, gh*p, gw*p]
+        sw_lat = (
+            sw.transpose(1, 2)
+            .reshape(vp.shape[0], 1, gh, gw)
+            .repeat_interleave(patch_size, dim=2)
+            .repeat_interleave(patch_size, dim=3)
+        )
+        low_t_w = (1.0 - t.float().clamp(0.0, 1.0)).pow(2)[:, None, None, None]
+        w_grad = sw_lat * low_t_w
+        dx = ((vp_4d[:, :, :, 1:] - vp_4d[:, :, :, :-1]) - (vt_4d[:, :, :, 1:] - vt_4d[:, :, :, :-1])).pow(2)
+        dy = ((vp_4d[:, :, 1:, :] - vp_4d[:, :, :-1, :]) - (vt_4d[:, :, 1:, :] - vt_4d[:, :, :-1, :])).pow(2)
+        l_grad = 0.5 * ((dx * w_grad[:, :, :, 1:]).mean() + (dy * w_grad[:, :, 1:, :]).mean())
+    else:
+        l_grad = l_vel.new_zeros(())
+
+    # 3) Frozen-Teacher Preservation Anchor (0.0 inside weakness union, lambda_bg outside, lambda_replay on Core v2 replay!)
+    if v_teacher_tok is not None and teacher_anchor_mask is not None:
+        tm = teacher_anchor_mask.float()
+        if bool((tm > 0.0).any().item()):
+            l_anchor = ((vp - v_teacher_tok.float()).pow(2) * tm).mean()
+        else:
+            l_anchor = l_vel.new_zeros(())
+    else:
+        l_anchor = l_vel.new_zeros(())
+
+    total = l_vel + float(grad_weight) * l_grad + l_anchor
+    return total, l_vel, l_grad, l_anchor
+
+
+def sample_dual_regime_timesteps(
+    batch_size: int,
+    *,
+    flow_shift: float,
+    low_t_frac: float,
+    low_t_min: float,
+    low_t_max: float,
+    generator: torch.Generator,
+    device: torch.device,
+) -> torch.Tensor:
+    """50/50 Dual-Regime Low-t sampling: half Uniform(low_t_min, low_t_max) + half shifted logit-normal."""
+    n_low = int(round(batch_size * float(low_t_frac)))
+    n_low = max(0, min(batch_size, n_low))
+    n_std = batch_size - n_low
+    parts: List[torch.Tensor] = []
+    if n_low > 0:
+        t_low = torch.rand((n_low,), generator=generator, device=device, dtype=torch.float32)
+        t_low = float(low_t_min) + (float(low_t_max) - float(low_t_min)) * t_low
+        parts.append(t_low)
+    if n_std > 0:
+        u_t = torch.sigmoid(torch.randn((n_std,), generator=generator, device=device, dtype=torch.float32)).clamp(0.015, 0.985)
+        t_std = (float(flow_shift) * u_t) / (1.0 + (float(flow_shift) - 1.0) * u_t)
+        parts.append(t_std)
+    t_all = torch.cat(parts, dim=0)
+    if n_low > 0 and n_std > 0:
+        perm = torch.randperm(batch_size, generator=generator, device=device)
+        t_all = t_all[perm]
+    return t_all
+
+
+def _move_v21_batch_to_device(batch: Dict[str, Any], device: torch.device, *, replay_teacher_weight: float) -> Dict[str, Any]:
+    out = move_v2_microbatch_to_device(batch, device)
+    x0 = out["x0"]
+    B, _, lat_h, lat_w = x0.shape
+    gh, gw = lat_h // 2, lat_w // 2
+    if "spatial_weight" in batch:
+        out["spatial_weight"] = batch["spatial_weight"].to(device, non_blocking=True)
+        out["teacher_anchor_mask"] = batch["teacher_anchor_mask"].to(device, non_blocking=True)
+    else:
+        # Core v2 Preservation Replay batch: uniform 1.0 spatial weight + full-frame replay teacher anchor!
+        out["spatial_weight"] = torch.ones((B, gh * gw, 1), device=device, dtype=torch.float32)
+        out["teacher_anchor_mask"] = torch.full((B, gh * gw, 1), float(replay_teacher_weight), device=device, dtype=torch.float32)
+    return out
+
+
+# --------------------------------------------------------------------------- Main Phase 2 / Phase 3 DDP Trainer
+
+def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, device: torch.device) -> int:
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hf_tok = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
+    run_tag = str(args.run_tag).strip()
+    final_g8 = out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_phema_g8.safetensors"
+    final_g16 = out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_phema_g16.safetensors"
+
+    st_j = json.loads(Path(args.latent_stats_json).read_text(encoding="utf-8"))
+    mean_32 = torch.tensor(st_j.get("mean_32") or st_j["mean"], dtype=torch.float32)
+    std_32 = torch.tensor(st_j.get("std_32") or st_j["std"], dtype=torch.float32)
+
+    if args.mode in ("all", "train"):
+        # 1) Build trainable student DiT warm-started from v2-1024-polished (or R1 for Phase 3!)
+        dit = td.build_chicken_run_dit(args.arch, flow_shift=float(args.flow_shift), fast_sdpa=True, device=device)
+        dit.scene_encoder.enable_reasoning_strength()
+        dit.scene_encoder.to(device)
+        if rank == 0:
+            print(f"[V2.1 INIT] Student warm-start: {args.resume_ckpt}", flush=True)
+        td.load_resume_weights(dit, args.resume_ckpt, hf_token=hf_tok or None)
+        for p in dit.parameters():
+            p.requires_grad_(True)
+        if dist.is_initialized():
+            for p in dit.parameters():
+                dist.broadcast(p.data, src=0)
+            dist.barrier()
+
+        # 2) Build Frozen BF16 Teacher Anchor (`v2-1024-polished`, only 1.41 GB VRAM!)
+        teacher_ckpt = args.teacher_ckpt or args.resume_ckpt
+        teacher_dit = None
+        if float(args.bg_teacher_weight) > 0.0 or float(args.replay_teacher_weight) > 0.0:
+            teacher_dit = td.build_chicken_run_dit(args.arch, flow_shift=float(args.flow_shift), fast_sdpa=True, device=device)
+            teacher_dit.scene_encoder.enable_reasoning_strength()
+            teacher_dit.scene_encoder.to(device)
+            td.load_resume_weights(teacher_dit, teacher_ckpt, hf_token=hf_tok or None)
+            teacher_dit.to(device=device, dtype=torch.bfloat16).eval()
+            for p in teacher_dit.parameters():
+                p.requires_grad_(False)
+            if rank == 0:
+                print(f"[V2.1 ANCHOR] Frozen BF16 teacher loaded from {teacher_ckpt} (bg={args.bg_teacher_weight}, replay={args.replay_teacher_weight})", flush=True)
+
+        # 3) Optimizer, async bucketed grad sync, PostHocEMA
+        groups, _ = v2t.build_v2_param_groups(
+            dit,
+            lr=float(args.lr),
+            muon_lr_ratio=float(args.muon_lr_ratio),
+            toggle_lr_mult=float(args.toggle_lr_mult),
+            weight_decay=float(args.weight_decay),
+        )
+        all_params = list(dit.parameters())
+        grad_sync: Any = (
+            td.AsyncBucketedGradSync(all_params, dit.blocks, device=device, sync_dtype="fp32", blocks_per_bucket=4)
+            if str(args.grad_sync_mode) == "overlap"
+            else td.FlatFp32GradSync(all_params, device=device, sync_dtype="fp32")
+        )
+        opt = ab.DifferentialMuonAdamOptimizer(groups)
+        phema = PostHocEMA(dit, gammas=(8.0, 16.0)) if (rank == 0 and not args.no_phema) else None
+
+        # 4) Dual Windowed Stores: 70% v2.1 Traits + 30% Core v2 Preservation Replay
+        split_mults = v2t.parse_split_weight_mults(args.split_weight_mults)
+        leaf_mults: Dict[str, float] = {}
+        if args.leaf_weight_json and Path(args.leaf_weight_json).is_file():
+            leaf_mults = {str(k): float(v) for k, v in json.loads(Path(args.leaf_weight_json).read_text(encoding="utf-8")).items()}
+
+        trait_store = V21TraitWindowedStore(
+            Path(args.trait_cache_dir),
+            uncond_pt=Path(args.uncond_pt),
+            rank=rank,
+            world_size=world,
+            seed=int(args.seed),
+            window_shards=int(args.trait_window_shards),
+            rotate_count=int(args.trait_rotate_count),
+            active_3d_prob=float(args.active_3d_prob),
+            async_rotate=True,
+            split_weight_mults=split_mults,
+            leaf_weight_mults=leaf_mults,
+            bg_teacher_weight=float(args.bg_teacher_weight),
+        )
+        replay_store = CoreV2WindowedStore(
+            Path(args.replay_cache_dir),
+            stage="1024",
+            rank=rank,
+            world_size=world,
+            seed=int(args.seed) + 777,
+            window_shards=int(args.replay_window_shards),
+            rotate_count=int(args.replay_rotate_count),
+            modality_mix=CORE_V2_PRODUCTION_MIX,
+            active_3d_prob=float(args.active_3d_prob),
+            async_rotate=True,
+        )
+
+        micro_batch = int(args.micro_batch)
+        grad_accum = int(args.grad_accum)
+        steps = int(args.steps)
+        eff_batch = micro_batch * grad_accum * world
+        replay_frac = float(args.replay_frac)
+
+        if rank == 0:
+            print(
+                f"\n=== CHICKEN-RUN-V2.1 DIRECT REGULARIZED MASKED FINETUNE ({run_tag} | {world} GPUs) ===\n"
+                f"  patch_mask_ratio=0.00 (100% 4,096-token native 1024px) | low_t_frac={args.low_t_frac:.2f} [0.005..{args.low_t_max:.2f}]\n"
+                f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch} | steps={steps:,} ({steps*eff_batch:,} views)\n"
+                f"  lr={args.lr:.1e} (muon {args.lr*args.muon_lr_ratio:.1e}) | grad_w={args.grad_weight} | w_3d={args.w_3d}\n"
+                f"  teacher_anchor: bg={args.bg_teacher_weight} replay={args.replay_teacher_weight} | replay_frac={replay_frac:.2f}\n"
+                f"  trait_shards={trait_store.window_shards}/{len(trait_store.all_shard_ids)} | replay_shards={replay_store.window_shards}/{len(replay_store.all_shard_ids)}\n"
+                f"  leaf_mults_active={len(leaf_mults)} | split_mults={split_mults or 'default'}",
+                flush=True,
+            )
+
+        dit.train()
+        dit.set_gradient_checkpointing(True, every=max(1, int(args.grad_ckpt_every)))
+        if bool(args.compile):
+            n_cmp = td.compile_dit_modules(dit, dynamic=True, mode="default")
+            if rank == 0:
+                print(f"  [COMPILE] Compiled {n_cmp} student DiT submodules (dynamic=True)", flush=True)
+
+        # Rank-synchronized deterministic (is_replay, bucket_name) plan!
+        plan: List[Tuple[bool, str]] = []
+        for st_i in range(steps):
+            for ga_i in range(grad_accum):
+                rng_p = random.Random(int(args.seed) * 199 + st_i * 37 + ga_i)
+                is_rep = rng_p.random() < replay_frac
+                if is_rep:
+                    bn = rng_p.choices(replay_store.bucket_names, weights=replay_store.bucket_probs, k=1)[0]
+                else:
+                    bn = rng_p.choices(trait_store.bucket_names, weights=trait_store.bucket_probs, k=1)[0]
+                plan.append((is_rep, bn))
+
+        rng_local = random.Random(int(args.seed) + rank * 10007)
+        g_t = torch.Generator(device=device).manual_seed(int(args.seed) + rank * 31337 + 19)
+        use_ac = (device.type == "cuda")
+        rotate_every = int(args.rotate_every)
+        plan_cursor = 0
+        hist_vel, hist_grad, hist_anc, hist_l3d = [], [], [], []
+        non_finite_skips = 0
+        t0 = time.monotonic()
+
+        try:
+            for step in range(steps):
+                if rotate_every > 0 and step > 0 and (step % rotate_every == 0):
+                    trait_store.start_async_rotation()
+                    replay_store.start_async_rotation()
+                trait_store.finish_rotation_if_ready(wait=False)
+                replay_store.finish_rotation_if_ready(wait=False)
+
+                lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=int(args.warmup_steps), min_ratio=0.10)
+                opt.set_lr_scale(lr_mult)
+                opt.zero_grad(set_to_none=True)
+
+                acc_vel = torch.zeros((), device=device)
+                acc_grad = torch.zeros((), device=device)
+                acc_anc = torch.zeros((), device=device)
+                acc_l3d = torch.zeros((), device=device)
+                step_finite = torch.ones((), device=device)
+                last_bkt = ""
+
+                for ga in range(grad_accum):
+                    is_rep, bkt_name = plan[plan_cursor]
+                    plan_cursor += 1
+                    last_bkt = ("R:" if is_rep else "T:") + bkt_name
+
+                    raw_b = (
+                        replay_store.sample_microbatch_cpu(bkt_name, micro_batch, rng_local, pin_memory=use_ac)
+                        if is_rep
+                        else trait_store.sample_microbatch_cpu(bkt_name, micro_batch, rng_local, pin_memory=use_ac)
+                    )
+                    batch = _move_v21_batch_to_device(raw_b, device, replay_teacher_weight=float(args.replay_teacher_weight))
+                    x0 = batch["x0"]
+                    t = sample_dual_regime_timesteps(
+                        micro_batch,
+                        flow_shift=float(args.flow_shift),
+                        low_t_frac=float(args.low_t_frac),
+                        low_t_min=0.005,
+                        low_t_max=float(args.low_t_max),
+                        generator=g_t,
+                        device=device,
+                    )
+                    eps = torch.randn(x0.shape, generator=g_t, device=device, dtype=torch.float32)
+                    xt = (1.0 - t[:, None, None, None]) * x0 + t[:, None, None, None] * eps
+                    v_tgt = eps - x0
+                    x_tok, gh, gw = _patchify_4d(xt, 2)
+                    v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
+
+                    sc_scale = float(rng_local.uniform(0.25, 0.85)) if (rng_local.random() < float(args.continuous_scene_scale_prob)) else 1.0
+                    v_mask = batch["valid_3d_spine"]
+                    has_any_valid_3d = bool(v_mask.any().item())
+
+                    # Frozen Teacher Anchor Forward (no grad, BF16, zero overhead!)
+                    v_teacher_tok: Optional[torch.Tensor] = None
+                    if teacher_dit is not None and bool((batch["teacher_anchor_mask"] > 0.0).any().item()):
+                        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+                            t_sc = teacher_dit.scene_encoder(
+                                batch["sec_embs"], batch["sec_roles"], batch["sec_facets"], batch["sec_provs"], batch["sec_valid"],
+                                reasoning_level=batch["reasoning_level"], facet_only_mask=batch["facet_only"],
+                            )
+                            v_teacher_tok, _, _ = teacher_dit.forward_with_imprint3d(
+                                x_tok, t, gh, gw,
+                                cond=batch["cond"], cond_valid_mask=batch["cmask"],
+                                scene_cond=t_sc.scene_tokens, scene_valid_mask=t_sc.scene_mask,
+                                scene_global=t_sc.scene_global, scene_scale=sc_scale,
+                                imprint3d_undertone=batch["u_in"], imprint3d_looseness=batch["loose"],
+                                imprint3d_active_mask=batch["active"], imprint3d_token_cluster_map=batch["cm_in"],
+                                scene_blob_coop_scale=1.0, return_imprint3d_pred=False, return_imprint3d_writes=False,
+                                token_indices=None,
+                            )
+
+                    # Trainable Student Forward (100% 4,096 tokens, token_indices=None ALWAYS!)
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+                        sc_enc = dit.scene_encoder(
+                            batch["sec_embs"], batch["sec_roles"], batch["sec_facets"], batch["sec_provs"], batch["sec_valid"],
+                            reasoning_level=batch["reasoning_level"], facet_only_mask=batch["facet_only"],
+                        )
+                        v_pred_tok, pred_3d, _ = dit.forward_with_imprint3d(
+                            x_tok, t, gh, gw,
+                            cond=batch["cond"], cond_valid_mask=batch["cmask"],
+                            scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask,
+                            scene_global=sc_enc.scene_global, scene_scale=sc_scale,
+                            imprint3d_undertone=batch["u_in"], imprint3d_looseness=batch["loose"],
+                            imprint3d_active_mask=batch["active"], imprint3d_token_cluster_map=batch["cm_in"],
+                            scene_blob_coop_scale=1.0, return_imprint3d_pred=has_any_valid_3d,
+                            return_imprint3d_writes=False, token_indices=None,
+                        )
+
+                    l_flow, l_vel, l_grad, l_anc = compute_v21_masked_flow_loss(
+                        v_pred_tok, v_tgt_tok, t, gh, gw,
+                        spatial_weight=batch["spatial_weight"],
+                        v_teacher_tok=v_teacher_tok,
+                        teacher_anchor_mask=batch["teacher_anchor_mask"],
+                        channels=32, patch_size=2, grad_weight=float(args.grad_weight),
+                    )
+                    if pred_3d is not None and has_any_valid_3d:
+                        if bool(v_mask.all().item()):
+                            l3_val = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])["loss_3d"]
+                        else:
+                            l3_val = compute_subpredictor_3d_loss({k: v[v_mask] for k, v in pred_3d.items()}, batch["u_gt"][v_mask])["loss_3d"]
+                        loss_micro = (l_flow + float(args.w_3d) * l3_val) / float(grad_accum)
+                    else:
+                        l3_val = l_vel.new_zeros(())
+                        loss_micro = l_flow / float(grad_accum)
+
+                    step_finite = step_finite * torch.isfinite(loss_micro).float()
+                    if ga == grad_accum - 1 and isinstance(grad_sync, td.AsyncBucketedGradSync):
+                        grad_sync.prepare_final_backward()
+                    loss_micro.backward()
+
+                    acc_vel = acc_vel + l_vel.detach() / float(grad_accum)
+                    acc_grad = acc_grad + l_grad.detach() / float(grad_accum)
+                    acc_anc = acc_anc + l_anc.detach() / float(grad_accum)
+                    acc_l3d = acc_l3d + l3_val.detach() / float(grad_accum)
+
+                grad_sync.sync()
+                gnorm_t = torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
+                fin_local = (step_finite.item() > 0.5) and math.isfinite(float(gnorm_t.item()))
+                if dist.is_initialized():
+                    ft = torch.tensor([1 if fin_local else 0], device=device, dtype=torch.int32)
+                    dist.all_reduce(ft, op=dist.ReduceOp.MIN)
+                    fin_all = int(ft.item()) == 1
+                else:
+                    fin_all = fin_local
+
+                if not fin_all:
+                    non_finite_skips += 1
+                    opt.zero_grad(set_to_none=True)
+                    if rank == 0:
+                        print(f"  [WARN] Non-finite step={step} skipped safely (skips={non_finite_skips})", flush=True)
+                    if non_finite_skips > 20:
+                        raise RuntimeError(f"Aborted: exceeded 20 non-finite steps at step={step}")
+                    continue
+
+                opt.step()
+                if phema is not None:
+                    phema.update(dit)
+
+                hist_vel.append(float(acc_vel.item()))
+                hist_grad.append(float(acc_grad.item()))
+                hist_anc.append(float(acc_anc.item()))
+                hist_l3d.append(float(acc_l3d.item()))
+
+                if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
+                    el = max(time.monotonic() - t0, 1e-3)
+                    sps = (step + 1) / el
+                    vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
+                    eta_m = ((steps - (step + 1)) / max(sps, 1e-6)) / 60.0
+                    print(
+                        f"  [v2.1 {run_tag} | st {step+1:4d}/{steps} | {last_bkt:11s}] "
+                        f"vel={np.mean(hist_vel[-40:]):.4f} grad={np.mean(hist_grad[-40:]):.4f} "
+                        f"anc={np.mean(hist_anc[-40:]):.4f} l3d={np.mean(hist_l3d[-40:]):.4f} | "
+                        f"gn={float(gnorm_t.item()):.2f} lr={lr_mult:.3f} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_m:.1f}m",
+                        flush=True,
+                    )
+
+                if int(args.save_every) > 0 and (step + 1) % int(args.save_every) == 0 and (step + 1) < steps:
+                    if rank == 0:
+                        ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_phema_g8.safetensors"
+                        v2t.save_v2_checkpoint(
+                            dit, phema, ckpt_mid, gamma=8.0,
+                            metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(step + 1)},
+                        )
+                        print(f"  [CKPT] Saved {ckpt_mid.name}", flush=True)
+                    if dist.is_initialized():
+                        dist.barrier()
+        finally:
+            trait_store.close()
+            replay_store.close()
+            if hasattr(grad_sync, "close"):
+                grad_sync.close()
+
+        dit.set_gradient_checkpointing(False, every=1)
+        wall_s = time.monotonic() - t0
+        if rank == 0:
+            v2t.save_v2_checkpoint(dit, phema, final_g8, gamma=8.0, metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "8.0"})
+            v2t.save_v2_checkpoint(dit, phema, final_g16, gamma=16.0, metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "16.0"})
+            train_rec = {
+                "codename": "chicken-run-v2.1",
+                "run_tag": run_tag,
+                "resume_ckpt": args.resume_ckpt,
+                "teacher_ckpt": teacher_ckpt,
+                "steps": steps,
+                "effective_batch": eff_batch,
+                "total_views": steps * eff_batch,
+                "lr": float(args.lr),
+                "grad_weight": float(args.grad_weight),
+                "low_t_frac": float(args.low_t_frac),
+                "low_t_max": float(args.low_t_max),
+                "bg_teacher_weight": float(args.bg_teacher_weight),
+                "replay_teacher_weight": float(args.replay_teacher_weight),
+                "replay_frac": replay_frac,
+                "patch_mask_ratio": 0.0,
+                "wall_sec": round(wall_s, 1),
+                "sec_per_step": round(wall_s / max(1, steps), 4),
+                "vel_end": round(float(np.mean(hist_vel[-40:])), 5) if hist_vel else None,
+                "grad_end": round(float(np.mean(hist_grad[-40:])), 5) if hist_grad else None,
+                "anchor_end": round(float(np.mean(hist_anc[-40:])), 5) if hist_anc else None,
+                "final_g8_ckpt": str(final_g8),
+                "final_g16_ckpt": str(final_g16),
+            }
+            (out_dir / f"train_receipt_{run_tag}.json").write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
+            print(f"[V2.1 TRAIN DONE] {final_g8.name} saved in {wall_s/60.0:.1f}m ({wall_s/max(1,steps):.2f}s/st)", flush=True)
+            if hf_tok and args.upload_hf:
+                try:
+                    from huggingface_hub import HfApi
+                    api = HfApi(token=hf_tok)
+                    api.create_repo(args.hf_upload_repo, repo_type="model", private=False, exist_ok=True)
+                    for fp in (final_g8, final_g16, out_dir / f"train_receipt_{run_tag}.json"):
+                        api.upload_file(path_or_fileobj=str(fp), path_in_repo=f"stages/{run_tag}/{fp.name}", repo_id=args.hf_upload_repo, repo_type="model")
+                    print(f"[HF] Uploaded {run_tag} checkpoints -> {args.hf_upload_repo}/stages/{run_tag}/", flush=True)
+                except Exception as exc:
+                    print(f"[HF WARN] {exc}", flush=True)
+
+        del dit, teacher_dit, opt, phema
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.reset()
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        if dist.is_initialized():
+            dist.barrier()
+
+    # End-of-run Dual Evaluation Gate on Rank 0: Core v2 256-holdout + Unified v2.1 Trait Battery!
+    if args.mode in ("all", "eval") and rank == 0:
+        eval_ckpt = Path(args.eval_ckpt) if args.eval_ckpt else final_g8
+        if not args.skip_core_v2_eval:
+            print(f"\n=== [EVAL 1/2] Core v2 256-Holdout Zero-Regression Gate on {eval_ckpt.name} ===", flush=True)
+            v2t.evaluate_v2_stage_gate(
+                ckpt_path=eval_ckpt,
+                cache_root=Path(args.replay_cache_dir),
+                mean_32=mean_32,
+                std_32=std_32,
+                stage="1024",
+                arch=args.arch,
+                flow_shift=float(args.flow_shift),
+                out_dir=out_dir / "eval_core_v2",
+                device=device,
+                seed=int(args.seed),
+            )
+        if not args.skip_trait_eval:
+            print(f"\n=== [EVAL 2/2] Unified v2.1 Master Trait Battery (156 imgs + Pass D5 Limb Audit) ===", flush=True)
+            eval_cmd = [
+                sys.executable, "-u", str(_ROOT / "scripts" / "eval_v2_trait_weakness_battery.py"),
+                "--ckpt", str(eval_ckpt),
+                "--latent-stats-json", str(args.latent_stats_json),
+                "--uncond-pt", str(args.uncond_pt),
+                "--out-dir", str(out_dir / "eval_v21_traits"),
+                "--mp-python", str(args.mp_python),
+                "--steps", "20",
+                "--cfg-scale", "4.0",
+                "--guidance-mode", "apg",
+                "--flow-shift", str(args.flow_shift),
+            ]
+            subprocess.check_call(eval_cmd)
+
+    if dist.is_initialized():
+        dist.barrier()
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--mode", choices=("all", "train", "eval"), default="all")
+    ap.add_argument("--run-tag", default="stage_1024px_v21_r1")
+    ap.add_argument("--arch", default="706m")
+    ap.add_argument("--resume-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
+    ap.add_argument("--teacher-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
+    ap.add_argument("--eval-ckpt", default="")
+    ap.add_argument("--trait-cache-dir", default="/workspace/caches/core_v2_1_traits")
+    ap.add_argument("--replay-cache-dir", default="/workspace/caches/core_v2_unified")
+    ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
+    ap.add_argument("--uncond-pt", default="/workspace/caches/core_v2_unified/text_3depth/uncond.pt")
+    ap.add_argument("--out-dir", default="/workspace/runs/chicken_run_v21_r1")
+    ap.add_argument("--hf-upload-repo", default="AbstractPhil/lucia-diffusion-chicken-run-v2")
+    ap.add_argument("--upload-hf", action="store_true", default=True)
+    ap.add_argument("--no-upload-hf", dest="upload_hf", action="store_false")
+    ap.add_argument("--steps", type=int, default=3800)
+    ap.add_argument("--micro-batch", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=2.5e-5)
+    ap.add_argument("--muon-lr-ratio", type=float, default=3.0)
+    ap.add_argument("--toggle-lr-mult", type=float, default=2.0)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--warmup-steps", type=int, default=150)
+    ap.add_argument("--flow-shift", type=float, default=3.0)
+    ap.add_argument("--low-t-frac", type=float, default=0.50)
+    ap.add_argument("--low-t-max", type=float, default=0.45)
+    ap.add_argument("--grad-weight", type=float, default=0.25)
+    ap.add_argument("--bg-teacher-weight", type=float, default=0.10)
+    ap.add_argument("--replay-teacher-weight", type=float, default=0.15)
+    ap.add_argument("--replay-frac", type=float, default=0.30)
+    ap.add_argument("--w-3d", type=float, default=0.03)
+    ap.add_argument("--active-3d-prob", type=float, default=0.25)
+    ap.add_argument("--continuous-scene-scale-prob", type=float, default=0.10)
+    ap.add_argument("--grad-ckpt-every", type=int, default=1)
+    ap.add_argument("--grad-sync-mode", choices=("overlap", "flat"), default="overlap")
+    ap.add_argument("--compile", action="store_true", default=True)
+    ap.add_argument("--no-compile", dest="compile", action="store_false")
+    ap.add_argument("--no-phema", action="store_true")
+    ap.add_argument("--trait-window-shards", type=int, default=48)
+    ap.add_argument("--trait-rotate-count", type=int, default=6)
+    ap.add_argument("--replay-window-shards", type=int, default=32)
+    ap.add_argument("--replay-rotate-count", type=int, default=4)
+    ap.add_argument("--rotate-every", type=int, default=120)
+    ap.add_argument("--save-every", type=int, default=1900)
+    ap.add_argument("--log-every", type=int, default=20)
+    ap.add_argument("--split-weight-mults", default="")
+    ap.add_argument("--leaf-weight-json", default="")
+    ap.add_argument("--mp-python", default="/content/mp_venv/bin/python")
+    ap.add_argument("--skip-core-v2-eval", action="store_true")
+    ap.add_argument("--skip-trait-eval", action="store_true")
+    ap.add_argument("--seed", type=int, default=2121)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.dry_run:
+        # Pure CPU mathematical unit test of dual-regime low-t + masked loss + frozen teacher anchor!
+        g = torch.Generator().manual_seed(42)
+        t = sample_dual_regime_timesteps(8, flow_shift=3.0, low_t_frac=0.50, low_t_min=0.005, low_t_max=0.45, generator=g, device=torch.device("cpu"))
+        vp = torch.randn((2, 64, 128), requires_grad=True)
+        vt = torch.randn((2, 64, 128))
+        vte = torch.randn((2, 64, 128))
+        sw = torch.ones((2, 64, 1))
+        sw[:, :8, :] = 4.0
+        sw = sw / sw.mean(dim=1, keepdim=True)
+        tm = torch.full((2, 64, 1), 0.10)
+        tm[:, :8, :] = 0.0  # 0.0 inside weakness union!
+        tot, lv, lg, la = compute_v21_masked_flow_loss(vp, vt, t[:2], 8, 8, spatial_weight=sw, v_teacher_tok=vte, teacher_anchor_mask=tm)
+        tot.backward()
+        assert vp.grad is not None and torch.isfinite(vp.grad).all()
+        print(json.dumps({
+            "dry_run": "PASSED",
+            "t_sample": [round(float(x), 4) for x in t.tolist()],
+            "n_low_t": int((t <= 0.45).sum().item()),
+            "loss_total": round(float(tot.item()), 4),
+            "loss_vel": round(float(lv.item()), 4),
+            "loss_grad": round(float(lg.item()), 4),
+            "loss_anchor": round(float(la.item()), 4),
+        }, indent=2))
+        return 0
+
+    if "LOCAL_RANK" in os.environ:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        rank = int(os.environ["RANK"])
+        world = int(os.environ["WORLD_SIZE"])
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl", timeout=dt.timedelta(minutes=45))
+        device = torch.device("cuda", local_rank)
+    else:
+        rank, world = 0, 1
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    try:
+        return run_v21_masked_finetune(args, rank, world, device)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

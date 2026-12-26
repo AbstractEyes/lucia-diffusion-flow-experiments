@@ -835,7 +835,7 @@ def run_stage_qc(args: argparse.Namespace) -> int:
                             "status": dec.status,
                             "assigned_weight": dec.assigned_weight,
                         }
-                        if dec.status == "SUB_RESOLUTION":
+                        if dec.status == "SUB_RES":
                             rej_counts["hand_subres_nyquist"] += 1
                             continue
                     mpr["hand_arb"] = hand_arb_info
