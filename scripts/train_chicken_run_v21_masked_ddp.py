@@ -79,15 +79,20 @@ def compute_v21_masked_flow_loss(
     teacher_anchor_mask: Optional[torch.Tensor] = None,
     channels: int = 32,
     patch_size: int = 2,
+    x0_weight: float = 0.0,
     grad_weight: float = 0.25,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Strict fp32 v2.1 masked velocity + (1-t)^2 spatial-gradient sharpness + frozen-teacher preservation anchor."""
+    """Strict fp32 v2.1 masked velocity + optional x0_weight + (1-t)^2 spatial-gradient sharpness + frozen-teacher preservation anchor."""
     vp = v_pred_tok.float()
     vt = v_tgt_tok.float()
     sw = spatial_weight.float()  # [B, gh*gw, 1], mean-normalized to 1.0
 
-    # 1) Velocity MSE with uniform w_t = 1.0 (no t^2 upweight drowning low-t fingers!)
-    l_vel = ((vp - vt).pow(2) * sw).mean()
+    # 1) Velocity MSE with optional x0_weight (1 + x0_w * t^2) so low-t stays >= 1.0x while high-t stabilizes layout/pose
+    if float(x0_weight) > 0.0:
+        w_t = (1.0 + float(x0_weight) * (t.float() * t.float()))[:, None, None]
+        l_vel = ((vp - vt).pow(2) * (sw * w_t)).mean()
+    else:
+        l_vel = ((vp - vt).pow(2) * sw).mean()
 
     # 2) (1 - t)^2 weighted 2D spatial-gradient sharpness (crystallizes fingers, irises, scars, OCR strokes at low t!)
     if grad_weight > 0.0 and int(vp.shape[1]) == int(gh * gw):
@@ -120,6 +125,76 @@ def compute_v21_masked_flow_loss(
 
     total = l_vel + float(grad_weight) * l_grad + l_anchor
     return total, l_vel, l_grad, l_anchor
+
+
+def _verify_safetensors_quick(path: Path) -> Tuple[int, Dict[str, str]]:
+    from safetensors import safe_open
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        meta = dict(f.metadata() or {})
+        keys = list(f.keys())
+        assert len(keys) > 100, f"too few keys ({len(keys)}) in {path}"
+        for k in (keys[0], keys[len(keys) // 2], keys[-1]):
+            t_chk = f.get_tensor(k)
+            assert torch.isfinite(t_chk).all(), f"non-finite tensor {k} in {path}"
+    return len(keys), meta
+
+
+def _save_v21_checkpoint_nvme_first(
+    dit: Any,
+    phema: Optional[PostHocEMA],
+    dst_path: Path,
+    *,
+    gamma: float = 8.0,
+    metadata: Optional[Dict[str, str]] = None,
+    nvme_dir: Optional[Path] = None,
+    hf_tok: str = "",
+    hf_repo: str = "",
+    hf_path_in_repo: str = "",
+    keep_local_nvme: bool = False,
+) -> Path:
+    """Write checkpoint to local NVMe first, verify safetensors, upload to HF, then mirror to /workspace.
+
+    Immune to network-volume FUSE close() stalls: HF receives the verified checkpoint from local NVMe
+    before any write touches `/workspace`.
+    """
+    import shutil
+    local_dir = Path(nvme_dir) if nvme_dir is not None else dst_path.parent
+    local_dir.mkdir(parents=True, exist_ok=True)
+    local_ckpt = local_dir / dst_path.name
+    v2t.save_v2_checkpoint(dit, phema, local_ckpt, gamma=gamma, metadata=metadata)
+    n_keys, _ = _verify_safetensors_quick(local_ckpt)
+    print(f"  [NVME-CKPT] Verified {local_ckpt} ({n_keys} keys, {local_ckpt.stat().st_size / 1e9:.2f} GB)", flush=True)
+
+    uploaded_hf = False
+    if hf_tok and hf_repo and hf_path_in_repo:
+        try:
+            from huggingface_hub import HfApi
+            api = HfApi(token=hf_tok)
+            api.create_repo(hf_repo, repo_type="model", private=False, exist_ok=True)
+            api.upload_file(
+                path_or_fileobj=str(local_ckpt),
+                path_in_repo=hf_path_in_repo,
+                repo_id=hf_repo,
+                repo_type="model",
+            )
+            uploaded_hf = True
+            print(f"  [HF-CKPT] Uploaded {local_ckpt.name} -> {hf_repo}/{hf_path_in_repo}", flush=True)
+        except Exception as exc:
+            print(f"  [HF-CKPT WARN] Failed uploading {local_ckpt.name}: {exc}", flush=True)
+
+    if local_ckpt.resolve() != dst_path.resolve():
+        try:
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = dst_path.with_suffix(dst_path.suffix + f".cp.{os.getpid()}")
+            shutil.copy2(local_ckpt, tmp_dst)
+            os.replace(tmp_dst, dst_path)
+            print(f"  [WS-CKPT] Mirrored {local_ckpt.name} -> {dst_path}", flush=True)
+            if (not keep_local_nvme) and uploaded_hf:
+                local_ckpt.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"  [WS-CKPT WARN] Mirror to {dst_path} failed (safe on NVMe/HF): {exc}", flush=True)
+            return local_ckpt
+    return dst_path
 
 
 def sample_dual_regime_timesteps(
@@ -234,6 +309,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
 
         # 4) Dual Windowed Stores: 70% v2.1 Traits + 30% Core v2 Preservation Replay
         split_mults = v2t.parse_split_weight_mults(args.split_weight_mults)
+        replay_split_mults = v2t.parse_split_weight_mults(args.replay_split_weight_mults)
         leaf_mults: Dict[str, float] = {}
         if args.leaf_weight_json and Path(args.leaf_weight_json).is_file():
             leaf_mults = {str(k): float(v) for k, v in json.loads(Path(args.leaf_weight_json).read_text(encoding="utf-8")).items()}
@@ -264,6 +340,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             modality_mix=CORE_V2_PRODUCTION_MIX,
             active_3d_prob=float(args.active_3d_prob),
             async_rotate=True,
+            split_weight_mults=replay_split_mults or None,
         )
 
         micro_batch = int(args.micro_batch)
@@ -277,10 +354,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 f"\n=== CHICKEN-RUN-V2.1 DIRECT REGULARIZED MASKED FINETUNE ({run_tag} | {world} GPUs) ===\n"
                 f"  patch_mask_ratio=0.00 (100% 4,096-token native 1024px) | low_t_frac={args.low_t_frac:.2f} [0.005..{args.low_t_max:.2f}] | roi_power={args.roi_power:.2f}\n"
                 f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch} | steps={steps:,} ({steps*eff_batch:,} views)\n"
-                f"  lr={args.lr:.1e} (muon {args.lr*args.muon_lr_ratio:.1e}) | grad_w={args.grad_weight} | w_3d={args.w_3d}\n"
+                f"  lr={args.lr:.1e} (muon {args.lr*args.muon_lr_ratio:.1e}, min_ratio={args.min_lr_ratio:.2f}) | x0_w={args.x0_weight} grad_w={args.grad_weight} | w_3d={args.w_3d}\n"
                 f"  teacher_anchor: bg={args.bg_teacher_weight} replay={args.replay_teacher_weight} | replay_frac={replay_frac:.2f}\n"
                 f"  trait_shards={trait_store.window_shards}/{len(trait_store.all_shard_ids)} | replay_shards={replay_store.window_shards}/{len(replay_store.all_shard_ids)}\n"
-                f"  leaf_mults_active={len(leaf_mults)} | split_mults={split_mults or 'default'}",
+                f"  leaf_mults_active={len(leaf_mults)} | split_mults={split_mults or 'default'} | replay_split_mults={replay_split_mults or 'default'}\n"
+                f"  nvme_ckpt_dir={args.nvme_ckpt_dir or 'disabled'} | upload_mid_ckpts={bool(args.upload_mid_ckpts)}",
                 flush=True,
             )
 
@@ -320,7 +398,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 trait_store.finish_rotation_if_ready(wait=False)
                 replay_store.finish_rotation_if_ready(wait=False)
 
-                lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=int(args.warmup_steps), min_ratio=0.10)
+                lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=int(args.warmup_steps), min_ratio=float(args.min_lr_ratio))
                 opt.set_lr_scale(lr_mult)
                 opt.zero_grad(set_to_none=True)
 
@@ -362,7 +440,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                     v_mask = batch["valid_3d_spine"]
                     has_any_valid_3d = bool(v_mask.any().item())
 
-                    # Frozen Teacher Anchor Forward (no grad, BF16, zero overhead!)
+                    # Frozen Teacher Anchor Forward (no grad, BF16, skipped automatically when anchor mask == 0!)
                     v_teacher_tok: Optional[torch.Tensor] = None
                     if teacher_dit is not None and bool((batch["teacher_anchor_mask"] > 0.0).any().item()):
                         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
@@ -403,7 +481,9 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                         spatial_weight=batch["spatial_weight"],
                         v_teacher_tok=v_teacher_tok,
                         teacher_anchor_mask=batch["teacher_anchor_mask"],
-                        channels=32, patch_size=2, grad_weight=float(args.grad_weight),
+                        channels=32, patch_size=2,
+                        x0_weight=float(args.x0_weight),
+                        grad_weight=float(args.grad_weight),
                     )
                     if pred_3d is not None and has_any_valid_3d:
                         if bool(v_mask.all().item()):
@@ -469,9 +549,15 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 if int(args.save_every) > 0 and (step + 1) % int(args.save_every) == 0 and (step + 1) < steps:
                     if rank == 0:
                         ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_phema_g8.safetensors"
-                        v2t.save_v2_checkpoint(
+                        nvme_d = Path(args.nvme_ckpt_dir) if str(args.nvme_ckpt_dir or "").strip() else None
+                        _save_v21_checkpoint_nvme_first(
                             dit, phema, ckpt_mid, gamma=8.0,
                             metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(step + 1)},
+                            nvme_dir=nvme_d,
+                            hf_tok=(hf_tok if (args.upload_hf and args.upload_mid_ckpts) else ""),
+                            hf_repo=args.hf_upload_repo,
+                            hf_path_in_repo=f"stages/{run_tag}/{ckpt_mid.name}",
+                            keep_local_nvme=False,
                         )
                         print(f"  [CKPT] Saved {ckpt_mid.name}", flush=True)
                     if dist.is_initialized():
@@ -485,8 +571,25 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         dit.set_gradient_checkpointing(False, every=1)
         wall_s = time.monotonic() - t0
         if rank == 0:
-            v2t.save_v2_checkpoint(dit, phema, final_g8, gamma=8.0, metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "8.0"})
-            v2t.save_v2_checkpoint(dit, phema, final_g16, gamma=16.0, metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "16.0"})
+            nvme_d = Path(args.nvme_ckpt_dir) if str(args.nvme_ckpt_dir or "").strip() else None
+            saved_g8 = _save_v21_checkpoint_nvme_first(
+                dit, phema, final_g8, gamma=8.0,
+                metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "8.0"},
+                nvme_dir=nvme_d,
+                hf_tok=(hf_tok if args.upload_hf else ""),
+                hf_repo=args.hf_upload_repo,
+                hf_path_in_repo=f"stages/{run_tag}/{final_g8.name}",
+                keep_local_nvme=(args.mode == "all"),
+            )
+            saved_g16 = _save_v21_checkpoint_nvme_first(
+                dit, phema, final_g16, gamma=16.0,
+                metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "16.0"},
+                nvme_dir=nvme_d,
+                hf_tok=(hf_tok if args.upload_hf else ""),
+                hf_repo=args.hf_upload_repo,
+                hf_path_in_repo=f"stages/{run_tag}/{final_g16.name}",
+                keep_local_nvme=False,
+            )
             train_rec = {
                 "codename": "chicken-run-v2.1",
                 "run_tag": run_tag,
@@ -496,33 +599,47 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "effective_batch": eff_batch,
                 "total_views": steps * eff_batch,
                 "lr": float(args.lr),
+                "min_lr_ratio": float(args.min_lr_ratio),
+                "x0_weight": float(args.x0_weight),
                 "grad_weight": float(args.grad_weight),
+                "roi_power": float(args.roi_power),
                 "low_t_frac": float(args.low_t_frac),
                 "low_t_max": float(args.low_t_max),
                 "bg_teacher_weight": float(args.bg_teacher_weight),
                 "replay_teacher_weight": float(args.replay_teacher_weight),
                 "replay_frac": replay_frac,
+                "split_weight_mults": split_mults,
+                "replay_split_weight_mults": replay_split_mults,
+                "leaf_weight_json": str(args.leaf_weight_json or ""),
                 "patch_mask_ratio": 0.0,
                 "wall_sec": round(wall_s, 1),
                 "sec_per_step": round(wall_s / max(1, steps), 4),
                 "vel_end": round(float(np.mean(hist_vel[-40:])), 5) if hist_vel else None,
                 "grad_end": round(float(np.mean(hist_grad[-40:])), 5) if hist_grad else None,
                 "anchor_end": round(float(np.mean(hist_anc[-40:])), 5) if hist_anc else None,
-                "final_g8_ckpt": str(final_g8),
-                "final_g16_ckpt": str(final_g16),
+                "final_g8_ckpt": str(saved_g8),
+                "final_g16_ckpt": str(saved_g16),
             }
-            (out_dir / f"train_receipt_{run_tag}.json").write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
-            print(f"[V2.1 TRAIN DONE] {final_g8.name} saved in {wall_s/60.0:.1f}m ({wall_s/max(1,steps):.2f}s/st)", flush=True)
+            rec_name = f"train_receipt_{run_tag}.json"
+            rec_nvme = (nvme_d / rec_name) if nvme_d is not None else (out_dir / rec_name)
+            rec_nvme.parent.mkdir(parents=True, exist_ok=True)
+            rec_nvme.write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
+            print(f"[V2.1 TRAIN DONE] {saved_g8.name} saved in {wall_s/60.0:.1f}m ({wall_s/max(1,steps):.2f}s/st)", flush=True)
             if hf_tok and args.upload_hf:
                 try:
                     from huggingface_hub import HfApi
                     api = HfApi(token=hf_tok)
                     api.create_repo(args.hf_upload_repo, repo_type="model", private=False, exist_ok=True)
-                    for fp in (final_g8, final_g16, out_dir / f"train_receipt_{run_tag}.json"):
-                        api.upload_file(path_or_fileobj=str(fp), path_in_repo=f"stages/{run_tag}/{fp.name}", repo_id=args.hf_upload_repo, repo_type="model")
-                    print(f"[HF] Uploaded {run_tag} checkpoints -> {args.hf_upload_repo}/stages/{run_tag}/", flush=True)
+                    api.upload_file(path_or_fileobj=str(rec_nvme), path_in_repo=f"stages/{run_tag}/{rec_name}", repo_id=args.hf_upload_repo, repo_type="model")
+                    print(f"[HF] Uploaded {rec_name} -> {args.hf_upload_repo}/stages/{run_tag}/", flush=True)
                 except Exception as exc:
                     print(f"[HF WARN] {exc}", flush=True)
+            if rec_nvme.resolve() != (out_dir / rec_name).resolve():
+                try:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / rec_name).write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
+                except Exception as exc:
+                    print(f"[WS WARN] Receipt mirror failed (safe on NVMe/HF): {exc}", flush=True)
 
         del dit, teacher_dit, opt, phema
         if hasattr(torch, "_dynamo"):
@@ -636,13 +753,16 @@ def main() -> int:
     ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
     ap.add_argument("--uncond-pt", default="/workspace/caches/core_v2_unified/text_3depth/uncond.pt")
     ap.add_argument("--out-dir", default="/workspace/runs/chicken_run_v21_r1")
+    ap.add_argument("--nvme-ckpt-dir", default="/content/v21_ckpts")
     ap.add_argument("--hf-upload-repo", default="AbstractPhil/lucia-diffusion-chicken-run-v2")
     ap.add_argument("--upload-hf", action="store_true", default=True)
     ap.add_argument("--no-upload-hf", dest="upload_hf", action="store_false")
+    ap.add_argument("--upload-mid-ckpts", action="store_true", default=False)
     ap.add_argument("--steps", type=int, default=3800)
     ap.add_argument("--micro-batch", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--lr", type=float, default=2.5e-5)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.10)
     ap.add_argument("--muon-lr-ratio", type=float, default=3.0)
     ap.add_argument("--toggle-lr-mult", type=float, default=2.0)
     ap.add_argument("--weight-decay", type=float, default=0.01)
@@ -650,6 +770,7 @@ def main() -> int:
     ap.add_argument("--flow-shift", type=float, default=3.0)
     ap.add_argument("--low-t-frac", type=float, default=0.50)
     ap.add_argument("--low-t-max", type=float, default=0.45)
+    ap.add_argument("--x0-weight", type=float, default=0.0)
     ap.add_argument("--grad-weight", type=float, default=0.25)
     ap.add_argument("--bg-teacher-weight", type=float, default=0.10)
     ap.add_argument("--replay-teacher-weight", type=float, default=0.15)
@@ -671,6 +792,7 @@ def main() -> int:
     ap.add_argument("--save-every", type=int, default=1900)
     ap.add_argument("--log-every", type=int, default=20)
     ap.add_argument("--split-weight-mults", default="")
+    ap.add_argument("--replay-split-weight-mults", default="")
     ap.add_argument("--leaf-weight-json", default="")
     ap.add_argument("--mp-python", default="/content/mp_venv/bin/python")
     ap.add_argument("--skip-core-v2-eval", action="store_true")
@@ -680,24 +802,28 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.dry_run:
-        # Pure CPU mathematical unit test of dual-regime low-t + masked loss + frozen teacher anchor!
+        # Pure CPU mathematical unit test of dual-regime low-t + masked loss + x0_weight + frozen teacher anchor!
         g = torch.Generator().manual_seed(42)
-        t = sample_dual_regime_timesteps(8, flow_shift=3.0, low_t_frac=0.50, low_t_min=0.005, low_t_max=0.45, generator=g, device=torch.device("cpu"))
+        t = sample_dual_regime_timesteps(8, flow_shift=3.0, low_t_frac=0.55, low_t_min=0.005, low_t_max=0.40, generator=g, device=torch.device("cpu"))
         vp = torch.randn((2, 64, 128), requires_grad=True)
         vt = torch.randn((2, 64, 128))
         vte = torch.randn((2, 64, 128))
         sw = torch.ones((2, 64, 1))
         sw[:, :8, :] = 4.0
         sw = sw / sw.mean(dim=1, keepdim=True)
-        tm = torch.full((2, 64, 1), 0.10)
+        tm = torch.full((2, 64, 1), 0.12)
         tm[:, :8, :] = 0.0  # 0.0 inside weakness union!
-        tot, lv, lg, la = compute_v21_masked_flow_loss(vp, vt, t[:2], 8, 8, spatial_weight=sw, v_teacher_tok=vte, teacher_anchor_mask=tm)
+        tot, lv, lg, la = compute_v21_masked_flow_loss(
+            vp, vt, t[:2], 8, 8, spatial_weight=sw, v_teacher_tok=vte, teacher_anchor_mask=tm,
+            x0_weight=float(args.x0_weight), grad_weight=float(args.grad_weight),
+        )
         tot.backward()
         assert vp.grad is not None and torch.isfinite(vp.grad).all()
         print(json.dumps({
             "dry_run": "PASSED",
             "t_sample": [round(float(x), 4) for x in t.tolist()],
-            "n_low_t": int((t <= 0.45).sum().item()),
+            "n_low_t": int((t <= 0.40).sum().item()),
+            "x0_weight": float(args.x0_weight),
             "loss_total": round(float(tot.item()), 4),
             "loss_vel": round(float(lv.item()), 4),
             "loss_grad": round(float(lg.item()), 4),
