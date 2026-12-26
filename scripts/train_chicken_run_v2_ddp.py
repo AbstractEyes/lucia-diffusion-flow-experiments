@@ -388,6 +388,7 @@ def evaluate_v2_stage_gate(
         "level_facet_gate_abs_max": round(float(lfg_t.abs().max().item()), 6),
         "level_facet_gate_matrix": [[round(float(x), 5) for x in row] for row in lfg_t.tolist()],
     }
+    out_dir.mkdir(parents=True, exist_ok=True)
     paired_p = out_dir / f"stage_{stage}px_paired_outcomes.json"
     paired_p.write_text(json.dumps({
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

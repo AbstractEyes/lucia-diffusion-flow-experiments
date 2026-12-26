@@ -540,6 +540,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
     if args.mode in ("all", "eval") and rank == 0:
         eval_ckpt = Path(args.eval_ckpt) if args.eval_ckpt else final_g8
         if not args.skip_core_v2_eval:
+            (out_dir / "eval_core_v2").mkdir(parents=True, exist_ok=True)
             print(f"\n=== [EVAL 1/2] Core v2 256-Holdout Zero-Regression Gate on {eval_ckpt.name} ===", flush=True)
             v2t.evaluate_v2_stage_gate(
                 ckpt_path=eval_ckpt,
@@ -554,6 +555,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 hf_token=hf_tok,
             )
         if not args.skip_trait_eval:
+            (out_dir / "eval_v21_traits").mkdir(parents=True, exist_ok=True)
             print(f"\n=== [EVAL 2/2] Unified v2.1 Master Trait Battery (156 imgs + Pass D5 Limb Audit) ===", flush=True)
             eval_cmd = [
                 sys.executable, "-u", str(_ROOT / "scripts" / "eval_v2_trait_weakness_battery.py"),
