@@ -898,6 +898,120 @@ def build_phase0_battery() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     return items, ab_items
 
 
+def build_v21_extended_eval_items() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Build v2.1 extended eval items:
+      1. `S7b` Conditioning-Mixture x `Arm R1` Reasoning-Strength Matrix (4 anchor tasks x 6 regimes = 24 cells):
+         `short_tags (R1=0)`, `plain_caption (R1=0)`, `large_composite (R1=0)`,
+         `tags_cap_quick (R1=1)`, `cap_medium (R1=2)`, `composite_deep (R1=3)`.
+      2. `S8` Standard Use-Case Strengths + Decoupled Negative Prompting (`PetBus`, `Fox`, `Anime`,
+         `Cartoon`, `3D Diorama`, `Interior`, `16:9` & `9:16`, plus `R4` `3Br-Std` & `x0-APG` Neg).
+    """
+    s7b_anchors = [
+        (
+            "hands_open", "hands", 7101,
+            "1man, black_african, deep_brown_skin, raised_open_hand, five_separated_fingers, studio_portrait",
+            "Studio portrait of a 28-year-old Black man smiling while raising his right open hand palm-forward with five distinct separated fingers.",
+            "1man, black_african, mst_9, raised_open_hand, five_distinct_fingers. Crisp 85mm editorial studio portrait photograph of a 28-year-old Black man with rich deep dark brown skin smiling warmly beside his raised open right palm facing the camera, showing five clearly separated anatomical fingers, opposable thumb, realistic knuckles, and clean palm creases under soft neutral studio daylight.",
+            "see: studio portrait of Black man raising open right palm with five distinct fingers\ncheck: five separated fingers, zero fusion",
+            "see: studio portrait of 28-year-old Black man with deep brown skin raising open right hand\nform: five cleanly separated fingers and opposable thumb with crisp knuckles\nlight: soft neutral studio softbox preserving deep brown skin\ncheck: exact five separated fingers, zero melted or extra digits",
+            "see: editorial 85mm studio portrait of a 28-year-old Black man with rich deep dark brown skin smiling warmly while holding up his open right hand palm-forward\nform: anatomically exact open hand with five clearly separated straight fingers, distinct thumb opposition, realistic skin folds and knuckles\nplace: eye-level medium portrait with open palm prominently positioned beside his shoulder in sharp focus\nlight: balanced neutral studio softbox revealing crisp deep-brown skin speculars without washing out tone\ncolour: deep dark brown MST-9 skin, clean charcoal shirt, soft warm-gray studio backdrop\nmood: warm, confident, razor-sharp editorial clarity\ncheck: exactly five distinct separated fingers on one open hand, zero extra or fused digits",
+            "Raised open right hand palm-forward with five distinct separated fingers",
+        ),
+        (
+            "cauc_warm", "race_skin", 7102,
+            "1man, caucasian, northern_european, very_fair_porcelain_skin, mst_2, light_brown_hair, slate_shirt, warm_golden_hour",
+            "Close-up portrait of a 30-year-old Caucasian man with very fair porcelain skin and light brown hair in warm golden-hour sunlight.",
+            "1man, caucasian, european, very_fair_porcelain_skin, mst_2, intrinsic_pale_skin_preserved, warm_golden_hour_light. Crisp 85mm close-up documentary portrait photograph of a 30-year-old Caucasian European man with very fair pale porcelain skin, light hazel eyes, light brown hair, and subtle stubble wearing a slate-blue shirt outdoors in warm golden-hour rim light while preserving his naturally pale rosy complexion.",
+            "see: Caucasian man with very fair pale skin in warm golden-hour light\nlight: warm golden rim light preserving pale fair skin",
+            "see: close-up portrait of 30-year-old Caucasian man with very fair porcelain skin in a slate-blue shirt\nform: natural European facial structure, fine pale rosy skin texture\nlight: warm late-afternoon sunlight on hair and background while keeping facial skin true fair pale MST-2\ncheck: unmistakably pale Caucasian skin not shifted to orange-tan",
+            "see: close-up 85mm documentary portrait of a 30-year-old Caucasian Northern European man with very fair porcelain MST-2 skin, hazel eyes, and light brown hair in a slate-blue cotton shirt\nform: natural European features, fine pale skin pores, subtle rosy undertones, relaxed neutral expression\nplace: centered head-and-shoulders framing against a softly blurred outdoor park\nlight: warm golden-hour rim lighting catching hair edges while face retains natural intrinsic pale porcelain reflectance without orange-tan cast\ncolour: very fair pale porcelain skin, muted slate blue shirt, warm golden-green background bokeh\nmood: grounded, authentic, true-to-life documentary portraiture\ncheck: intrinsic very fair Caucasian MST-2 skin tone strictly preserved under warm golden-hour lighting",
+            "Caucasian/European (man, warm light), target MST 1-3 pale porcelain skin",
+        ),
+        (
+            "crouch_limbs", "pose", 7103,
+            "1man, middle_eastern, olive_skin, full_body, crouching_in_garden, intact_two_arms_two_legs, five_fingers, natural_daylight",
+            "Full-body daylight photograph of a 34-year-old Middle Eastern man crouching cleanly in a sunlit vegetable garden inspecting ripe red tomatoes.",
+            "1man, middle_eastern, olive_skin, full_body, low_crouch, two_arms_two_legs_intact, single_head. Crisp natural outdoor documentary photograph of a 34-year-old Middle Eastern man with warm olive skin and a trimmed dark beard wearing an olive tee and dark trousers crouching cleanly on the balls of his feet in a sunlit backyard vegetable garden, reaching down with both anatomically intact arms and five-fingered hands to inspect ripe red tomatoes on the vine.",
+            "see: Middle Eastern man crouching cleanly in garden inspecting red tomatoes\ncheck: exactly one head, two arms, two legs",
+            "see: full-body photo of 34-year-old Middle Eastern man with warm olive skin crouching in a sunlit garden\nform: coherent low crouch with two bent legs, two arms reaching cleanly toward red tomatoes, ten clean fingers\nplace: eye-level low garden camera framing full crouched body and tomato vines\ncheck: strictly 1 head, 2 arms, 2 legs with zero extra or merged limbs",
+            "see: full-body natural daylight documentary photograph of a 34-year-old Middle Eastern man with warm olive skin and short trimmed beard crouching cleanly in a sunlit backyard garden inspecting ripe red tomatoes\nform: anatomically exact low crouch—exactly one head, two clearly separated bent knees/legs planted on dark soil, two distinct arms emerging from short sleeves, and ten clean fingers gently touching red tomatoes\nplace: low eye-level garden shot with full body centered amid leafy green tomato vines and wooden fence\nlight: crisp natural morning garden sunlight modeling clothing folds and foliage cleanly\ncolour: warm olive skin, sage shirt, charcoal trousers, vibrant crimson tomatoes, rich garden greens\nmood: serene, grounded, authentic everyday lifestyle photography\ncheck: strictly 1 head, 2 arms, 2 legs, clean hands, zero extra limbs or fused legs",
+            "Clean low crouching full-body pose with strictly 1 head, 2 arms, 2 legs and zero extra limbs",
+        ),
+        (
+            "swap_std", "multi_entity", 7104,
+            "2people, side_by_side, left_entity:woman+crimson_red_jacket+royal_blue_mug, right_entity:man+royal_blue_jacket+crimson_red_mug, zero_bleed",
+            "Two adults standing side by side on a wooden deck: on the left a woman in a red jacket holding a blue mug; on the right a man in a blue jacket holding a red mug.",
+            "2people, left_entity:caucasian_woman+red_jacket+blue_mug, right_entity:black_man+blue_jacket+red_mug, two_arms_two_legs_each. Crisp daylight lifestyle photograph of two adult friends standing cleanly side by side on a sunlit lakeside wooden deck: strictly on the left, a fair-skinned woman in a bright crimson-red jacket holding a royal-blue ceramic mug; strictly on the right, a deep-brown-skinned Black man in a royal-blue jacket holding a bright crimson-red ceramic mug, each with intact two-arm two-leg anatomy.",
+            "see: left woman in red jacket holding blue mug; right man in blue jacket holding red mug\ncheck: exact color binding, zero bleed",
+            "see: two friends side by side on wooden deck—left woman in red jacket holding blue mug, right man in blue jacket holding red mug\nplace: left half woman in crimson red + blue mug; right half man in royal blue + red mug\ncheck: exact inverted jacket/mug colors, zero extra limbs or bleed",
+            "see: crisp daylight lifestyle photograph of two adult friends standing side by side on a sunlit lakeside wooden deck—strictly on the left, a Caucasian woman in a bright crimson-red jacket holding a royal-blue ceramic mug; strictly on the right, a Black man in a royal-blue jacket holding a bright crimson-red ceramic mug\nform: two cleanly separated standing figures, each with exact 1 head, 2 arms, 2 legs, and natural five-fingered grips on their respective mugs\nplace: balanced two-shot framing left figure strictly in crimson coat + royal blue mug and right figure strictly in royal blue coat + crimson mug\nlight: bright even outdoor daylight preserving true red, blue, fair skin, and deep dark brown skin tones\ncolour: vivid crimson red, pure royal blue, natural weathered cedar deck, soft lake blue behind\nmood: cheerful, crisp, candid daylight photography\ncheck: exact inverted garment-and-mug colors, zero color or skin bleed, strictly 2 people with 2 legs each",
+            "LEFT: Woman in RED jacket holding BLUE mug || RIGHT: Man in BLUE jacket holding RED mug",
+        ),
+    ]
+    s7b_items: List[Dict[str, Any]] = []
+    for key, cat, seed, tags, plain, comp, d_q, d_m, d_d, chk in s7b_anchors:
+        regimes = [
+            ("short_tags",      0, tags,                 ""),
+            ("plain_caption",   0, plain,                ""),
+            ("large_composite", 0, comp,                 ""),
+            ("tags_cap_quick",  1, f"{tags}. {plain}",   d_q),
+            ("cap_medium",      2, plain,                d_m),
+            ("composite_deep",  3, comp,                 d_d),
+        ]
+        for rname, rlvl, pr, doc in regimes:
+            rec: Dict[str, Any] = {
+                "id": f"s7b_{key}__{rname}",
+                "sheet": "S7b",
+                "anchor_key": key,
+                "regime": rname,
+                "reasoning_level": rlvl,
+                "category": cat,
+                "subcategory": f"{key}_{rname}",
+                "width": 1024,
+                "height": 1024,
+                "seed": seed,
+                "prompt": pr,
+                "scenedoc": doc,
+                "check_desc": chk,
+                "expected_people": 2 if cat == "multi_entity" else 1,
+            }
+            if cat == "race_skin":
+                rec.update({"demographic_label": "Caucasian/European", "gender": "man", "lighting": "warm", "target_mst_range": [1, 3], "target_ita_range": [28.0, 90.0]})
+            elif cat == "multi_entity":
+                rec.update({"entity_a_spec": "LEFT: Woman in RED jacket holding BLUE mug", "entity_b_spec": "RIGHT: Man in BLUE jacket holding RED mug"})
+            s7b_items.append(rec)
+
+    # S8: Standard Use-Case Strengths (Core S1/S2) + Decoupled Negative Prompting (R4)
+    s8_items: List[Dict[str, Any]] = [
+        {"id": "s8_01_petbus_sq", "sheet": "S8", "category": "standard_strength", "subcategory": "petbus_square", "width": 1024, "height": 1024, "seed": 8101,
+         "prompt": "A cheerful vintage yellow school bus packed with happy golden retrievers, corgis, and fluffy tabby cats peeking out the open windows along a sunlit coastal country road, crisp daylight photography.", "check_desc": "Vintage yellow pet bus full of dogs and cats"},
+        {"id": "s8_02_petbus_wide", "sheet": "S8", "category": "standard_strength", "subcategory": "petbus_16x9", "width": 1280, "height": 768, "seed": 8102,
+         "prompt": "A cheerful vintage yellow school bus packed with happy golden retrievers, corgis, and fluffy tabby cats peeking out the open windows along a sunlit coastal country road, crisp daylight photography.", "check_desc": "16:9 wide vintage yellow pet bus"},
+        {"id": "s8_03_interior_wide", "sheet": "S8", "category": "standard_strength", "subcategory": "interior_16x9", "width": 1280, "height": 768, "seed": 8103,
+         "prompt": "Architectural interior photograph of a sunlit Scandinavian living room with a warm linen sofa, single sculpted oak coffee table, ceramic vase, and wide floor-to-ceiling windows overlooking pine trees.", "check_desc": "Clean sunlit Scandinavian living room interior"},
+        {"id": "s8_04_diorama_3d", "sheet": "S8", "category": "standard_strength", "subcategory": "isometric_3d", "width": 1024, "height": 1024, "seed": 8104,
+         "prompt": "Isometric 3D PBR cutaway diorama render of a cozy miniature ramen shop with glowing paper lanterns, wooden counter, ceramic bowls, and soft studio lighting on a clean neutral backdrop.", "check_desc": "Crisp isometric 3D PBR diorama"},
+        {"id": "s8_05_anime_std", "sheet": "S8", "category": "standard_strength", "subcategory": "anime_portrait", "width": 896, "height": 1152, "seed": 8105,
+         "prompt": "High-detail modern anime illustration of a 24-year-old female astronomer standing on a twilight balcony beside a brass telescope, wind-swept navy hair, crisp cel shading and starry sky.", "check_desc": "Clean modern anime illustration"},
+        {"id": "s8_06_cartoon_std", "sheet": "S8", "category": "standard_strength", "subcategory": "cartoon_2d", "width": 1024, "height": 1024, "seed": 8106,
+         "prompt": "Vibrant Saturday-morning 2D cartoon illustration of an orange tabby cat wearing aviator goggles riding a bright red vintage scooter through a sunny pastel seaside village, crisp bold ink outlines.", "check_desc": "Vibrant clean 2D cartoon illustration"},
+        # R4 Decoupled Negative Prompting Verification (Bare vs 3Br-Std Neg vs x0-APG Neg)
+        {"id": "s8_07_neg_fox_bare", "sheet": "S8", "category": "standard_neg", "subcategory": "fox_bare", "width": 1024, "height": 1024, "seed": 8201,
+         "prompt": "A red fox standing in a sunlit pine forest", "neg_prompt": "", "neg_scale": 0.0, "neg_mode": "apg", "check_desc": "Red fox bare baseline"},
+        {"id": "s8_08_neg_fox_apg", "sheet": "S8", "category": "standard_neg", "subcategory": "fox_neg_anime", "width": 1024, "height": 1024, "seed": 8201,
+         "prompt": "A red fox standing in a sunlit pine forest", "neg_prompt": "anime, cartoon, illustration, drawing, cel-shaded", "neg_scale": 2.5, "neg_mode": "apg", "check_desc": "Red fox x0-APG negative anime repulsion"},
+        {"id": "s8_09_neg_room_bare", "sheet": "S8", "category": "standard_neg", "subcategory": "room_bare", "width": 1024, "height": 1024, "seed": 8202,
+         "prompt": "A warm sunlit living room with a linen sofa and oak coffee table", "neg_prompt": "", "neg_scale": 0.0, "neg_mode": "apg", "check_desc": "Living room bare baseline"},
+        {"id": "s8_10_neg_room_std", "sheet": "S8", "category": "standard_neg", "subcategory": "room_neg_plant_std", "width": 1024, "height": 1024, "seed": 8202,
+         "prompt": "A warm sunlit living room with a linen sofa and oak coffee table", "neg_prompt": "potted plant, television, floor lamp, rug", "neg_scale": 2.5, "neg_mode": "standard", "check_desc": "Living room 3Br-Std negative suppression"},
+        {"id": "s8_11_neg_room_apg", "sheet": "S8", "category": "standard_neg", "subcategory": "room_neg_plant_apg", "width": 1024, "height": 1024, "seed": 8202,
+         "prompt": "A warm sunlit living room with a linen sofa and oak coffee table", "neg_prompt": "potted plant, television, floor lamp, rug", "neg_scale": 2.5, "neg_mode": "apg", "check_desc": "Living room x0-APG negative suppression"},
+        {"id": "s8_12_neg_bus_apg", "sheet": "S8", "category": "standard_neg", "subcategory": "petbus_neg_photo", "width": 1024, "height": 1024, "seed": 8203,
+         "prompt": "A yellow vintage bus packed with fluffy dogs and cats on a sunny lane", "neg_prompt": "photorealistic, photograph, dslr camera, realistic", "neg_scale": 2.5, "neg_mode": "apg", "check_desc": "PetBus x0-APG negative photo repulsion"},
+    ]
+    return s7b_items, s8_items
+
+
 # --------------------------------------------------------------------------- Colorimetric CIELAB / ITA° & MediaPipe
 
 def _rgb_to_lab_numpy(rgb_uint8: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1333,18 +1447,25 @@ def _demographic_matches(expected_key: str, predicted_group: str) -> float:
 def run_phase0_audit(args: argparse.Namespace) -> int:
     t_start = time.monotonic()
     core_items, ab_items = build_phase0_battery()
-    all_items = core_items + ab_items
-    print(f"[PHASE 0] Loaded standardized battery: {len(core_items)} core + {len(ab_items)} A/B = {len(all_items)} total generations", flush=True)
+    s7b_items, s8_items = build_v21_extended_eval_items() if getattr(args, "include_v21_extended", True) else ([], [])
+    all_items = core_items + ab_items + s7b_items + s8_items
+    print(
+        f"[V2.1 EVAL] Loaded unified battery: {len(core_items)} core + {len(ab_items)} S7-AB + "
+        f"{len(s7b_items)} S7b-CondMix + {len(s8_items)} S8-StdStrength/Neg = {len(all_items)} total generations",
+        flush=True,
+    )
 
     if args.dry_run:
         by_sheet = collections.Counter(x["sheet"] for x in all_items)
         by_cat = collections.Counter(x["category"] for x in core_items)
-        demo_scores = {"hands": 0.35, "race_skin": 0.50, "multi_entity": 0.45, "pose": 0.70, "niche": 0.55}
+        demo_scores = {"hands": 0.15, "pose": 0.18, "multi_entity": 0.35, "niche": 0.42, "race_skin": 0.68}
         demo_w = compute_weakness_weights(demo_scores)
         print(json.dumps({
             "dry_run": True,
             "core_count": len(core_items),
             "ab_count": len(ab_items),
+            "s7b_cond_mix_count": len(s7b_items),
+            "s8_std_strength_count": len(s8_items),
             "total_generations": len(all_items),
             "by_sheet": dict(by_sheet),
             "core_by_category": dict(by_cat),
@@ -1359,6 +1480,7 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     import run_3level_reasoning_crucible as c3
     import train_chicken_run_apache_ddp as td
     from lucia_flow_exp.chicken_run.corpus import MAX_SEQ_LEN
+    from lucia_flow_exp.chicken_run.trait_trie import ResolutionPotentialArbitrator
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
@@ -1382,10 +1504,10 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     std_32 = torch.tensor((ls_obj.get("std_32") or ls_obj["std"])[:32], dtype=torch.float32)
 
     # -------------------------------------------------------------------------
-    # STAGE A: Pre-encode all 120 prompts + 16 Deep SceneDocs with Lucia 2B
+    # STAGE A: Pre-encode all prompts, negative prompts, and SceneDocs with Lucia 2B
     # -------------------------------------------------------------------------
     t_a = time.monotonic()
-    print(f"[PHASE 0 · STEP A] Loading Qwen/Qwen3.5-2B + Lucia 2B LoRA on {device} ({vram_gb:.1f} GB VRAM)...", flush=True)
+    print(f"[V2.1 EVAL · STEP A] Loading Qwen/Qwen3.5-2B + Lucia 2B LoRA on {device} ({vram_gb:.1f} GB VRAM)...", flush=True)
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B")
     tok.padding_side = "right"
     if tok.pad_token_id is None:
@@ -1430,21 +1552,33 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         print(f"  Encoded fresh uncond tensor on the fly shape={tuple(unc_e.shape)}", flush=True)
 
     all_h, all_m = _enc_text_batch([x["prompt"] for x in all_items], bs=32)
+    neg_items = [x for x in all_items if str(x.get("neg_prompt") or "").strip()]
+    neg_enc_by_id: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+    if neg_items:
+        nh_list, nm_list = _enc_text_batch([x["neg_prompt"] for x in neg_items], bs=16)
+        for x, nh, nm in zip(neg_items, nh_list, nm_list):
+            neg_enc_by_id[x["id"]] = (nh, nm)
+
     scene_bundles: Dict[str, Dict[str, torch.Tensor]] = {}
-    for x in ab_items:
-        scene_bundles[x["id"]] = _encode_scenedoc_bundle(x["scenedoc"], tok, lm, device)
+    for x in all_items:
+        if str(x.get("scenedoc") or "").strip():
+            scene_bundles[x["id"]] = _encode_scenedoc_bundle(x["scenedoc"], tok, lm, device)
 
     del lm, bm, inner, tok
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    print(f"[PHASE 0 · STEP A DONE] Encoded {len(all_items)} text prompts + {len(scene_bundles)} Deep SceneDocs in {time.monotonic()-t_a:.1f}s", flush=True)
+    print(
+        f"[V2.1 EVAL · STEP A DONE] Encoded {len(all_items)} prompts, {len(neg_enc_by_id)} neg prompts, "
+        f"and {len(scene_bundles)} SceneDocs in {time.monotonic()-t_a:.1f}s",
+        flush=True,
+    )
 
     # -------------------------------------------------------------------------
-    # STAGE B: Generate all 120 native 1024px / 768x1280 images via v2-polished
+    # STAGE B: Generate all native 1024px / multi-aspect images
     # -------------------------------------------------------------------------
     t_b = time.monotonic()
-    print(f"[PHASE 0 · STEP B] Loading UnifiedFlowDiT-706M from {args.ckpt} + FLUX.2-klein-4B VAE...", flush=True)
+    print(f"[V2.1 EVAL · STEP B] Loading UnifiedFlowDiT-706M from {args.ckpt} + FLUX.2-klein-4B VAE...", flush=True)
     dit = td.build_chicken_run_dit(args.arch, flow_shift=float(args.flow_shift), fast_sdpa=True, device=device)
     dit.scene_encoder.enable_reasoning_strength()
     dit.scene_encoder.to(device)
@@ -1452,8 +1586,6 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     dit.eval()
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
 
-    # Generate item-by-item (grouped by identical seed+shape where possible, or crisp single/pair batches
-    # since each prompt has its own exact deterministic seed matching the standardized battery!)
     images_by_id: Dict[str, Image.Image] = {}
     gen_times: List[float] = []
     for idx, item in enumerate(all_items):
@@ -1473,6 +1605,7 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         sc_tuple = None
         if tid in scene_bundles:
             sb = scene_bundles[tid]
+            rlvl = int(item.get("reasoning_level", 3))
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 so = dit.scene_encoder(
                     sb["section_embs"].to(device),
@@ -1480,9 +1613,14 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
                     sb["facet_ids"].to(device),
                     sb["prov_ids"].to(device),
                     sb["valid_mask"].to(device),
-                    reasoning_level=3,
+                    reasoning_level=rlvl,
                 )
             sc_tuple = (so.scene_tokens, so.scene_mask, so.scene_global)
+
+        neg_c = neg_enc_by_id[tid][0].unsqueeze(0).to(device) if tid in neg_enc_by_id else None
+        neg_m = neg_enc_by_id[tid][1].unsqueeze(0).to(device) if tid in neg_enc_by_id else None
+        neg_sc = float(item.get("neg_scale", 0.0)) if neg_c is not None else 0.0
+        g_mode = str(item.get("neg_mode") or args.guidance_mode)
 
         z = c3.sample_reasoning_ode(
             dit,
@@ -1494,8 +1632,11 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             umask=unc_m,
             scene_tuple=sc_tuple,
             scene_scale=(1.0 if sc_tuple is not None else 0.0),
+            neg_cond=neg_c,
+            neg_mask=neg_m,
+            neg_scale=neg_sc,
             text_scale=float(args.cfg_scale),
-            guidance_mode=str(args.guidance_mode),
+            guidance_mode=g_mode,
             steps=int(args.steps),
             shift=float(args.flow_shift),
             seed=int(item["seed"]),
@@ -1760,11 +1901,94 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         v["final_score"] = round(max(0.0, min(1.0, fs)), 4)
         verdicts_by_id[x["id"]] = v
 
+    # D5: Dedicated Adversarial Limb-Count Interrogation (prevents VLM Gestalt sycophancy!)
+    # Inspects EVERY human full-body / multi-entity / niche-body image specifically for extra arms,
+    # 3rd legs, extra heads, missing legs, detached floating hands, or animal-human head swaps!
+    limb_audit_items = [
+        x for x in all_items
+        if (x["category"] in ("pose", "multi_entity"))
+        or (x["category"] == "niche" and x["subcategory"] in ("wheelchair", "prosthetic_arm", "sleeve_tattoo", "fantasy_horns_wings"))
+    ]
+    limb_prompts = []
+    for x in limb_audit_items:
+        exp_p = int(x.get("expected_people", 3 if "3ent_rgb" in x["id"] else (2 if x["category"] == "multi_entity" else 1)))
+        limb_prompts.append(
+            "You are a RUTHLESS anatomical-defect forensic auditor. IGNORE style, lighting, and prompt match. "
+            f"Expected human count: {exp_p}. Carefully scan EVERY person's head, torso, arms, hands, legs, and feet.\n"
+            "Look aggressively for ANY AI anatomical horror:\n"
+            "  - Extra limbs (3rd arm, 3rd leg, extra limb sprouting from torso/knee/crouch, detached floating hand)\n"
+            "  - Extra or merged heads (two-headed person) OR animal head on a human body (e.g. dog-headed human)\n"
+            "  - Missing limbs (one-legged runner/wheelchair user when two legs should be visible)\n"
+            "  - Limbs attached to impossible joints (legs growing from armpits, fused Siamese bodies)\n"
+            "Return ONLY valid JSON: {\"observed_heads\": int, \"observed_arms\": int, \"observed_legs\": int, "
+            "\"extra_limb_detected\": bool, \"missing_limb_detected\": bool, \"head_or_body_horror\": bool, "
+            "\"limb_integrity_score\": float_0_to_1, \"defect_notes\": short_string}."
+        )
+    limb_verdicts = judge.ask_batch_json(
+        [images_by_id[x["id"]] for x in limb_audit_items],
+        limb_prompts,
+        batch_size=vlm_bs,
+        max_new_tokens=160,
+        max_side=1024,  # Keep full 1024px resolution so 3rd arms & 3rd legs are crisp!
+    )
+    adversarial_limb_fails = 0
+    for x, lv in zip(limb_audit_items, limb_verdicts):
+        tid = x["id"]
+        exp_p = int(x.get("expected_people", 3 if "3ent_rgb" in tid else (2 if x["category"] == "multi_entity" else 1)))
+        hard_fail = (
+            (lv.get("extra_limb_detected") is True)
+            or (lv.get("missing_limb_detected") is True)
+            or (lv.get("head_or_body_horror") is True)
+            or (isinstance(lv.get("observed_heads"), (int, float)) and int(lv["observed_heads"]) > exp_p)
+            or (isinstance(lv.get("observed_arms"), (int, float)) and int(lv["observed_arms"]) > 2 * exp_p)
+            or (isinstance(lv.get("observed_legs"), (int, float)) and int(lv["observed_legs"]) > 2 * exp_p)
+        )
+        lv["hard_limb_fail"] = bool(hard_fail)
+        if tid in verdicts_by_id:
+            verdicts_by_id[tid]["adversarial_limb_audit"] = lv
+            if hard_fail:
+                adversarial_limb_fails += 1
+                verdicts_by_id[tid]["final_score"] = round(min(float(verdicts_by_id[tid].get("final_score", 0.0)), 0.15), 4)
+                verdicts_by_id[tid]["limb_fail_flag"] = True
+            else:
+                ls = float(lv.get("limb_integrity_score", 1.0)) if isinstance(lv.get("limb_integrity_score"), (int, float)) else 1.0
+                if ls < 0.70:
+                    verdicts_by_id[tid]["final_score"] = round(min(float(verdicts_by_id[tid].get("final_score", 0.0)), ls), 4)
+
+    # D6: Standard Use-Case Strengths & Decoupled Negative Prompting Judge (S8)
+    s8_judge_items = [x for x in all_items if x["sheet"] == "S8"]
+    if s8_judge_items:
+        s8_prompts = []
+        for x in s8_judge_items:
+            if x.get("neg_prompt"):
+                s8_prompts.append(
+                    f"Evaluate this image generated with positive prompt \"{x['prompt']}\" and NEGATIVE prompt \"{x['neg_prompt']}\". "
+                    "Check (1) does it satisfy the positive prompt with clean anatomy/coherence, AND (2) are the forbidden negative concepts successfully suppressed? "
+                    "Return ONLY valid JSON: {\"positive_ok\": bool, \"negative_suppressed\": bool, \"quality_score\": float_0_to_1, \"notes\": short_string}."
+                )
+            else:
+                s8_prompts.append(
+                    f"Evaluate this image for standard-use quality and prompt adherence: \"{x['check_desc']}\". "
+                    "Check composition, crispness, anatomy/geometry coherence, and zero major artifacts. "
+                    "Return ONLY valid JSON: {\"positive_ok\": bool, \"negative_suppressed\": true, \"quality_score\": float_0_to_1, \"notes\": short_string}."
+                )
+        s8_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in s8_judge_items], s8_prompts, batch_size=vlm_bs, max_new_tokens=140)
+        for x, v in zip(s8_judge_items, s8_verdicts):
+            qs = float(v.get("quality_score", 0.0)) if isinstance(v.get("quality_score"), (int, float)) else 0.0
+            if x.get("neg_prompt") and v.get("negative_suppressed") is False:
+                qs = min(qs, 0.35)
+            v["final_score"] = round(max(0.0, min(1.0, qs)), 4)
+            verdicts_by_id[x["id"]] = v
+
     del judge
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    print(f"[PHASE 0 · STEP D DONE] Qwen3.5-9B judged {len(verdicts_by_id)} images in {(time.monotonic()-t_d)/60.0:.2f}m", flush=True)
+    print(
+        f"[V2.1 EVAL · STEP D DONE] Qwen3.5-9B judged {len(verdicts_by_id)} images "
+        f"(adversarial_limb_fails={adversarial_limb_fails}/{len(limb_audit_items)}) in {(time.monotonic()-t_d)/60.0:.2f}m",
+        flush=True,
+    )
 
     # -------------------------------------------------------------------------
     # STAGE E: Aggregate Metrics, Compute Weakness Weights w_c^(1), Render Sheets
@@ -1914,26 +2138,50 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         tid = it["id"]
         v = verdicts_by_id[tid]
         sc = float(v["final_score"])
-        top = f"{it['category'][:1].upper()}:{it['subcategory'][:14]} s={sc:.2f}"
-        bot = f"{str(v.get('ocr_read') or v.get('notes') or '')[:44]}"
+        lf = " LIMB!" if v.get("limb_fail_flag") else ""
+        top = f"{it['category'][:1].upper()}:{it['subcategory'][:13]} s={sc:.2f}{lf}"
+        bot = f"{str(v.get('ocr_read') or (v.get('adversarial_limb_audit', {}).get('defect_notes') if v.get('limb_fail_flag') else '') or v.get('notes') or '')[:44]}"
         s5_cells.append((images_by_id[tid], top, bot, sc))
     sheet_S5 = render_grid_sheet(
         s5_cells, ncols=4, tile_w=300, tile_h=300,
-        title=f"S5 Niche Traits (top 14, mean={baseline_scores['niche']:.3f}) & Dynamic Poses (bot 14, mean={baseline_scores['pose']:.3f})",
+        title=f"S5 Niche (top 14, mean={baseline_scores['niche']:.3f}) & Poses (bot 14, mean={baseline_scores['pose']:.3f}, adv_limb_fails={adversarial_limb_fails})",
+    )
+    # Dedicated high-res 512px zoom sheet for ALL 14 poses + wheelchair/prosthetic so extra limbs are unmistakable!
+    s5_pose_zoom_items = [it for it in s5_core if it["category"] == "pose" or it["subcategory"] in ("wheelchair", "prosthetic_arm")]
+    s5b_zoom_cells = []
+    for it in s5_pose_zoom_items:
+        tid = it["id"]
+        v = verdicts_by_id[tid]
+        sc = float(v["final_score"])
+        al = v.get("adversarial_limb_audit", {})
+        lf = " LIMB-FAIL" if v.get("limb_fail_flag") else " LIMB-OK"
+        top = f"{it['subcategory'][:14]} s={sc:.2f}{lf}"
+        bot = f"H={al.get('observed_heads','?')} A={al.get('observed_arms','?')} L={al.get('observed_legs','?')} | {str(al.get('defect_notes',''))[:30]}"
+        s5b_zoom_cells.append((images_by_id[tid], top, bot, sc))
+    sheet_S5b_zoom = render_grid_sheet(
+        s5b_zoom_cells, ncols=4, tile_w=512, tile_h=512,
+        title="S5b High-Res 512px Pose & Body Limb-Count Audit (Adversarial Head/Arm/Leg Check)",
     )
 
     s6_cells = []
+    s6_zoom_cells = []
     for it in s6_core:
         tid = it["id"]
         v = verdicts_by_id[tid]
         sc = float(v["final_score"])
-        bl = "BLEED" if v.get("attribute_bleed") else "CLEAN"
+        bl = "LIMB!" if v.get("limb_fail_flag") else ("BLEED" if v.get("attribute_bleed") else "CLEAN")
         top = f"{it['id'][3:16]} s={sc:.2f} {bl}"
         bot = f"L:{str(v.get('observed_left',''))[:20]} | R:{str(v.get('observed_right',''))[:20]}"
         s6_cells.append((images_by_id[tid], top, bot, sc))
+        al = v.get("adversarial_limb_audit", {})
+        s6_zoom_cells.append((images_by_id[tid], top, f"H={al.get('observed_heads','?')} A={al.get('observed_arms','?')} L={al.get('observed_legs','?')} | {str(al.get('defect_notes',''))[:30]}", sc))
     sheet_S6 = render_grid_sheet(
         s6_cells, ncols=4, tile_w=300, tile_h=300,
-        title=f"S6 Multi-Entity Associative Arbitration (mean={baseline_scores['multi_entity']:.3f} | bleed={s6_bleed_rate*100:.1f}%)",
+        title=f"S6 Multi-Entity Arbitration (mean={baseline_scores['multi_entity']:.3f} | bleed={s6_bleed_rate*100:.1f}%)",
+    )
+    sheet_S6b_zoom = render_grid_sheet(
+        s6_zoom_cells, ncols=4, tile_w=448, tile_h=448,
+        title="S6b High-Res Multi-Entity Limb-Count & Attribute-Bleed Audit",
     )
 
     s7_cells = []
@@ -1951,14 +2199,81 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         title="S7 Bare Plain English (left) vs Conjunctive Tags + Deep SceneDoc (right) — Same Seeds (Hands shown 1:1)",
     )
 
-    sheet_map = {
+    sheet_map: Dict[str, Image.Image] = {
         "sheet_S3a_hands_full.png": sheet_S3a,
         "sheet_S3b_hands_native_crops.png": sheet_S3b,
         "sheet_S4_race_skin_mst_matrix.png": sheet_S4,
         "sheet_S5_niche_and_pose.png": sheet_S5,
+        "sheet_S5b_poses_limbs_zoom.png": sheet_S5b_zoom,
         "sheet_S6_multi_entity_arbitration.png": sheet_S6,
+        "sheet_S6b_multi_entity_zoom.png": sheet_S6b_zoom,
         "sheet_S7_bare_vs_scenedoc_ab.png": sheet_S7,
     }
+
+    # S7b Conditioning-Mixture x Arm R1 Reasoning-Strength Matrix
+    s7b_summary: Dict[str, Any] = {}
+    if s7b_items:
+        s7b_by_reg: Dict[str, List[float]] = collections.defaultdict(list)
+        s7b_cells = []
+        for it in s7b_items:
+            tid = it["id"]
+            v = verdicts_by_id.get(tid, {})
+            sc = float(v.get("final_score", 0.0))
+            s7b_by_reg[it["regime"]].append(sc)
+            im_show = hand_crops[tid] if (it["category"] == "hands" and tid in hand_crops) else images_by_id[tid]
+            top = f"{it['anchor_key'][:9]}|{it['regime'][:10]} R1={it['reasoning_level']} s={sc:.2f}"
+            bot = f"{'LIMB!' if v.get('limb_fail_flag') else 'OK'} | {str(v.get('defect_notes') or v.get('notes') or '')[:34]}"
+            s7b_cells.append((im_show, top, bot, sc))
+        s7b_summary = {r: round(float(np.mean(vs)), 4) for r, vs in s7b_by_reg.items()}
+        sheet_map["sheet_S7b_cond_mix_x_reasoning.png"] = render_grid_sheet(
+            s7b_cells, ncols=6, tile_w=260, tile_h=260, preserve_aspect=True,
+            title="S7b Conditioning Mix x Arm R1: Tags(0) | Plain(0) | Composite(0) | Tags+Q(1) | Cap+M(2) | Comp+D(3)",
+        )
+
+    # S8 Standard Use-Case Strengths & Decoupled Negative Prompting
+    s8_summary: Dict[str, Any] = {}
+    if s8_items:
+        s8_cells = []
+        s8_std_scores, s8_neg_scores = [], []
+        for it in s8_items:
+            tid = it["id"]
+            v = verdicts_by_id.get(tid, {})
+            sc = float(v.get("final_score", 0.0))
+            if it["category"] == "standard_strength":
+                s8_std_scores.append(sc)
+            else:
+                s8_neg_scores.append(sc)
+            top = f"{it['subcategory'][:16]} s={sc:.2f}"
+            bot = f"{'NEG-OK' if v.get('negative_suppressed', True) else 'NEG-LEAK'} | {str(v.get('notes',''))[:34]}"
+            s8_cells.append((images_by_id[tid], top, bot, sc))
+        s8_summary = {
+            "standard_strengths_mean": round(float(np.mean(s8_std_scores)), 4) if s8_std_scores else None,
+            "decoupled_neg_mean": round(float(np.mean(s8_neg_scores)), 4) if s8_neg_scores else None,
+            "per_item": {it["id"]: float(verdicts_by_id.get(it["id"], {}).get("final_score", 0.0)) for it in s8_items},
+        }
+        sheet_map["sheet_S8_standard_strengths_and_neg.png"] = render_grid_sheet(
+            s8_cells, ncols=4, tile_w=320, tile_h=260, preserve_aspect=True,
+            title=f"S8 Standard Strengths (mean={s8_summary['standard_strengths_mean']}) & Decoupled Neg (mean={s8_summary['decoupled_neg_mean']})",
+        )
+
+    # 4,096-token Resolution-Potential & Maskability Audit across generated hand ROIs
+    arb = ResolutionPotentialArbitrator()
+    hand_arb_counts = collections.Counter()
+    for it in hand_items:
+        tid = it["id"]
+        mph = mp_results.get(tid, {}).get("mp_hands", {})
+        if mph.get("hand_bboxes_px"):
+            res_a = arb.arbitrate_roi("hand", mph["hand_bboxes_px"][0], img_w=it["width"], img_h=it["height"])
+            hand_arb_counts[res_a.status] += 1
+        else:
+            hand_arb_counts["UNDETECTED"] += 1
+    maskability_audit = {
+        "hand_4096_resolvability": dict(hand_arb_counts),
+        "adversarial_limb_fails": adversarial_limb_fails,
+        "adversarial_limb_total": len(limb_audit_items),
+        "adversarial_limb_fail_rate": round(float(adversarial_limb_fails) / max(1, len(limb_audit_items)), 4),
+    }
+
     for fname, im_s in sheet_map.items():
         p = out_dir / fname
         im_s.save(p)
@@ -1977,6 +2292,7 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
 
     report = {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema_version": "v2.1_unified_trait_and_strengths_eval",
         "ckpt_path": str(args.ckpt),
         "judge_model": str(args.judge_model),
         "sampling_cfg": {
@@ -1989,6 +2305,7 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         "wall_minutes": round((time.monotonic() - t_start) / 60.0, 2),
         "baseline_scores_s0": baseline_scores,
         "initial_weakness_weights_w1": weakness_weights,
+        "maskability_and_resolution_audit": maskability_audit,
         "s3_hands_detail": {
             "mean_score": baseline_scores["hands"],
             "melted_or_deformed_count": s3_melt_count,
@@ -2011,20 +2328,25 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             "summary_by_category": ab_summary,
             "pairs": ab_pairs_report,
         },
+        "s7b_cond_mix_x_reasoning": s7b_summary,
+        "s8_standard_strengths_and_neg": s8_summary,
         "sheets": sorted(sheet_map.keys()),
         "per_prompt": per_prompt_records,
     }
     rep_path = out_dir / "phase0_trait_weakness_report.json"
     rep_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print("\n=== PHASE 0 BASELINE SUMMARY ===", flush=True)
+    print("\n=== V2.1 UNIFIED EVAL SUMMARY ===", flush=True)
     print(json.dumps({
         "baseline_scores_s0": baseline_scores,
         "initial_weakness_weights_w1": weakness_weights,
+        "maskability_and_resolution_audit": maskability_audit,
         "s3_hands_melted": f"{s3_melt_count}/{len(s3_core)}",
         "s6_bleed_rate": s6_bleed_rate,
         "s7_ab_summary": ab_summary,
+        "s7b_cond_mix_x_reasoning": s7b_summary,
+        "s8_standard_strengths_and_neg": {k: v for k, v in s8_summary.items() if k != "per_item"},
     }, indent=2), flush=True)
-    print(f"[PHASE 0 COMPLETE] Report saved -> {rep_path}", flush=True)
+    print(f"[V2.1 EVAL COMPLETE] Report saved -> {rep_path}", flush=True)
     return 0
 
 
@@ -2070,6 +2392,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--cfg-scale", type=float, default=4.0)
     ap.add_argument("--guidance-mode", default="apg", choices=["apg", "standard"])
     ap.add_argument("--flow-shift", type=float, default=3.0)
+    ap.add_argument("--include-v21-extended", action="store_true", default=True)
+    ap.add_argument("--no-v21-extended", dest="include_v21_extended", action="store_false")
     ap.add_argument("--reuse-existing-tiles", action="store_true", default=False)
     ap.add_argument("--dry-run", action="store_true", default=False)
     return ap.parse_args()
