@@ -1378,8 +1378,8 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
 
     # Load latent stats
     ls_obj = json.loads(Path(args.latent_stats_json).read_text(encoding="utf-8"))
-    mean_32 = torch.tensor(ls_obj["mean"][:32], dtype=torch.float32)
-    std_32 = torch.tensor(ls_obj["std"][:32], dtype=torch.float32)
+    mean_32 = torch.tensor((ls_obj.get("mean_32") or ls_obj["mean"])[:32], dtype=torch.float32)
+    std_32 = torch.tensor((ls_obj.get("std_32") or ls_obj["std"])[:32], dtype=torch.float32)
 
     # -------------------------------------------------------------------------
     # STAGE A: Pre-encode all 120 prompts + 16 Deep SceneDocs with Lucia 2B
