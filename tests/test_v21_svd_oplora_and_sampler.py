@@ -282,3 +282,112 @@ def test_bmo_replay_store_zero_split_excluded_from_donor() -> None:
     assert len(store._bucket_entries["768x1280"]) == 1  # holdout row excluded!
     assert store._bucket_source["768x1280"] == "donor"
     assert store._bucket_source["1024x1024"] == "active"
+
+
+def _make_tiny_dit() -> UnifiedFlowDiT:
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=16,
+        hidden_dim=64,
+        cond_dim=64,
+        num_layers=2,
+        num_heads=4,
+        mlp_ratio=2.0,
+    )
+    dit = UnifiedFlowDiT(cfg)
+    with torch.no_grad():
+        nn.init.normal_(dit.patch_out.weight, std=0.05)
+        for blk in dit.blocks:
+            nn.init.normal_(blk.ada_ln.weight, std=0.05)
+    return dit
+
+
+def test_standalone_oplora_adapter_matches_merged_and_multi_lora_stack(tmp_path: Path) -> None:
+    """Standalone pre-projected OP-LoRA adapters match fused merge to <1e-6, compose linearly,
+    and hot-swap cleanly with zero drift via OPLoRAStackManager without storing base weights."""
+    from safetensors.torch import save_file
+    from lucia_flow_exp.chicken_run.svd_oplora import (
+        OPLoRAStackManager,
+        apply_oplora_adapters,
+        extract_oplora_adapter_from_merged_diff,
+        extract_oplora_adapter_state_dict,
+        parse_oplora_adapter_specs,
+    )
+
+    torch.manual_seed(101)
+    dit_base = _make_tiny_dit()
+    base_sd = {f"model.{k}": v.detach().cpu().clone() for k, v in dit_base.state_dict().items()}
+
+    # Train two independent OP-LoRA adapters from the exact same frozen base
+    adapter_paths = []
+    merged_sds = []
+    for seed, e_thr in [(11, 0.35), (22, 0.55)]:
+        torch.manual_seed(seed)
+        dit_op = _make_tiny_dit()
+        dit_op.load_state_dict({k.removeprefix("model."): v for k, v in base_sd.items()})
+        attach_oplora_to_dit(dit_op, rank=4, alpha=4.0, energy_threshold=e_thr, target_scope="blocks_and_scene")
+        # Give lora_A and lora_B deterministic non-zero learned values
+        for mod in dit_op.modules():
+            if mod.__class__.__name__ == "OPLoRALinear":
+                with torch.no_grad():
+                    mod.lora_A.normal_(0.0, 0.05)
+                    mod.lora_B.normal_(0.0, 0.05)
+        ad_sd, ad_meta, ad_diag = extract_oplora_adapter_state_dict(
+            dit_op, None, gamma=8.0, parent_ckpt="base.safetensors", parent_ckpt_sha256="deadbeef"
+        )
+        assert ad_diag["max_subspace_leak"] < 1e-12
+        assert all(".lora_A" in k or ".lora_B" in k for k in ad_sd.keys())
+        assert not any("U_k" in k or "V_k" in k or ".base." in k for k in ad_sd.keys())
+        p_ad = tmp_path / f"adapter_e{int(e_thr*100)}.safetensors"
+        save_file(ad_sd, str(p_ad), metadata=ad_meta)
+        adapter_paths.append(p_ad)
+
+        merged_sd, _ = extract_merged_phema_state_dict(dit_op, None, gamma=8.0, prefix="model.")
+        merged_sds.append(merged_sd)
+
+    # 1) Standalone apply onto base == fused merged checkpoint to <1e-6
+    dit_rt = _make_tiny_dit()
+    dit_rt.load_state_dict({k.removeprefix("model."): v for k, v in base_sd.items()})
+    apply_oplora_adapters(dit_rt, [(adapter_paths[0], 1.0)])
+    for k, w_ref in merged_sds[0].items():
+        w_got = dit_rt.state_dict()[k.removeprefix("model.")]
+        assert float((w_got.float() - w_ref.float()).abs().max().item()) < 1e-6, f"Mismatch on {k}"
+
+    # 2) Multi-LoRA stack manager: compose 0.7 * A + 0.35 * B, hot-swap, and clear to exact base!
+    dit_mgr = _make_tiny_dit()
+    dit_mgr.load_state_dict({k.removeprefix("model."): v for k, v in base_sd.items()})
+    mgr = OPLoRAStackManager(dit_mgr)
+    info = mgr.set_adapters([(adapter_paths[0], 0.7), (adapter_paths[1], 0.35)])
+    assert info["applied_adapters"] == 2
+    for k, w0 in base_sd.items():
+        dw0 = merged_sds[0][k].double() - w0.double()
+        dw1 = merged_sds[1][k].double() - w0.double()
+        w_exp = (w0.double() + 0.7 * dw0 + 0.35 * dw1).float()
+        w_got = dit_mgr.state_dict()[k.removeprefix("model.")].float()
+        assert float((w_got - w_exp).abs().max().item()) < 1e-5, f"Multi-LoRA mismatch on {k}"
+    mgr.set_adapters([(adapter_paths[1], 1.0)])
+    mgr.clear()
+    for k, w0 in base_sd.items():
+        w_got = dit_mgr.state_dict()[k.removeprefix("model.")]
+        assert torch.equal(w_got, w0), f"Non-zero drift after OPLoRAStackManager.clear() on {k}"
+
+    # 3) Lossless recovery of standalone rank-4 adapter from (base_sd, merged_sd) diff
+    rec_sd, rec_meta, rec_diag = extract_oplora_adapter_from_merged_diff(
+        base_sd, merged_sds[0], rank=4, alpha=4.0, target_scope="blocks_and_scene"
+    )
+    assert rec_diag["max_recon_rel_err"] < 1e-5
+    assert rec_diag["max_non_target_diff"] == 0.0
+    dit_rec = _make_tiny_dit()
+    dit_rec.load_state_dict({k.removeprefix("model."): v for k, v in base_sd.items()})
+    apply_oplora_adapters(dit_rec, [((rec_sd, rec_meta), 1.0)])
+    for k, w_ref in merged_sds[0].items():
+        w_got = dit_rec.state_dict()[k.removeprefix("model.")]
+        assert float((w_got.float() - w_ref.float()).abs().max().item()) < 1e-5
+
+    # 4) Spec parser handles local paths, scales, and hf:// URIs cleanly
+    parsed = parse_oplora_adapter_specs("/tmp/a.safetensors,hf://AbstractPhil/repo/loras/b.safetensors:0.65,hf://AbstractPhil/repo/loras/c.safetensors")
+    assert parsed == [
+        ("/tmp/a.safetensors", 1.0),
+        ("hf://AbstractPhil/repo/loras/b.safetensors", 0.65),
+        ("hf://AbstractPhil/repo/loras/c.safetensors", 1.0),
+    ]
+

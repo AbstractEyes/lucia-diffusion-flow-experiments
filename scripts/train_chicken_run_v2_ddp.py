@@ -348,6 +348,7 @@ def evaluate_v2_stage_gate(
     device: torch.device,
     arch: str = "706m",
     hf_token: str = "",
+    oplora_adapters: Sequence[Tuple[str, float]] = (),
 ) -> Dict[str, Any]:
     """Run full 256-holdout paired MSE + CF1–CF5 + Sheets R1–R5 + S1 Multi-Domain/Text/Aspect showcase (Rank 0)."""
     from diffusers import AutoencoderKLFlux2
@@ -366,6 +367,10 @@ def evaluate_v2_stage_gate(
     dit.scene_encoder.enable_reasoning_strength()
     dit.scene_encoder.to(device)
     td.load_resume_weights(dit, str(ckpt_path), hf_token=hf_token or None)
+    if oplora_adapters:
+        from lucia_flow_exp.chicken_run.svd_oplora import apply_oplora_adapters
+        a_info = apply_oplora_adapters(dit, list(oplora_adapters), hf_token=hf_token or None)
+        print(f"  [EVAL CORE-V2] Composed {a_info['applied_adapters']} standalone OP-LoRA adapter(s) in memory: {a_info['specs']}", flush=True)
     dit.eval()
 
     # 1. Quantitative paired MSE + CF1–CF5 on all 256 leak-free holdout rows

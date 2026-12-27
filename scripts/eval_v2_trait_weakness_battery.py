@@ -1583,6 +1583,11 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     dit.scene_encoder.enable_reasoning_strength()
     dit.scene_encoder.to(device)
     td.load_resume_weights(dit, str(args.ckpt), hf_token=hf_tok or None)
+    if str(getattr(args, "oplora_adapters", "") or "").strip():
+        from lucia_flow_exp.chicken_run.svd_oplora import apply_oplora_adapters, parse_oplora_adapter_specs
+        a_specs = parse_oplora_adapter_specs(str(args.oplora_adapters))
+        a_info = apply_oplora_adapters(dit, a_specs, hf_token=hf_tok or None)
+        print(f"  [V2.1 EVAL · STEP B] Composed {a_info['applied_adapters']} standalone OP-LoRA adapter(s) in memory: {a_info['specs']}", flush=True)
     dit.eval()
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
 
@@ -2380,6 +2385,7 @@ def parse_args() -> argparse.Namespace:
         "--ckpt",
         default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors",
     )
+    ap.add_argument("--oplora-adapters", default="", help="Comma-separated standalone OP-LoRA adapter specs (`path[:scale],...`) composed onto --ckpt in memory.")
     ap.add_argument("--arch", default="706m")
     ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
     ap.add_argument("--uncond-pt", default="/workspace/caches/core_v2_unified/text_3depth/uncond.pt")

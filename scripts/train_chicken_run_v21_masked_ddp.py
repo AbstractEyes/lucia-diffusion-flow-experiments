@@ -65,8 +65,10 @@ from lucia_flow_exp.chicken_run.svd_oplora import (  # noqa: E402
     attach_oplora_to_dit,
     build_oplora_param_groups,
     extract_merged_phema_state_dict,
+    extract_oplora_adapter_state_dict,
     measure_dit_weight_diagnostics,
     measure_oplora_diagnostics,
+    parse_oplora_adapter_specs,
 )
 from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d, _unpatchify_4d  # noqa: E402
 import hashlib  # noqa: E402
@@ -229,6 +231,88 @@ def _save_v21_checkpoint_nvme_first(
     return final_ret, merge_diag, merged_sd
 
 
+def _save_oplora_adapter_nvme_first(
+    dit: Any,
+    phema: Optional[PostHocEMA],
+    dst_path: Path,
+    *,
+    gamma: float = 8.0,
+    dtype: torch.dtype = torch.float32,
+    parent_ckpt: str = "",
+    parent_ckpt_sha256: str = "",
+    metadata: Optional[Dict[str, str]] = None,
+    nvme_dir: Optional[Path] = None,
+    hf_tok: str = "",
+    hf_repo: str = "",
+    hf_path_in_repo: str = "",
+    keep_local_nvme: bool = False,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Write standalone pre-projected OP-LoRA adapter (~126MB fp32 / ~63MB bf16) to NVMe,
+    verify safetensors, upload to HF, and mirror to /workspace without duplicating base weights.
+    """
+    import shutil
+    from safetensors.torch import save_file
+
+    local_dir = Path(nvme_dir) if nvme_dir is not None else dst_path.parent
+    local_dir.mkdir(parents=True, exist_ok=True)
+    local_ckpt = local_dir / dst_path.name
+
+    adapter_sd, meta_out, diag = extract_oplora_adapter_state_dict(
+        dit,
+        phema,
+        gamma=gamma,
+        dtype=dtype,
+        parent_ckpt=parent_ckpt,
+        parent_ckpt_sha256=parent_ckpt_sha256,
+        extra_metadata=metadata,
+    )
+    tmp_local = local_ckpt.with_suffix(local_ckpt.suffix + f".tmp.{os.getpid()}")
+    save_file(adapter_sd, str(tmp_local), metadata=meta_out)
+    os.replace(tmp_local, local_ckpt)
+
+    n_keys, _ = _verify_safetensors_quick(local_ckpt)
+    mb = local_ckpt.stat().st_size / 1e6
+    print(
+        f"  [NVME-LORA] Verified {local_ckpt} ({n_keys} keys, {mb:.1f} MB, "
+        f"leak={diag['max_subspace_leak']:.2e}, rel_dw={diag['mean_rel_dw_norm']})",
+        flush=True,
+    )
+
+    uploaded_hf = False
+    if hf_tok and hf_repo and hf_path_in_repo:
+        try:
+            from huggingface_hub import HfApi
+            api = HfApi(token=hf_tok)
+            api.create_repo(hf_repo, repo_type="model", private=False, exist_ok=True)
+            api.upload_file(
+                path_or_fileobj=str(local_ckpt),
+                path_in_repo=hf_path_in_repo,
+                repo_id=hf_repo,
+                repo_type="model",
+            )
+            uploaded_hf = True
+            print(f"  [HF-LORA] Uploaded {local_ckpt.name} -> {hf_repo}/{hf_path_in_repo}", flush=True)
+        except Exception as exc:
+            print(f"  [HF-LORA WARN] Failed uploading {local_ckpt.name}: {exc}", flush=True)
+
+    final_ret = local_ckpt
+    if local_ckpt.resolve() != dst_path.resolve():
+        try:
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = dst_path.with_suffix(dst_path.suffix + f".cp.{os.getpid()}")
+            shutil.copyfile(local_ckpt, tmp_dst)
+            os.replace(tmp_dst, dst_path)
+            print(f"  [WS-LORA] Mirrored {local_ckpt.name} -> {dst_path}", flush=True)
+            if not keep_local_nvme:
+                final_ret = dst_path
+                if uploaded_hf:
+                    local_ckpt.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"  [WS-LORA WARN] Mirror to {dst_path} failed (safe on NVMe/HF): {exc}", flush=True)
+            final_ret = local_ckpt
+    return final_ret, diag
+
+
 def sample_dual_regime_timesteps(
     batch_size: int,
     *,
@@ -288,12 +372,15 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
     run_tag = str(args.run_tag).strip()
     final_g8 = out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_phema_g8.safetensors"
     final_g16 = out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_phema_g16.safetensors"
+    final_adapter_g8 = out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_oplora_adapter_g8.safetensors"
+    final_adapter_g16 = out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_oplora_adapter_g16.safetensors"
 
     st_j = json.loads(Path(args.latent_stats_json).read_text(encoding="utf-8"))
     mean_32 = torch.tensor(st_j.get("mean_32") or st_j["mean"], dtype=torch.float32)
     std_32 = torch.tensor(st_j.get("std_32") or st_j["std"], dtype=torch.float32)
 
     saved_g8_for_eval: Optional[Path] = None
+    saved_adapter_g8_for_eval: Optional[Path] = None
     if args.mode in ("all", "train"):
         # Verify parent checkpoint SHA-256 identity when local file (per bmo d6e7d8f)
         resume_sha = ""
@@ -655,17 +742,32 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
 
                 if int(args.save_every) > 0 and (step + 1) % int(args.save_every) == 0 and (step + 1) < steps:
                     if rank == 0:
-                        ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_phema_g8.safetensors"
                         nvme_d = Path(args.nvme_ckpt_dir) if str(args.nvme_ckpt_dir or "").strip() else None
-                        _save_v21_checkpoint_nvme_first(
-                            dit, phema, ckpt_mid, gamma=8.0,
-                            metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(step + 1)},
-                            nvme_dir=nvme_d,
-                            hf_tok=(hf_tok if (args.upload_hf and args.upload_mid_ckpts) else ""),
-                            hf_repo=args.hf_upload_repo,
-                            hf_path_in_repo=f"stages/{run_tag}/{ckpt_mid.name}",
-                            keep_local_nvme=False,
-                        )
+                        if use_oplora and not bool(args.oplora_save_merged):
+                            ad_dt = torch.bfloat16 if str(args.oplora_adapter_dtype) == "bf16" else torch.float32
+                            ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_oplora_adapter_g8.safetensors"
+                            _save_oplora_adapter_nvme_first(
+                                dit, phema, ckpt_mid, gamma=8.0, dtype=ad_dt,
+                                parent_ckpt=str(args.resume_ckpt),
+                                parent_ckpt_sha256=resume_sha,
+                                metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(step + 1), "energy_threshold": str(args.oplora_energy_threshold)},
+                                nvme_dir=nvme_d,
+                                hf_tok=(hf_tok if (args.upload_hf and args.upload_mid_ckpts) else ""),
+                                hf_repo=args.hf_upload_repo,
+                                hf_path_in_repo=f"loras/{run_tag}/{ckpt_mid.name}",
+                                keep_local_nvme=False,
+                            )
+                        else:
+                            ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_phema_g8.safetensors"
+                            _save_v21_checkpoint_nvme_first(
+                                dit, phema, ckpt_mid, gamma=8.0,
+                                metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(step + 1)},
+                                nvme_dir=nvme_d,
+                                hf_tok=(hf_tok if (args.upload_hf and args.upload_mid_ckpts) else ""),
+                                hf_repo=args.hf_upload_repo,
+                                hf_path_in_repo=f"stages/{run_tag}/{ckpt_mid.name}",
+                                keep_local_nvme=False,
+                            )
                         print(f"  [CKPT] Saved {ckpt_mid.name}", flush=True)
                     if dist.is_initialized():
                         dist.barrier()
@@ -682,30 +784,86 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         if rank == 0:
             oplora_live_diag = measure_oplora_diagnostics(dit) if use_oplora else {}
             nvme_d = Path(args.nvme_ckpt_dir) if str(args.nvme_ckpt_dir or "").strip() else None
-            saved_g8, merge_diag_g8, merged_sd_g8 = _save_v21_checkpoint_nvme_first(
-                dit, phema, final_g8, gamma=8.0,
-                metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "8.0"},
-                nvme_dir=nvme_d,
-                hf_tok=(hf_tok if args.upload_hf else ""),
-                hf_repo=args.hf_upload_repo,
-                hf_path_in_repo=f"stages/{run_tag}/{final_g8.name}",
-                keep_local_nvme=(args.mode == "all"),
-            )
-            saved_g8_for_eval = saved_g8
-            weight_diag = measure_dit_weight_diagnostics(merged_sd_g8, base_sd=base_ref_sd, device=device, prefix="model.")
-            del merged_sd_g8
+            ad_dt = torch.bfloat16 if str(args.oplora_adapter_dtype) == "bf16" else torch.float32
+            saved_adapter_g8: Optional[Path] = None
+            saved_adapter_g16_str = ""
+            adapter_diag_g8: Dict[str, Any] = {}
+            saved_g8: Optional[Path] = None
             saved_g16_str = ""
-            if not bool(args.skip_g16):
-                saved_g16, _, _ = _save_v21_checkpoint_nvme_first(
-                    dit, phema, final_g16, gamma=16.0,
-                    metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "16.0"},
+            merge_diag_g8: Dict[str, Any] = {}
+
+            if use_oplora:
+                saved_adapter_g8, adapter_diag_g8 = _save_oplora_adapter_nvme_first(
+                    dit, phema, final_adapter_g8, gamma=8.0, dtype=ad_dt,
+                    parent_ckpt=str(args.resume_ckpt),
+                    parent_ckpt_sha256=resume_sha,
+                    metadata={
+                        "codename": "chicken-run-v2.1",
+                        "run_tag": run_tag,
+                        "step": str(steps),
+                        "gamma": "8.0",
+                        "energy_threshold": str(args.oplora_energy_threshold),
+                        "target_scope": str(args.oplora_scope),
+                    },
                     nvme_dir=nvme_d,
                     hf_tok=(hf_tok if args.upload_hf else ""),
                     hf_repo=args.hf_upload_repo,
-                    hf_path_in_repo=f"stages/{run_tag}/{final_g16.name}",
-                    keep_local_nvme=False,
+                    hf_path_in_repo=f"loras/{run_tag}/{final_adapter_g8.name}",
+                    keep_local_nvme=(args.mode == "all"),
                 )
-                saved_g16_str = str(saved_g16)
+                saved_adapter_g8_for_eval = saved_adapter_g8
+                if not bool(args.skip_g16):
+                    saved_ad16, _ = _save_oplora_adapter_nvme_first(
+                        dit, phema, final_adapter_g16, gamma=16.0, dtype=ad_dt,
+                        parent_ckpt=str(args.resume_ckpt),
+                        parent_ckpt_sha256=resume_sha,
+                        metadata={
+                            "codename": "chicken-run-v2.1",
+                            "run_tag": run_tag,
+                            "step": str(steps),
+                            "gamma": "16.0",
+                            "energy_threshold": str(args.oplora_energy_threshold),
+                            "target_scope": str(args.oplora_scope),
+                        },
+                        nvme_dir=nvme_d,
+                        hf_tok=(hf_tok if args.upload_hf else ""),
+                        hf_repo=args.hf_upload_repo,
+                        hf_path_in_repo=f"loras/{run_tag}/{final_adapter_g16.name}",
+                        keep_local_nvme=False,
+                    )
+                    saved_adapter_g16_str = str(saved_ad16)
+
+            if (not use_oplora) or bool(args.oplora_save_merged):
+                saved_g8, merge_diag_g8, merged_sd_g8 = _save_v21_checkpoint_nvme_first(
+                    dit, phema, final_g8, gamma=8.0,
+                    metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "8.0"},
+                    nvme_dir=nvme_d,
+                    hf_tok=(hf_tok if args.upload_hf else ""),
+                    hf_repo=args.hf_upload_repo,
+                    hf_path_in_repo=f"stages/{run_tag}/{final_g8.name}",
+                    keep_local_nvme=(args.mode == "all"),
+                )
+                saved_g8_for_eval = saved_g8
+                weight_diag = measure_dit_weight_diagnostics(merged_sd_g8, base_sd=base_ref_sd, device=device, prefix="model.")
+                del merged_sd_g8
+                if not bool(args.skip_g16):
+                    saved_g16, _, _ = _save_v21_checkpoint_nvme_first(
+                        dit, phema, final_g16, gamma=16.0,
+                        metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "16.0"},
+                        nvme_dir=nvme_d,
+                        hf_tok=(hf_tok if args.upload_hf else ""),
+                        hf_repo=args.hf_upload_repo,
+                        hf_path_in_repo=f"stages/{run_tag}/{final_g16.name}",
+                        keep_local_nvme=False,
+                    )
+                    saved_g16_str = str(saved_g16)
+            else:
+                # Adapter-only OP-LoRA mode: compute spectral diagnostics in memory without writing a 2.85GB fused copy!
+                merged_sd_mem, merge_diag_g8 = extract_merged_phema_state_dict(dit, phema, gamma=8.0, prefix="model.")
+                weight_diag = measure_dit_weight_diagnostics(merged_sd_mem, base_sd=base_ref_sd, device=device, prefix="model.")
+                del merged_sd_mem
+
+            primary_saved_name = saved_g8.name if saved_g8 is not None else (saved_adapter_g8.name if saved_adapter_g8 is not None else "unknown")
             train_rec = {
                 "codename": "chicken-run-v2.1",
                 "run_tag": run_tag,
@@ -717,7 +875,10 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "notch_c2": float(args.notch_c2),
                 "notch_c4": float(args.notch_c4),
                 "oplora_stats": oplora_stats,
+                "oplora_save_merged": bool(args.oplora_save_merged),
+                "oplora_adapter_dtype": str(args.oplora_adapter_dtype),
                 "oplora_live_diagnostics": oplora_live_diag,
+                "oplora_adapter_diagnostics": adapter_diag_g8,
                 "oplora_merge_diagnostics": merge_diag_g8,
                 "weight_diagnostics": weight_diag,
                 "steps": steps,
@@ -745,9 +906,13 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "grad_end": round(float(np.mean(hist_grad[-40:])), 5) if hist_grad else None,
                 "anchor_end": round(float(np.mean(hist_anc[-40:])), 5) if hist_anc else None,
                 "l3d_end": round(float(np.mean(hist_l3d[-40:])), 5) if hist_l3d else None,
-                "final_g8_ckpt": str(saved_g8),
-                "final_g8_sha256": _sha256_file(saved_g8) if saved_g8.is_file() else "",
+                "final_g8_ckpt": str(saved_g8) if saved_g8 is not None else "",
+                "final_g8_sha256": (_sha256_file(saved_g8) if (saved_g8 is not None and saved_g8.is_file()) else ""),
                 "final_g16_ckpt": saved_g16_str,
+                "final_adapter_g8_ckpt": str(saved_adapter_g8) if saved_adapter_g8 is not None else "",
+                "final_adapter_g8_sha256": (_sha256_file(saved_adapter_g8) if (saved_adapter_g8 is not None and saved_adapter_g8.is_file()) else ""),
+                "final_adapter_g8_mb": round(saved_adapter_g8.stat().st_size / 1e6, 2) if (saved_adapter_g8 is not None and saved_adapter_g8.is_file()) else 0.0,
+                "final_adapter_g16_ckpt": saved_adapter_g16_str,
                 "realized_trait_telemetry": trait_tel,
                 "realized_replay_telemetry": replay_tel,
             }
@@ -756,7 +921,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             rec_nvme.parent.mkdir(parents=True, exist_ok=True)
             rec_nvme.write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
             print(
-                f"[V2.1 TRAIN DONE] {saved_g8.name} saved in {wall_s/60.0:.1f}m ({wall_s/max(1,steps):.2f}s/st) | "
+                f"[V2.1 TRAIN DONE] {primary_saved_name} saved in {wall_s/60.0:.1f}m ({wall_s/max(1,steps):.2f}s/st) | "
                 f"erank={weight_diag.get('mean_block_erank')} rel_dw={weight_diag.get('mean_rel_dw_norm_vs_base')} "
                 f"patch_out_sn={weight_diag.get('patch_out_spectral_norm')}",
                 flush=True,
@@ -792,11 +957,19 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
 
     # End-of-run Dual Evaluation Gate on Rank 0: Core v2 256-holdout + Unified v2.1 Trait Battery!
     if args.mode in ("all", "eval") and rank == 0:
-        # Per bmo f369820: in all-mode ALWAYS prefer the verified just-saved local NVMe g8 checkpoint!
+        eval_adapter_specs = parse_oplora_adapter_specs(str(getattr(args, "eval_oplora_adapters", "") or ""))
         if args.eval_ckpt:
             eval_ckpt = Path(args.eval_ckpt)
         elif saved_g8_for_eval is not None and saved_g8_for_eval.is_file():
+            # Per bmo f369820: in all-mode ALWAYS prefer the verified just-saved local NVMe g8 checkpoint!
             eval_ckpt = saved_g8_for_eval
+        elif saved_adapter_g8_for_eval is not None and saved_adapter_g8_for_eval.is_file():
+            # Adapter-only OP-LoRA mode: evaluate base checkpoint + standalone ~126MB adapter in memory!
+            eval_ckpt = Path(args.resume_ckpt)
+            if not eval_adapter_specs:
+                eval_adapter_specs = [(str(saved_adapter_g8_for_eval), 1.0)]
+        elif eval_adapter_specs:
+            eval_ckpt = Path(args.resume_ckpt)
         else:
             eval_ckpt = final_g8
         if not eval_ckpt.is_file():
@@ -846,9 +1019,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 except Exception as exc:
                     print(f"[HF WARN] {exc}", flush=True)
 
+        eval_adapters_cli = ",".join(f"{p}:{s}" for p, s in eval_adapter_specs)
+        adapter_banner = f" + adapters=[{eval_adapters_cli}]" if eval_adapters_cli else ""
         if not args.skip_core_v2_eval:
             (out_dir / "eval_core_v2").mkdir(parents=True, exist_ok=True)
-            print(f"\n=== [EVAL 1/2] Core v2 256-Holdout Zero-Regression Gate on {eval_ckpt.name} ===", flush=True)
+            print(f"\n=== [EVAL 1/2] Core v2 256-Holdout Zero-Regression Gate on {eval_ckpt.name}{adapter_banner} ===", flush=True)
             v2t.evaluate_v2_stage_gate(
                 ckpt_path=eval_ckpt,
                 cache_root=Path(args.replay_cache_dir),
@@ -860,10 +1035,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 out_dir=out_dir / "eval_core_v2",
                 device=device,
                 hf_token=hf_tok,
+                oplora_adapters=eval_adapter_specs,
             )
         if not args.skip_trait_eval:
             (out_dir / "eval_v21_traits").mkdir(parents=True, exist_ok=True)
-            print(f"\n=== [EVAL 2/2] Unified v2.1 Master Trait Battery (156 imgs + Pass D5 Limb Audit) ===", flush=True)
+            print(f"\n=== [EVAL 2/2] Unified v2.1 Master Trait Battery (156 imgs + Pass D5 Limb Audit){adapter_banner} ===", flush=True)
             eval_cmd = [
                 sys.executable, "-u", str(_ROOT / "scripts" / "eval_v2_trait_weakness_battery.py"),
                 "--ckpt", str(eval_ckpt),
@@ -877,6 +1053,8 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "--flow-shift", str(args.flow_shift),
                 "--include-v21-extended",
             ]
+            if eval_adapters_cli:
+                eval_cmd.extend(["--oplora-adapters", eval_adapters_cli])
             subprocess.check_call(eval_cmd)
 
     return 0
@@ -891,6 +1069,7 @@ def main() -> int:
     ap.add_argument("--expected-resume-sha256", default="")
     ap.add_argument("--teacher-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
     ap.add_argument("--eval-ckpt", default="")
+    ap.add_argument("--eval-oplora-adapters", default="", help="Comma-separated standalone OP-LoRA adapter specs (`path[:scale],...`) for --mode eval.")
     ap.add_argument("--trait-cache-dir", default="/workspace/caches/core_v2_1_traits")
     ap.add_argument("--replay-cache-dir", default="/workspace/caches/core_v2_unified")
     ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
@@ -910,6 +1089,13 @@ def main() -> int:
     ap.add_argument("--oplora-alpha", type=float, default=64.0)
     ap.add_argument("--oplora-energy-threshold", type=float, default=0.55)
     ap.add_argument("--oplora-scope", choices=("blocks_and_scene", "blocks_only"), default="blocks_and_scene")
+    ap.add_argument("--oplora-adapter-dtype", choices=("fp32", "bf16"), default="fp32")
+    ap.add_argument(
+        "--oplora-save-merged",
+        action="store_true",
+        default=False,
+        help="Opt-in: also save/upload a 2.85GB fused core checkpoint alongside the standalone OP-LoRA adapter (default False).",
+    )
     ap.add_argument("--sync-rotate", action="store_true", default=False)
     ap.add_argument("--steps", type=int, default=3800)
     ap.add_argument("--micro-batch", type=int, default=8)
