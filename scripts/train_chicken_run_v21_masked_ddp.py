@@ -186,7 +186,7 @@ def _save_v21_checkpoint_nvme_first(
         try:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_dst = dst_path.with_suffix(dst_path.suffix + f".cp.{os.getpid()}")
-            shutil.copy2(local_ckpt, tmp_dst)
+            shutil.copyfile(local_ckpt, tmp_dst)
             os.replace(tmp_dst, dst_path)
             print(f"  [WS-CKPT] Mirrored {local_ckpt.name} -> {dst_path}", flush=True)
             if (not keep_local_nvme) and uploaded_hf:
