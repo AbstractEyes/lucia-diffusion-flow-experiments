@@ -739,6 +739,13 @@ class CoreV2WindowedStore:
         self._pinned_donors: Dict[str, _LoadedShardBundle] = {}
         self._bucket_entries: Dict[str, List[Tuple[_LoadedShardBundle, int, int]]] = {}
         self._bucket_cdf: Dict[str, np.ndarray] = {}
+        self._bucket_source: Dict[str, str] = {}
+        self._tel_active_draws: int = 0
+        self._tel_donor_draws: int = 0
+        self._tel_sub_draws: int = 0
+        self._tel_req_buckets: collections.Counter = collections.Counter()
+        self._tel_deliv_buckets: collections.Counter = collections.Counter()
+        self._tel_split_draws: collections.Counter = collections.Counter()
         self._ensure_bucket_donors()
         self._rebuild_active_tables()
 
@@ -748,31 +755,43 @@ class CoreV2WindowedStore:
         self._pending_futs: List[concurrent.futures.Future] = []
 
     def _ensure_bucket_donors(self) -> None:
-        """Pin 1 donor shard per stage bucket with largest count when rolling windows are smaller than corpus."""
+        """Pin 1 eligible donor shard per stage bucket with largest count when rolling windows are smaller than corpus."""
         if self._full_resident:
             return
         active_by_id = {b.shard_id: b for b in self._active}
+        eligible_specs = [
+            sp for sp in self.avail_specs
+            if float(self.split_weight_mults.get(sp["split_name"], 1.0)) > 0.0
+        ]
+        if not eligible_specs:
+            return
         for bname in self.bucket_names:
-            # Find shard with most train rows for this bucket
-            best_sp = max(
-                self.avail_specs,
+            cands = sorted(
+                (sp for sp in eligible_specs if int(sp["bucket_counts"][self.stage].get(bname, 0)) > 0),
                 key=lambda sp: int(sp["bucket_counts"][self.stage].get(bname, 0)),
+                reverse=True,
             )
-            if int(best_sp["bucket_counts"][self.stage].get(bname, 0)) <= 0:
-                continue
-            sid = int(best_sp["shard_id"])
-            if sid in active_by_id:
-                self._pinned_donors[bname] = active_by_id[sid]
-            else:
-                self._pinned_donors[bname] = _load_one_shard_bundle(
+            for best_sp in cands:
+                sid = int(best_sp["shard_id"])
+                bdl = active_by_id.get(sid) or _load_one_shard_bundle(
                     self.cache_root, sid, best_sp["split_name"], self.stage,
                     persist_nvme_subdir="replay_donors",
                 )
+                d_mult = float(self.split_weight_mults.get(bdl.split_name, 1.0))
+                has_elig = d_mult > 0.0 and any(
+                    bn == bname and (not bdl.holdout[loc_r]) and (float(bdl.weights[loc_r]) * d_mult > 0.0)
+                    for loc_r, (bn, _) in bdl.lat_row_pos.items()
+                )
+                if has_elig:
+                    self._pinned_donors[bname] = bdl
+                    break
 
     def _refill_queue(self) -> None:
-        """Build a stratified-interleaved shard permutation covering all 32 splits evenly across every slice."""
+        """Build a stratified-interleaved shard permutation covering all eligible splits evenly across every slice."""
         by_sp: Dict[str, List[int]] = collections.defaultdict(list)
         for sp in self.avail_specs:
+            if float(self.split_weight_mults.get(sp["split_name"], 1.0)) <= 0.0:
+                continue
             by_sp[sp["split_name"]].append(int(sp["shard_id"]))
         for sids in by_sp.values():
             self._order_rng.shuffle(sids)
@@ -803,9 +822,8 @@ class CoreV2WindowedStore:
     def _rebuild_active_tables(self) -> None:
         b_entries: Dict[str, List[Tuple[_LoadedShardBundle, int, int]]] = collections.defaultdict(list)
         b_weights: Dict[str, List[float]] = collections.defaultdict(list)
-        seen_sids: set = set()
+        b_source: Dict[str, str] = {}
         for bdl in self._active:
-            seen_sids.add(bdl.shard_id)
             sp_mult = float(self.split_weight_mults.get(bdl.split_name, 1.0))
             if sp_mult <= 0.0:
                 continue
@@ -817,12 +835,15 @@ class CoreV2WindowedStore:
                     continue
                 b_entries[bname].append((bdl, loc_r, lat_pos))
                 b_weights[bname].append(w)
+                b_source[bname] = "active"
 
-        # Guarantee every stage bucket stays populated (for DDP rank shape lock!) via pinned donor fallback
+        # Guarantee every stage bucket stays populated (for DDP rank shape lock!) via strictly eligible pinned donor fallback
         for bname, donor in self._pinned_donors.items():
             if len(b_entries.get(bname, ())) > 0:
                 continue
-            d_mult = max(1e-6, float(self.split_weight_mults.get(donor.split_name, 1.0)))
+            d_mult = float(self.split_weight_mults.get(donor.split_name, 1.0))
+            if d_mult <= 0.0:
+                continue
             for loc_r, (bn, lat_pos) in donor.lat_row_pos.items():
                 if bn != bname or donor.holdout[loc_r]:
                     continue
@@ -831,25 +852,43 @@ class CoreV2WindowedStore:
                     continue
                 b_entries[bname].append((donor, loc_r, lat_pos))
                 b_weights[bname].append(w)
+            if len(b_entries.get(bname, ())) > 0:
+                b_source[bname] = "donor"
 
         b_cdf: Dict[str, np.ndarray] = {}
         for bname, ws in b_weights.items():
             arr = np.asarray(ws, dtype=np.float64)
             s = float(arr.sum())
             if s <= 0.0:
-                arr = np.ones_like(arr) / max(1, len(arr))
-            else:
-                arr = arr / s
+                continue
+            arr = arr / s
             cdf = np.cumsum(arr)
             cdf[-1] = 1.0
             b_cdf[bname] = cdf
 
-        self._bucket_entries = dict(b_entries)
+        self._bucket_entries = {bn: v for bn, v in b_entries.items() if bn in b_cdf}
         self._bucket_cdf = b_cdf
+        self._bucket_source = b_source
 
     def active_bucket_counts(self) -> Dict[str, int]:
         with self._lock:
             return {bn: len(v) for bn, v in sorted(self._bucket_entries.items())}
+
+    def realized_telemetry(self) -> Dict[str, Any]:
+        with self._lock:
+            tot = self._tel_active_draws + self._tel_donor_draws + self._tel_sub_draws
+            return {
+                "rank": self.rank,
+                "total_row_draws": tot,
+                "active_draws": self._tel_active_draws,
+                "donor_draws": self._tel_donor_draws,
+                "bucket_sub_draws": self._tel_sub_draws,
+                "donor_frac": round(self._tel_donor_draws / max(1, tot), 6),
+                "sub_frac": round(self._tel_sub_draws / max(1, tot), 6),
+                "requested_buckets": dict(self._tel_req_buckets),
+                "delivered_buckets": dict(self._tel_deliv_buckets),
+                "split_draws": dict(self._tel_split_draws.most_common()),
+            }
 
     def start_async_rotation(self) -> None:
         """Kick off background prefetch of `rotate_count` fresh shards."""
@@ -920,12 +959,27 @@ class CoreV2WindowedStore:
         `ThreeLevelModalityMix` (`off / quick / medium / deep` + `10% uncond`), and resolution-invariant 3D."""
         with self._lock:
             use_bname = bucket_name
+            substituted = False
             if use_bname not in self._bucket_entries or not self._bucket_entries[use_bname]:
-                # Fallback to nearest populated bucket in active window (preserves safety on tiny test caches)
-                use_bname = max(self._bucket_entries.keys(), key=lambda bn: len(self._bucket_entries[bn]))
+                if not self._bucket_entries:
+                    raise RuntimeError("CoreV2WindowedStore has zero eligible rows across all buckets")
+                # Deterministic tie-break by canonical bucket name (rank-consistent!)
+                use_bname = sorted(self._bucket_entries.keys(), key=lambda bn: (-len(self._bucket_entries[bn]), bn))[0]
+                substituted = True
             entries = self._bucket_entries[use_bname]
             cdf = self._bucket_cdf[use_bname]
-            chosen = [entries[int(np.searchsorted(cdf, rng.random(), side="right"))] for _ in range(batch_size)]
+            src_kind = "sub" if substituted else self._bucket_source.get(use_bname, "active")
+            chosen = [entries[min(int(np.searchsorted(cdf, rng.random(), side="right")), len(entries) - 1)] for _ in range(batch_size)]
+            self._tel_req_buckets[bucket_name] += batch_size
+            self._tel_deliv_buckets[use_bname] += batch_size
+            if src_kind == "sub":
+                self._tel_sub_draws += batch_size
+            elif src_kind == "donor":
+                self._tel_donor_draws += batch_size
+            else:
+                self._tel_active_draws += batch_size
+            for bdl, _, _ in chosen:
+                self._tel_split_draws[bdl.split_name] += 1
 
         spec = ALL_CHICKEN_BUCKETS[use_bname]
         lat_h, lat_w = spec.lat_h, spec.lat_w

@@ -1,0 +1,284 @@
+"""CPU unit & invariant tests for `svd_oplora.py` and `bmo` sampler eligibility/telemetry fixes."""
+from __future__ import annotations
+
+import collections
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+_EXP_ROOT = Path(__file__).resolve().parents[1]
+for p in (
+    str(_EXP_ROOT / "src"),
+    str(_EXP_ROOT / "scripts"),
+    "/home/antigravity/AbstractEyes/geofractal/src",
+    "/home/antigravity/AbstractEyes/geolip-svd-triton",
+):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from geofractal.model.unified_flow_dit import PostHocEMA, UnifiedFlowDiT, UnifiedFlowDiTConfig
+from lucia_flow_exp.chicken_run.core_v2_store import CoreV2WindowedStore, _LoadedShardBundle
+from lucia_flow_exp.chicken_run.svd_oplora import (
+    DifferentialSVDMuonAdamOptimizer,
+    attach_oplora_to_dit,
+    build_oplora_param_groups,
+    extract_merged_phema_state_dict,
+    measure_dit_weight_diagnostics,
+    measure_oplora_diagnostics,
+)
+from lucia_flow_exp.chicken_run.v21_trait_store import V21TraitWindowedStore, _LoadedV21Shard
+
+
+@pytest.mark.parametrize("backend", ["torch_ns5_bf16", "triton_ns7_s8_fp16", "triton_pe7_notch_s8_fp16"])
+def test_svd_muon_rms_parity_and_step(backend: str) -> None:
+    torch.manual_seed(1234)
+    w_sq = nn.Parameter(torch.randn(64, 64))
+    w_tall = nn.Parameter(torch.randn(192, 64))
+    w_wide = nn.Parameter(torch.randn(64, 192))
+    w_readout = nn.Parameter(torch.randn(16, 64))
+    b_1d = nn.Parameter(torch.zeros(64))
+
+    lr_muon = 1.5e-4
+    lr_adam = 5e-5
+    groups = [
+        {"name": "trunk_muon", "params": [w_sq, w_tall, w_wide], "lr": lr_muon, "weight_decay": 0.0, "muon": True},
+        {"name": "readout_adam", "params": [w_readout, b_1d], "lr": lr_adam, "weight_decay": 0.0, "muon": False},
+    ]
+    opt = DifferentialSVDMuonAdamOptimizer(
+        groups,
+        muon_backend=backend,
+        polar_lower_bound=2e-4,
+        notch_c2=0.35,
+        notch_c4=0.0,
+        target_rms=0.2,
+    )
+
+    for step in range(3):
+        opt.zero_grad(set_to_none=True)
+        w_sq.grad = torch.randn_like(w_sq)
+        w_tall.grad = torch.randn_like(w_tall)
+        w_wide.grad = torch.randn_like(w_wide)
+        w_readout.grad = torch.randn_like(w_readout)
+        b_1d.grad = torch.randn_like(b_1d)
+
+        prev = [p.detach().clone() for p in (w_sq, w_tall, w_wide)]
+        opt.step()
+
+        for p, p0 in zip((w_sq, w_tall, w_wide), prev):
+            assert torch.isfinite(p).all()
+            rms_step = float((p.detach() - p0).pow(2).mean().sqrt().item())
+            if backend != "torch_ns5_bf16":
+                # Exact target_rms=0.2 -> RMS(step) == 0.2 * lr across square AND rectangular shapes!
+                assert abs(rms_step - 0.2 * lr_muon) / (0.2 * lr_muon) < 0.02, f"{backend} rms={rms_step}"
+            else:
+                assert rms_step > 0.0
+    assert torch.isfinite(w_readout).all() and w_readout.norm().item() > 0.0
+    assert torch.isfinite(b_1d).all() and b_1d.abs().sum().item() > 0.0
+
+    # Zero LR scale freeze check
+    opt.set_lr_scale(0.0)
+    snap = w_sq.detach().clone()
+    w_sq.grad = torch.randn_like(w_sq)
+    opt.step()
+    assert torch.equal(w_sq.detach(), snap)
+
+
+def test_oplora_zero_birth_grad_ckpt_phema_and_exact_fp64_merge() -> None:
+    torch.manual_seed(77)
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=16,
+        hidden_dim=64,
+        cond_dim=64,
+        num_layers=2,
+        num_heads=4,
+        mlp_ratio=2.0,
+    )
+    dit = UnifiedFlowDiT(cfg)
+    # Simulate pretrained checkpoint: UnifiedFlowDiT zero-inits patch_out & ada_ln at birth,
+    # whereas pretrained v2.1-r3 has non-zero output/gate weights.
+    with torch.no_grad():
+        nn.init.normal_(dit.patch_out.weight, std=0.05)
+        for blk in dit.blocks:
+            nn.init.normal_(blk.ada_ln.weight, std=0.05)
+    base_keys = sorted(f"model.{k}" for k in dit.state_dict().keys())
+    base_ref = {f"model.{k}": v.detach().clone() for k, v in dit.state_dict().items()}
+
+    x = torch.randn(2, 4, 16)
+    t = torch.tensor([0.25, 0.75])
+    cond = torch.randn(2, 6, 64)
+    cmask = torch.ones(2, 6, dtype=torch.bool)
+
+    dit.eval()
+    with torch.no_grad():
+        out_before = dit(x, t, 2, 2, cond=cond, cond_valid_mask=cmask)
+        out_before = out_before[0] if isinstance(out_before, tuple) else out_before
+
+    stats, lora_params = attach_oplora_to_dit(
+        dit,
+        rank=8,
+        alpha=8.0,
+        energy_threshold=0.55,
+        target_scope="blocks_only",
+    )
+    assert stats["n_wrapped_layers"] == 8  # 2 blocks * (qkv, proj, w1, w2)
+    assert stats["trainable_params"] == sum(p.numel() for p in lora_params)
+    assert all(not p.requires_grad for n, p in dit.named_parameters() if "lora_" not in n)
+
+    # Strict 0.0 delta at birth
+    dit.eval()
+    with torch.no_grad():
+        out_birth = dit(x, t, 2, 2, cond=cond, cond_valid_mask=cmask)
+        out_birth = out_birth[0] if isinstance(out_birth, tuple) else out_birth
+    assert float((out_birth - out_before).abs().max().item()) == 0.0
+
+    # Gradient flow through gradient checkpointing (use_reentrant=False) even when patch_in is frozen!
+    dit.train()
+    dit.set_gradient_checkpointing(True, every=1)
+    groups = build_oplora_param_groups(dit, lr=1e-2, weight_decay=0.0)
+    opt = DifferentialSVDMuonAdamOptimizer(groups, muon_backend="torch_ns5_bf16")
+    phema = PostHocEMA(dit, gammas=(8.0,))
+
+    base_qkv_snap = dit.blocks[0].qkv.base.weight.detach().clone()
+    for _ in range(4):
+        opt.zero_grad(set_to_none=True)
+        pred = dit(x, t, 2, 2, cond=cond, cond_valid_mask=cmask)
+        pred = pred[0] if isinstance(pred, tuple) else pred
+        loss = (pred - torch.ones_like(pred)).pow(2).mean()
+        loss.backward()
+        assert dit.blocks[0].qkv.lora_B.grad is not None and dit.blocks[0].qkv.lora_B.grad.abs().max().item() > 0.0
+        opt.step()
+        phema.update(dit)
+
+    # Frozen base weights strictly untouched
+    assert torch.equal(dit.blocks[0].qkv.base.weight.detach(), base_qkv_snap)
+
+    # Live subspace leak check
+    live_diag = measure_oplora_diagnostics(dit)
+    assert live_diag["n_oplora_layers"] == 8
+    assert live_diag["max_subspace_leak"] < 1e-5, f"Live subspace leak too high: {live_diag}"
+    assert live_diag["mean_rel_dw_norm"] > 0.0
+
+    # Exact fp64 pHEMA merge -> clean original keys & functional equivalence!
+    merged_sd, merge_diag = extract_merged_phema_state_dict(dit, phema, gamma=8.0, prefix="model.")
+    assert sorted(merged_sd.keys()) == base_keys
+    assert merge_diag["merged_oplora_layers"] == 8
+    assert merge_diag["merged_max_subspace_leak"] < 1e-12, f"Merged fp64 leak too high: {merge_diag}"
+
+    # Verify fresh unwrapped UnifiedFlowDiT reproduces pHEMA wrapped model output
+    fresh = UnifiedFlowDiT(cfg).eval()
+    fresh.load_state_dict({k[len("model."):]: v for k, v in merged_sd.items()}, strict=True)
+    # Apply phema shadow to wrapped dit to compare apples-to-apples
+    with torch.no_grad():
+        dit.eval()
+        dit.load_state_dict(phema.shadows[8.0], strict=False)
+        out_wrapped_ema = dit(x, t, 2, 2, cond=cond, cond_valid_mask=cmask)
+        out_wrapped_ema = out_wrapped_ema[0] if isinstance(out_wrapped_ema, tuple) else out_wrapped_ema
+        out_fresh_merged = fresh(x, t, 2, 2, cond=cond, cond_valid_mask=cmask)
+        out_fresh_merged = out_fresh_merged[0] if isinstance(out_fresh_merged, tuple) else out_fresh_merged
+    diff_merge = float((out_wrapped_ema - out_fresh_merged).abs().max().item())
+    assert diff_merge < 1e-5, f"Merged model output mismatch: {diff_merge}"
+
+    wdiag = measure_dit_weight_diagnostics(merged_sd, base_sd=base_ref, prefix="model.")
+    assert wdiag["mean_block_erank"] > 1.0
+    assert wdiag["mean_rel_dw_norm_vs_base"] > 0.0
+
+
+def _make_fake_v21_shard(shard_id: int, split_name: str, rows: list[tuple[str, str, float]]) -> _LoadedV21Shard:
+    by_bkt: dict[str, list[int]] = collections.defaultdict(list)
+    weights = []
+    leaves = []
+    for i, (bn, leaf, w) in enumerate(rows):
+        by_bkt[bn].append(i)
+        weights.append(w)
+        leaves.append(leaf)
+    vis = {"row_indices_by_bucket": {bn: torch.tensor(idxs, dtype=torch.long) for bn, idxs in by_bkt.items()}}
+    txt = {"base_weight": torch.tensor(weights, dtype=torch.float32), "trie_leaves": leaves}
+    return _LoadedV21Shard(shard_id, split_name, vis, {}, txt)
+
+
+def _make_fake_replay_shard(shard_id: int, split_name: str, rows: list[tuple[str, float, bool]]) -> _LoadedShardBundle:
+    bdl = object.__new__(_LoadedShardBundle)
+    bdl.shard_id = int(shard_id)
+    bdl.split_name = str(split_name)
+    bdl.weights = np.asarray([w for _, w, _ in rows], dtype=np.float64)
+    bdl.holdout = np.asarray([ho for _, _, ho in rows], dtype=bool)
+    bdl.lat_row_pos = {i: (bn, i) for i, (bn, _, _) in enumerate(rows)}
+    return bdl
+
+
+def test_bmo_trait_store_donor_weights_and_hard_eligibility() -> None:
+    """Pins all 4 bmo 5b429ac cases on V21TraitWindowedStore:
+    1) active eligible rows, 2) soft-weight donor preserves 2.5 vs 0.9 ratio (~73.5%/26.5%),
+    3) zero-weight split donor strictly excluded, 4) missing bucket substitutes deterministically.
+    """
+    store = object.__new__(V21TraitWindowedStore)
+    store.rank = 0
+    store.split_weight_mults = {"good_split": 1.0, "quarantined_zero": 0.0}
+    store.leaf_weight_mults = {"hands_boost": 2.5, "base_calm": 0.9, "dead_leaf": 0.0}
+    store._lock = __import__("threading").Lock()
+    store._tel_active_draws = 0
+    store._tel_donor_draws = 0
+    store._tel_sub_draws = 0
+    store._tel_req_buckets = collections.Counter()
+    store._tel_deliv_buckets = collections.Counter()
+    store._tel_split_draws = collections.Counter()
+    store._tel_leaf_draws = collections.Counter()
+
+    # Active window has ONLY 1024x1024 eligible rows
+    active_sh = _make_fake_v21_shard(0, "good_split", [("1024x1024", "hands_boost", 1.0)])
+    # Donor for 768x1280 has 2 rows (2.5 vs 0.9) + 1 dead_leaf row (0.0)
+    donor_soft = _make_fake_v21_shard(1, "good_split", [
+        ("768x1280", "hands_boost", 1.0),
+        ("768x1280", "base_calm", 1.0),
+        ("768x1280", "dead_leaf", 1.0),
+    ])
+    # Quarantined donor for 1280x768 MUST be excluded
+    donor_zero = _make_fake_v21_shard(2, "quarantined_zero", [("1280x768", "hands_boost", 1.0)])
+
+    store._active = collections.deque([active_sh])
+    store._pinned_donors = {"768x1280": donor_soft, "1280x768": donor_zero}
+    store._rebuild_active_tables()
+
+    # Case 3: quarantined zero-weight donor MUST NOT populate 1280x768
+    assert "1280x768" not in store._bucket_entries
+    # Case 2: donor 768x1280 excludes dead_leaf and preserves exact 2.5 / (2.5 + 0.9) = 0.735294 probability!
+    assert len(store._bucket_entries["768x1280"]) == 2
+    assert store._bucket_source["768x1280"] == "donor"
+    p_boost = float(store._bucket_cdf["768x1280"][0])
+    assert abs(p_boost - (2.5 / 3.4)) < 1e-6, f"Expected 73.53%, got {p_boost}"
+
+    # Verify draw probability empirically + telemetry
+    rng = random.Random(42)
+    entries = store._bucket_entries["768x1280"]
+    cdf = store._bucket_cdf["768x1280"]
+    draws = [entries[min(int(np.searchsorted(cdf, rng.random(), side="right")), len(entries) - 1)][1] for _ in range(4000)]
+    emp_p = sum(1 for loc_r in draws if loc_r == 0) / len(draws)
+    assert abs(emp_p - (2.5 / 3.4)) < 0.025
+
+
+def test_bmo_replay_store_zero_split_excluded_from_donor() -> None:
+    """Pins bmo 5b429ac on CoreV2WindowedStore: zero-weight split NEVER supplies donor draws."""
+    store = object.__new__(CoreV2WindowedStore)
+    store.rank = 0
+    store.split_weight_mults = {"ok_split": 1.0, "zero_split": 0.0}
+    store._lock = __import__("threading").Lock()
+
+    active_sh = _make_fake_replay_shard(0, "ok_split", [("1024x1024", 1.0, False)])
+    zero_donor = _make_fake_replay_shard(1, "zero_split", [("1280x768", 1.0, False)])
+    ok_donor = _make_fake_replay_shard(2, "ok_split", [("768x1280", 2.0, False), ("768x1280", 1.0, True)])
+
+    store._active = collections.deque([active_sh])
+    store._pinned_donors = {"1280x768": zero_donor, "768x1280": ok_donor}
+    store._rebuild_active_tables()
+
+    assert "1280x768" not in store._bucket_entries
+    assert len(store._bucket_entries["768x1280"]) == 1  # holdout row excluded!
+    assert store._bucket_source["768x1280"] == "donor"
+    assert store._bucket_source["1024x1024"] == "active"

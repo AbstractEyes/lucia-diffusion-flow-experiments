@@ -1,0 +1,575 @@
+r"""SVD/Polar Triton Optimizer + Double-Sided Orthogonal-Projection LoRA (`OPLoRALinear`)
+integration for `chicken-run-v2` (`UnifiedFlowDiT-706M`).
+
+Bridges the audited `AbstractEyes/geolip-svd-triton` (`SVD001`–`SVD042`) mechanisms directly
+into `chicken-run-v2` training while keeping 100% `AutoModel` checkpoint compatibility (`674` keys):
+  1. `DifferentialSVDMuonAdamOptimizer`:
+     - `torch_ns5_bf16`: exact PyTorch `torch.optim.Muon(ns_steps=5, adjust_lr_fn="match_rms_adamw")` baseline
+     - `triton_ns7_s8_fp16`: 2-seed BEDROCK champion (`newton_schulz_polar`, `steps=7`, `schatten8_norm=True`,
+       scale-invariant `fp16` `scale_num=m^{1/4}`, `target_rms=0.2` exact RMS-matched step size)
+     - `triton_pe7_notch_s8_fp16`: Polar Express 7 (`lb=2e-4`) + Schatten-8 + `fp16` + fused Step-1
+       Polar Top-Notch ($I - c_2 \hat{G} - c_4 \hat{G}^2$), `target_rms=0.2`
+     - Shape-batched execution across all 24 DiT blocks + 12 scene conditioners; readouts, 1D norms/biases,
+       and zero-born toggle/3D gates remain on fused `torch.optim.Adam` (`wd=0.0`).
+  2. `attach_oplora_to_dit` / `extract_merged_phema_state_dict`:
+     - Wraps interior attention/MLP/scene-conditioner `nn.Linear` projections with `geolip_svd_triton.ortho.OPLoRALinear`
+       ($\Delta W = (\alpha / r) P_L (B A) P_R$, $P_L = I - U_k U_k^T$, $P_R = I - V_k V_k^T$ from exact `fp64` SVD).
+     - Strict zero-born `lora_B`, `subspace_leak < 1e-6` (`ieee_fp32_matmul(True)`), and exact `fp64` merge back
+       into a clean `674`-key `UnifiedFlowDiT` `state_dict` with zero runtime overhead.
+"""
+from __future__ import annotations
+
+import collections
+import math
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+
+VALID_MUON_BACKENDS = (
+    "torch_ns5_bf16",
+    "triton_ns7_s8_fp16",
+    "triton_pe7_notch_s8_fp16",
+)
+
+_BLOCK_LINEAR_SUFFIXES = (".qkv", ".proj", ".w1", ".w2")
+_SCENE_COND_LINEAR_SUFFIXES = (".q_proj", ".k_proj", ".v_proj", ".out_proj")
+
+
+def _clean_key(k: str) -> str:
+    return k.replace("_orig_mod.", "")
+
+
+def _import_geolip_svd():
+    try:
+        import geolip_svd_triton.dispatch as svd_dispatch
+        import geolip_svd_triton.ortho as svd_ortho
+        return svd_dispatch, svd_ortho
+    except ImportError as exc:
+        raise ImportError(
+            "geolip_svd_triton is required for SVD/Polar backends and OPLoRA. "
+            "Install via `pip install --no-deps -e /path/to/geolip-svd-triton`."
+        ) from exc
+
+
+class DifferentialSVDMuonAdamOptimizer:
+    """Drop-in replacement for `DifferentialMuonAdamOptimizer` supporting `geolip-svd-triton`
+    shape-batched `NS_7 + Schatten-8 + fp16` and `PE_7 + Polar Top-Notch + Schatten-8 + fp16`
+    alongside exact PyTorch `torch.optim.Muon` (`ns_steps=5`, `bf16`) control parity.
+    """
+
+    def __init__(
+        self,
+        param_groups: List[Dict[str, Any]],
+        *,
+        muon_backend: str = "torch_ns5_bf16",
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        adjust_lr_fn: str = "match_rms_adamw",
+        polar_lower_bound: float = 2e-4,
+        notch_c2: float = 0.35,
+        notch_c4: float = 0.0,
+        target_rms: float = 0.2,
+    ) -> None:
+        if muon_backend not in VALID_MUON_BACKENDS:
+            raise ValueError(f"Unsupported muon_backend={muon_backend!r}; choose from {VALID_MUON_BACKENDS}")
+        self.muon_backend = str(muon_backend)
+        self.momentum = float(momentum)
+        self.nesterov = bool(nesterov)
+        self.ns_steps = int(ns_steps)
+        self.polar_lower_bound = float(polar_lower_bound)
+        self.notch_c2 = float(notch_c2)
+        self.notch_c4 = float(notch_c4)
+        self.target_rms = float(target_rms)
+
+        self.muon_groups: List[Dict[str, Any]] = []
+        self.adam_groups: List[Dict[str, Any]] = []
+        self.muon_base_lrs: List[float] = []
+        self.adam_base_lrs: List[float] = []
+        self.muon_group_names: List[str] = []
+        self.adam_group_names: List[str] = []
+
+        for g in param_groups:
+            params = [p for p in g["params"] if p.requires_grad]
+            if not params:
+                continue
+            gname = str(g.get("name", ""))
+            for p in params:
+                if p.dtype != torch.float32:
+                    raise ValueError(f"Expected fp32 master weight in group {gname}, got {p.dtype}")
+            lr_val = float(g["lr"])
+            wd_val = float(g.get("weight_decay", 0.0))
+            if bool(g.get("muon", False)):
+                p2d = [p for p in params if p.ndim == 2]
+                p_other = [p for p in params if p.ndim != 2]
+                if p2d:
+                    self.muon_groups.append({
+                        "name": gname,
+                        "params": p2d,
+                        "lr": lr_val,
+                        "weight_decay": wd_val,
+                        "momentum": self.momentum,
+                        "nesterov": self.nesterov,
+                        "ns_steps": self.ns_steps,
+                        "adjust_lr_fn": adjust_lr_fn,
+                    })
+                    self.muon_base_lrs.append(lr_val)
+                    self.muon_group_names.append(gname)
+                if p_other:
+                    adam_fb_lr = float(g.get("adam_lr", lr_val / 3.0))
+                    self.adam_groups.append({
+                        "name": f"{gname}_adam_fallback" if gname else "adam_fallback",
+                        "params": p_other,
+                        "lr": adam_fb_lr,
+                        "weight_decay": 0.0,
+                        "betas": (0.9, 0.98),
+                        "eps": 1e-8,
+                    })
+                    self.adam_base_lrs.append(adam_fb_lr)
+                    self.adam_group_names.append(gname)
+            else:
+                self.adam_groups.append({
+                    "name": gname,
+                    "params": params,
+                    "lr": lr_val,
+                    "weight_decay": wd_val,
+                    "betas": (0.9, 0.98),
+                    "eps": 1e-8,
+                })
+                self.adam_base_lrs.append(lr_val)
+                self.adam_group_names.append(gname)
+
+        self.muon_opt: Optional[torch.optim.Optimizer] = None
+        self._svd_state: Dict[int, Dict[str, torch.Tensor]] = {}
+        self._svd_dispatch = None
+        if self.muon_groups:
+            if self.muon_backend == "torch_ns5_bf16":
+                self.muon_opt = torch.optim.Muon(self.muon_groups, lr=1e-4)
+            else:
+                self._svd_dispatch, _ = _import_geolip_svd()
+
+        if self.adam_groups:
+            all_cuda = all(p.is_cuda for g in self.adam_groups for p in g["params"])
+            self.adam_opt = torch.optim.Adam(self.adam_groups, lr=1e-4, betas=(0.9, 0.98), eps=1e-8, fused=all_cuda)
+        else:
+            self.adam_opt = None
+
+        self.last_step_rms_mean: float = 0.0
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        if self.muon_opt is not None:
+            self.muon_opt.zero_grad(set_to_none=set_to_none)
+        elif self.muon_groups:
+            for g in self.muon_groups:
+                for p in g["params"]:
+                    if p.grad is not None:
+                        if set_to_none:
+                            p.grad = None
+                        else:
+                            p.grad.zero_()
+        if self.adam_opt is not None:
+            self.adam_opt.zero_grad(set_to_none=set_to_none)
+
+    def set_lr_scale(self, scale: float) -> None:
+        s = float(scale)
+        if self.muon_opt is not None:
+            for pg, blr in zip(self.muon_opt.param_groups, self.muon_base_lrs):
+                pg["lr"] = blr * s
+        elif self.muon_groups:
+            for pg, blr in zip(self.muon_groups, self.muon_base_lrs):
+                pg["lr"] = blr * s
+        if self.adam_opt is not None:
+            for pg, blr in zip(self.adam_opt.param_groups, self.adam_base_lrs):
+                pg["lr"] = blr * s
+
+    def set_group_lr_scales(self, scale_fn: Any) -> None:
+        if self.muon_opt is not None:
+            for pg, blr, gname in zip(self.muon_opt.param_groups, self.muon_base_lrs, self.muon_group_names):
+                pg["lr"] = blr * float(scale_fn(gname))
+        elif self.muon_groups:
+            for pg, blr, gname in zip(self.muon_groups, self.muon_base_lrs, self.muon_group_names):
+                pg["lr"] = blr * float(scale_fn(gname))
+        if self.adam_opt is not None:
+            for pg, blr, gname in zip(self.adam_opt.param_groups, self.adam_base_lrs, self.adam_group_names):
+                pg["lr"] = blr * float(scale_fn(gname))
+
+    @torch.no_grad()
+    def _step_svd_muon(self) -> None:
+        assert self._svd_dispatch is not None
+        step_rms_vals: List[float] = []
+        for g in self.muon_groups:
+            lr = float(g["lr"])
+            wd = float(g["weight_decay"])
+            mu = float(g["momentum"])
+            nesterov = bool(g["nesterov"])
+            if lr == 0.0 and wd == 0.0:
+                continue
+
+            # Group active 2D matrices by exact (M, N, device) for batched Triton/cuBLAS polar calls
+            buckets: Dict[Tuple[int, int, torch.device], Tuple[List[torch.nn.Parameter], List[torch.Tensor]]] = {}
+            for p in g["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad.detach()
+                pid = id(p)
+                st = self._svd_state.get(pid)
+                if st is None:
+                    buf = torch.zeros_like(grad)
+                    self._svd_state[pid] = {"momentum_buffer": buf}
+                else:
+                    buf = st["momentum_buffer"]
+                # Exact PyTorch torch.optim._muon EMA-Nesterov update
+                buf.lerp_(grad, 1.0 - mu)
+                upd = grad.lerp(buf, mu) if nesterov else buf
+                key = (int(p.shape[0]), int(p.shape[1]), p.device)
+                ent = buckets.get(key)
+                if ent is None:
+                    buckets[key] = ([p], [upd])
+                else:
+                    ent[0].append(p)
+                    ent[1].append(upd)
+
+            for (M, N, dev), (p_list, upd_list) in buckets.items():
+                X_batch = torch.stack(upd_list, dim=0)  # (B, M, N) fp32
+                pe_dt = torch.float16 if dev.type == "cuda" else torch.float32
+                if self.muon_backend == "triton_ns7_s8_fp16":
+                    deltas = self._svd_dispatch.newton_schulz_polar(
+                        X_batch,
+                        steps=7,
+                        compute_dtype=pe_dt,
+                        schatten8_norm=True,
+                        use_triton_ops=(dev.type == "cuda"),
+                        target_rms=self.target_rms,
+                    )
+                elif self.muon_backend == "triton_pe7_notch_s8_fp16":
+                    deltas = self._svd_dispatch.polar_express_polar(
+                        X_batch,
+                        steps=7,
+                        lower_bound=self.polar_lower_bound,
+                        compute_dtype=pe_dt,
+                        schatten8_norm=True,
+                        use_triton_ops=(dev.type == "cuda"),
+                        notch_c2=self.notch_c2,
+                        notch_c4=self.notch_c4,
+                        target_rms=self.target_rms,
+                    )
+                else:
+                    raise ValueError(f"Unhandled backend {self.muon_backend}")
+
+                # Ensure exact target_rms parity even on CPU fallback or edge shapes
+                delta_f32 = deltas.to(dtype=torch.float32)
+                if not dev.type == "cuda":
+                    inv_sqrt_mn = 1.0 / math.sqrt(float(M * N))
+                    cur_rms = (torch.linalg.vector_norm(delta_f32.reshape(len(p_list), -1), dim=-1) * inv_sqrt_mn).clamp_min(1e-12)
+                    delta_f32 = delta_f32 * (self.target_rms / cur_rms).view(-1, 1, 1)
+
+                if wd != 0.0:
+                    decay_mult = 1.0 - lr * wd
+                    if hasattr(torch, "_foreach_mul_"):
+                        torch._foreach_mul_(p_list, decay_mult)
+                    else:
+                        for p in p_list:
+                            p.mul_(decay_mult)
+                d_list = list(delta_f32.unbind(0))
+                if hasattr(torch, "_foreach_add_"):
+                    torch._foreach_add_(p_list, d_list, alpha=-lr)
+                else:
+                    for p, d in zip(p_list, d_list):
+                        p.add_(d, alpha=-lr)
+
+        if step_rms_vals:
+            self.last_step_rms_mean = float(sum(step_rms_vals) / len(step_rms_vals))
+
+    def step(self) -> None:
+        if self.muon_opt is not None:
+            self.muon_opt.step()
+        elif self.muon_groups:
+            self._step_svd_muon()
+        if self.adam_opt is not None:
+            self.adam_opt.step()
+
+
+# --------------------------------------------------------------------------- OPLoRA Attachment & Exact Merge
+
+def _is_oplora_target(name: str, scope: str) -> bool:
+    clean = _clean_key(name)
+    if clean.startswith("blocks.") and any(clean.endswith(sfx) for sfx in _BLOCK_LINEAR_SUFFIXES):
+        return True
+    if scope == "blocks_and_scene":
+        if clean.startswith("scene_conditioners.") and any(clean.endswith(sfx) for sfx in _SCENE_COND_LINEAR_SUFFIXES):
+            return True
+    return False
+
+
+def _set_submodule(root: nn.Module, path: str, new_mod: nn.Module) -> None:
+    parts = path.split(".")
+    parent = root
+    for seg in parts[:-1]:
+        parent = getattr(parent, seg)
+    setattr(parent, parts[-1], new_mod)
+
+
+def attach_oplora_to_dit(
+    dit: nn.Module,
+    *,
+    rank: int = 64,
+    alpha: float = 64.0,
+    energy_threshold: float = 0.55,
+    top_k: Optional[int] = None,
+    target_scope: str = "blocks_and_scene",
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Freeze all base weights of `dit` and wrap targeted interior Linear layers with
+    `geolip_svd_triton.ortho.OPLoRALinear` (exact fp64 SVD top-k subspace projection).
+
+    Returns `(stats_dict, optimizer_param_groups)` ready for `DifferentialSVDMuonAdamOptimizer`.
+    """
+    if target_scope not in ("blocks_only", "blocks_and_scene"):
+        raise ValueError(f"Unsupported target_scope={target_scope!r}")
+    _, svd_ortho = _import_geolip_svd()
+    OPLoRALinear = svd_ortho.OPLoRALinear
+
+    # Freeze every base parameter first
+    for p in dit.parameters():
+        p.requires_grad_(False)
+
+    targets: List[Tuple[str, nn.Linear]] = []
+    for name, mod in dit.named_modules():
+        if isinstance(mod, nn.Linear) and _is_oplora_target(name, target_scope):
+            targets.append((name, mod))
+    if not targets:
+        raise RuntimeError(f"attach_oplora_to_dit matched 0 Linear modules for scope={target_scope!r}")
+
+    k_list: List[int] = []
+    frac_list: List[float] = []
+    lora_params: List[nn.Parameter] = []
+    for name, lin in targets:
+        wrapped = OPLoRALinear(
+            lin,
+            rank=int(rank),
+            alpha=float(alpha),
+            energy_threshold=float(energy_threshold),
+            top_k=top_k,
+        )
+        # Ensure lora_A / lora_B live on exact same device & fp32 dtype as base layer
+        dev = lin.weight.device
+        wrapped.to(device=dev)
+        wrapped.lora_A.data = wrapped.lora_A.data.to(device=dev, dtype=torch.float32)
+        wrapped.lora_B.data = wrapped.lora_B.data.to(device=dev, dtype=torch.float32)
+        wrapped.U_k = wrapped.U_k.to(device=dev, dtype=torch.float32)
+        wrapped.V_k = wrapped.V_k.to(device=dev, dtype=torch.float32)
+        _set_submodule(dit, name, wrapped)
+        min_dim = min(int(lin.weight.shape[0]), int(lin.weight.shape[1]))
+        k_list.append(int(wrapped.k_protected))
+        frac_list.append(float(wrapped.k_protected) / float(max(1, min_dim)))
+        lora_params.extend([wrapped.lora_A, wrapped.lora_B])
+
+    trainable_params = sum(p.numel() for p in lora_params)
+    total_params = sum(p.numel() for p in dit.parameters())
+    stats = {
+        "n_wrapped_layers": len(targets),
+        "target_scope": target_scope,
+        "rank": int(rank),
+        "alpha": float(alpha),
+        "energy_threshold": float(energy_threshold),
+        "top_k": top_k,
+        "trainable_params": int(trainable_params),
+        "total_params": int(total_params),
+        "trainable_frac": round(trainable_params / max(1, total_params), 6),
+        "min_k_protected": min(k_list),
+        "max_k_protected": max(k_list),
+        "mean_k_protected": round(sum(k_list) / len(k_list), 2),
+        "mean_protected_frac": round(sum(frac_list) / len(frac_list), 4),
+    }
+    return stats, lora_params
+
+
+def build_oplora_param_groups(
+    dit: nn.Module,
+    *,
+    lr: float,
+    weight_decay: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Build pure Adam param groups for OPLoRA factors (zero-born lora_B + lora_A stay on Adam, per SVD006)."""
+    params = [p for p in dit.parameters() if p.requires_grad]
+    if not params:
+        raise RuntimeError("No trainable OPLoRA parameters found on model!")
+    return [
+        {
+            "name": "oplora_adam",
+            "params": params,
+            "lr": float(lr),
+            "weight_decay": float(weight_decay),
+            "muon": False,
+        }
+    ]
+
+
+@torch.no_grad()
+def measure_oplora_diagnostics(dit: nn.Module) -> Dict[str, Any]:
+    """Measure subspace leak and relative Delta-W magnitude across all OPLoRALinear modules."""
+    _, svd_ortho = _import_geolip_svd()
+    OPLoRALinear = svd_ortho.OPLoRALinear
+    leaks: List[float] = []
+    rel_dws: List[float] = []
+    for _, mod in dit.named_modules():
+        if isinstance(mod, OPLoRALinear):
+            leaks.append(float(mod.subspace_leak()))
+            B_proj, A_proj = mod.projected_factors()
+            dW = mod.scale * (B_proj.float() @ A_proj.float())
+            w0_n = mod.base.weight.detach().float().norm().item()
+            rel_dws.append(float(dW.norm().item()) / (w0_n + 1e-12))
+    if not leaks:
+        return {}
+    return {
+        "n_oplora_layers": len(leaks),
+        "max_subspace_leak": float(max(leaks)),
+        "mean_subspace_leak": float(sum(leaks) / len(leaks)),
+        "mean_rel_dw_norm": round(float(sum(rel_dws) / len(rel_dws)), 6),
+        "max_rel_dw_norm": round(float(max(rel_dws)), 6),
+    }
+
+
+@torch.no_grad()
+def extract_merged_phema_state_dict(
+    dit: nn.Module,
+    phema: Any,
+    *,
+    gamma: float = 8.0,
+    prefix: str = "model.",
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
+    """Extract a clean, uncompiled, `AutoModel`-compatible `UnifiedFlowDiT` `state_dict` from
+    `pHEMA` (or live weights), folding any `OPLoRALinear` layers via exact `fp64` projection merge:
+        W_merged = W_0 + (alpha / r) * (P_L @ B) @ (A @ P_R)
+
+    Returns `(clean_state_dict_cpu_fp32, merge_diagnostics)`.
+    """
+    raw_sd: Dict[str, torch.Tensor] = {}
+    if phema is not None and hasattr(phema, "shadows") and float(gamma) in phema.shadows:
+        raw_sd = {_clean_key(k): v for k, v in phema.shadows[float(gamma)].items()}
+    else:
+        raw_sd = {_clean_key(k): v for k, v in dit.state_dict().items()}
+
+    # Discover any OPLoRALinear modules (works even if geolip_svd_triton isn't imported when not using OPLoRA)
+    oplora_mods: Dict[str, Any] = {}
+    for name, mod in dit.named_modules():
+        if mod.__class__.__name__ == "OPLoRALinear" and hasattr(mod, "lora_A") and hasattr(mod, "U_k"):
+            oplora_mods[_clean_key(name)] = mod
+
+    out_sd: Dict[str, torch.Tensor] = {}
+    if not oplora_mods:
+        for k, v in raw_sd.items():
+            out_sd[f"{prefix}{k}"] = v.detach().to(device="cpu", dtype=torch.float32 if v.is_floating_point() else v.dtype).contiguous()
+        return out_sd, {"merged_oplora_layers": 0}
+
+    skip_prefixes = tuple(f"{m}." for m in oplora_mods.keys())
+    for k, v in raw_sd.items():
+        if k.startswith(skip_prefixes):
+            continue
+        out_sd[f"{prefix}{k}"] = v.detach().to(device="cpu", dtype=torch.float32 if v.is_floating_point() else v.dtype).contiguous()
+
+    merge_leaks: List[float] = []
+    merge_rel_dws: List[float] = []
+    for name, mod in oplora_mods.items():
+        w0 = raw_sd[f"{name}.base.weight"].detach().to(dtype=torch.float64)
+        B = raw_sd[f"{name}.lora_B"].detach().to(dtype=torch.float64)
+        A = raw_sd[f"{name}.lora_A"].detach().to(dtype=torch.float64)
+        Uk = raw_sd[f"{name}.U_k"].detach().to(dtype=torch.float64)
+        Vk = raw_sd[f"{name}.V_k"].detach().to(dtype=torch.float64)
+        if int(mod.k_protected) > 0:
+            B_proj = B - Uk @ (Uk.transpose(0, 1) @ B)
+            A_proj = A - (A @ Vk) @ Vk.transpose(0, 1)
+        else:
+            B_proj, A_proj = B, A
+        dW = float(mod.scale) * (B_proj @ A_proj)
+        if int(mod.k_protected) > 0:
+            leak = float((Uk.transpose(0, 1) @ dW @ Vk).norm().item()) / (float(dW.norm().item()) + 1e-12)
+        else:
+            leak = 0.0
+        merge_leaks.append(leak)
+        merge_rel_dws.append(float(dW.norm().item()) / (float(w0.norm().item()) + 1e-12))
+
+        w_merged = (w0 + dW).to(device="cpu", dtype=torch.float32).contiguous()
+        out_sd[f"{prefix}{name}.weight"] = w_merged
+        bias_k = f"{name}.base.bias"
+        if bias_k in raw_sd:
+            out_sd[f"{prefix}{name}.bias"] = raw_sd[bias_k].detach().to(device="cpu", dtype=torch.float32).contiguous()
+
+    diag = {
+        "merged_oplora_layers": len(oplora_mods),
+        "merged_max_subspace_leak": float(max(merge_leaks)) if merge_leaks else 0.0,
+        "merged_mean_subspace_leak": float(sum(merge_leaks) / len(merge_leaks)) if merge_leaks else 0.0,
+        "merged_mean_rel_dw_norm": round(float(sum(merge_rel_dws) / len(merge_rel_dws)), 6) if merge_rel_dws else 0.0,
+        "merged_max_rel_dw_norm": round(float(max(merge_rel_dws)), 6) if merge_rel_dws else 0.0,
+    }
+    return out_sd, diag
+
+
+@torch.no_grad()
+def measure_dit_weight_diagnostics(
+    merged_sd: Mapping[str, torch.Tensor],
+    *,
+    base_sd: Optional[Mapping[str, torch.Tensor]] = None,
+    device: Optional[torch.device] = None,
+    prefix: str = "model.",
+) -> Dict[str, Any]:
+    """Compute mechanistic spectral diagnostics (effective rank `erank`, readout spectral norm,
+    and relative weight shift vs `base_sd`) matching `SVD001`–`SVD042` reporting."""
+    dev = device if device is not None else torch.device("cpu")
+    eranks: List[float] = []
+    last_block_eranks: List[float] = []
+    rel_shifts: List[float] = []
+
+    # Discover highest block index
+    blk_indices = sorted({
+        int(k.split("blocks.", 1)[1].split(".", 1)[0])
+        for k in merged_sd.keys()
+        if "blocks." in k and k.endswith(".weight")
+    })
+    sample_blks = sorted({blk_indices[0], blk_indices[len(blk_indices) // 3], blk_indices[(2 * len(blk_indices)) // 3], blk_indices[-1]}) if blk_indices else []
+    last_blk = blk_indices[-1] if blk_indices else -1
+
+    for b_idx in sample_blks:
+        for sfx in ("qkv", "proj", "w1", "w2"):
+            k = f"{prefix}blocks.{b_idx}.{sfx}.weight"
+            if k not in merged_sd:
+                k = f"blocks.{b_idx}.{sfx}.weight"
+            if k not in merged_sd:
+                continue
+            W = merged_sd[k].to(device=dev, dtype=torch.float32)
+            s = torch.linalg.svdvals(W)
+            p = (s * s)
+            p = p / p.sum().clamp_min(1e-12)
+            er = float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()).item())
+            eranks.append(er)
+            if b_idx == last_blk:
+                last_block_eranks.append(er)
+
+    if base_sd is not None:
+        for k, v in merged_sd.items():
+            if not (k.endswith(".weight") and v.ndim == 2 and ("blocks." in k or "scene_conditioners." in k)):
+                continue
+            bv = base_sd.get(k)
+            if bv is None:
+                bv = base_sd.get(k[len(prefix):] if k.startswith(prefix) else f"{prefix}{k}")
+            if bv is None or bv.shape != v.shape:
+                continue
+            diff_n = float((v.float() - bv.float()).norm().item())
+            base_n = float(bv.float().norm().item()) + 1e-12
+            rel_shifts.append(diff_n / base_n)
+
+    patch_out_sn = None
+    for pk in (f"{prefix}patch_out.weight", "patch_out.weight"):
+        if pk in merged_sd:
+            W_out = merged_sd[pk].to(device=dev, dtype=torch.float32)
+            patch_out_sn = round(float(torch.linalg.svdvals(W_out)[0].item()), 4)
+            break
+
+    return {
+        "sampled_blocks": sample_blks,
+        "mean_block_erank": round(float(sum(eranks) / len(eranks)), 2) if eranks else None,
+        "last_block_erank": round(float(sum(last_block_eranks) / len(last_block_eranks)), 2) if last_block_eranks else None,
+        "patch_out_spectral_norm": patch_out_sn,
+        "mean_rel_dw_norm_vs_base": round(float(sum(rel_shifts) / len(rel_shifts)), 6) if rel_shifts else None,
+        "max_rel_dw_norm_vs_base": round(float(max(rel_shifts)), 6) if rel_shifts else None,
+    }

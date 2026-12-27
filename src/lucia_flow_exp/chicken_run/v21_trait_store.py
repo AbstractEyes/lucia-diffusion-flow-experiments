@@ -124,11 +124,18 @@ class V21TraitWindowedStore:
             raise RuntimeError(f"No complete v2.1 cached shards found in {self.cache_root}")
 
         self.spec_by_id: Dict[int, Dict[str, Any]] = {int(sp["shard_id"]): sp for sp in ready_specs}
-        self.all_shard_ids: List[int] = sorted(self.spec_by_id.keys())
+        # Hard eligibility: never enqueue or pin shards from explicitly zeroed/quarantined splits!
+        self.all_shard_ids: List[int] = sorted(
+            sid for sid, sp in self.spec_by_id.items()
+            if float(self.split_weight_mults.get(sp["split_name"], 1.0)) > 0.0
+        )
+        if not self.all_shard_ids:
+            raise RuntimeError("No eligible v2.1 trait shards remain after applying split_weight_mults")
 
-        # Compute full-corpus bucket probabilities across all ready shards
+        # Compute full-corpus bucket probabilities across all eligible ready shards
         b_totals = collections.Counter()
-        for sp in ready_specs:
+        for sid in self.all_shard_ids:
+            sp = self.spec_by_id[sid]
             mult = float(self.split_weight_mults.get(sp["split_name"], 1.0)) * float(sp.get("base_weight", 1.0))
             if mult <= 0.0:
                 continue
@@ -163,20 +170,78 @@ class V21TraitWindowedStore:
         )
         self._pending_futs: List[concurrent.futures.Future] = []
 
+        # Realized draw telemetry (per bmo audit 5b429ac)
+        self._bucket_source: Dict[str, str] = {}
+        self._tel_active_draws: int = 0
+        self._tel_donor_draws: int = 0
+        self._tel_sub_draws: int = 0
+        self._tel_req_buckets: collections.Counter = collections.Counter()
+        self._tel_deliv_buckets: collections.Counter = collections.Counter()
+        self._tel_split_draws: collections.Counter = collections.Counter()
+        self._tel_leaf_draws: collections.Counter = collections.Counter()
+
         init_ids = [self._pop_next_id() for _ in range(self.window_shards)]
         for i_s, sid in enumerate(init_ids):
             self._active.append(_load_one_v21_shard(self.cache_root, sid, self.spec_by_id[sid]["split_name"]))
             if self.rank == 0 and ((i_s + 1) % 4 == 0 or (i_s + 1) == len(init_ids)):
                 print(f"  [TRAIT-INIT rank=0] Loaded {i_s + 1}/{len(init_ids)} initial trait shards", flush=True)
-        # Pin one donor per bucket so every rank can ALWAYS sample any bucket without failure
-        for bn in self.bucket_names:
-            for bdl in self._active:
-                if bn in bdl.vis["row_indices_by_bucket"] and len(bdl.vis["row_indices_by_bucket"][bn]) > 0:
-                    self._pinned_donors[bn] = bdl
-                    break
+        # Pin one eligible donor per bucket (must have sp_mult > 0 and >=1 positive-weight row in that bucket!)
+        self._ensure_eligible_donors()
         self._bucket_entries: Dict[str, List[Tuple[_LoadedV21Shard, int, int]]] = {}
         self._bucket_cdf: Dict[str, np.ndarray] = {}
         self._rebuild_active_tables()
+
+    def _row_effective_weight(self, bdl: _LoadedV21Shard, loc_r: int) -> float:
+        sp_mult = float(self.split_weight_mults.get(bdl.split_name, 1.0))
+        if sp_mult <= 0.0:
+            return 0.0
+        leaf = bdl.leaves[loc_r] if loc_r < len(bdl.leaves) else ""
+        lf_mult = float(self.leaf_weight_mults.get(leaf, 1.0))
+        if lf_mult <= 0.0:
+            return 0.0
+        base_w = float(bdl.weights[loc_r])
+        if base_w <= 0.0:
+            return 0.0
+        return base_w * sp_mult * lf_mult
+
+    def _shard_has_eligible_rows_for_bucket(self, bdl: _LoadedV21Shard, bn: str) -> bool:
+        if float(self.split_weight_mults.get(bdl.split_name, 1.0)) <= 0.0:
+            return False
+        for loc_r, (b_k, _) in bdl.lat_row_pos.items():
+            if b_k == bn and self._row_effective_weight(bdl, loc_r) > 0.0:
+                return True
+        return False
+
+    def _ensure_eligible_donors(self) -> None:
+        if self._full_resident:
+            return
+        active_by_id = {b.shard_id: b for b in self._active}
+        for bn in self.bucket_names:
+            # Prefer an already-loaded active shard with eligible positive-weight rows
+            found = None
+            for bdl in self._active:
+                if self._shard_has_eligible_rows_for_bucket(bdl, bn):
+                    found = bdl
+                    break
+            if found is not None:
+                self._pinned_donors[bn] = found
+                continue
+            # Otherwise search remaining eligible specs ordered by bucket count descending
+            cands = sorted(
+                (
+                    self.spec_by_id[sid]
+                    for sid in self.all_shard_ids
+                    if int((self.spec_by_id[sid].get("bucket_counts") or {}).get(bn, 0)) > 0
+                ),
+                key=lambda sp: int((sp.get("bucket_counts") or {}).get(bn, 0)),
+                reverse=True,
+            )
+            for sp in cands:
+                sid = int(sp["shard_id"])
+                bdl = active_by_id.get(sid) or _load_one_v21_shard(self.cache_root, sid, sp["split_name"])
+                if self._shard_has_eligible_rows_for_bucket(bdl, bn):
+                    self._pinned_donors[bn] = bdl
+                    break
 
     def _refill_queue(self) -> None:
         ids = list(self.all_shard_ids)
@@ -191,41 +256,69 @@ class V21TraitWindowedStore:
     def _rebuild_active_tables(self) -> None:
         b_entries: Dict[str, List[Tuple[_LoadedV21Shard, int, int]]] = collections.defaultdict(list)
         b_weights: Dict[str, List[float]] = collections.defaultdict(list)
+        b_source: Dict[str, str] = {}
         for bdl in self._active:
-            sp_mult = float(self.split_weight_mults.get(bdl.split_name, 1.0))
-            if sp_mult <= 0.0:
+            if float(self.split_weight_mults.get(bdl.split_name, 1.0)) <= 0.0:
                 continue
             for loc_r, (bn, lat_pos) in bdl.lat_row_pos.items():
-                leaf = bdl.leaves[loc_r] if loc_r < len(bdl.leaves) else ""
-                lf_mult = float(self.leaf_weight_mults.get(leaf, 1.0))
-                w = float(bdl.weights[loc_r]) * sp_mult * lf_mult
+                w = self._row_effective_weight(bdl, loc_r)
                 if w <= 0.0:
                     continue
                 b_entries[bn].append((bdl, loc_r, lat_pos))
                 b_weights[bn].append(w)
+                b_source[bn] = "active"
 
         for bn, donor in self._pinned_donors.items():
             if b_entries.get(bn):
                 continue
+            if float(self.split_weight_mults.get(donor.split_name, 1.0)) <= 0.0:
+                continue
             for loc_r, (b_k, lat_pos) in donor.lat_row_pos.items():
-                if b_k == bn:
-                    b_entries[bn].append((donor, loc_r, lat_pos))
-                    b_weights[bn].append(1.0)
+                if b_k != bn:
+                    continue
+                # Preserve exact row x split x leaf weights on donor fallback (never flatten to 1.0!)
+                w = self._row_effective_weight(donor, loc_r)
+                if w <= 0.0:
+                    continue
+                b_entries[bn].append((donor, loc_r, lat_pos))
+                b_weights[bn].append(w)
+            if b_entries.get(bn):
+                b_source[bn] = "donor"
 
         b_cdf: Dict[str, np.ndarray] = {}
         for bn, ws in b_weights.items():
             arr = np.asarray(ws, dtype=np.float64)
             s = float(arr.sum())
-            arr = (arr / s) if s > 0.0 else (np.ones_like(arr) / max(1, len(arr)))
+            if s <= 0.0:
+                continue
+            arr = arr / s
             cdf = np.cumsum(arr)
             cdf[-1] = 1.0
             b_cdf[bn] = cdf
-        self._bucket_entries = dict(b_entries)
+        self._bucket_entries = {bn: v for bn, v in b_entries.items() if bn in b_cdf}
         self._bucket_cdf = b_cdf
+        self._bucket_source = b_source
 
     def active_bucket_counts(self) -> Dict[str, int]:
         with self._lock:
             return {bn: len(v) for bn, v in sorted(self._bucket_entries.items())}
+
+    def realized_telemetry(self) -> Dict[str, Any]:
+        with self._lock:
+            tot = self._tel_active_draws + self._tel_donor_draws + self._tel_sub_draws
+            return {
+                "rank": self.rank,
+                "total_row_draws": tot,
+                "active_draws": self._tel_active_draws,
+                "donor_draws": self._tel_donor_draws,
+                "bucket_sub_draws": self._tel_sub_draws,
+                "donor_frac": round(self._tel_donor_draws / max(1, tot), 6),
+                "sub_frac": round(self._tel_sub_draws / max(1, tot), 6),
+                "requested_buckets": dict(self._tel_req_buckets),
+                "delivered_buckets": dict(self._tel_deliv_buckets),
+                "split_draws": dict(self._tel_split_draws.most_common()),
+                "leaf_draws": dict(self._tel_leaf_draws.most_common()),
+            }
 
     def start_async_rotation(self) -> None:
         if self._full_resident or self._io_pool is None or self._pending_futs:
@@ -255,6 +348,27 @@ class V21TraitWindowedStore:
             _reclaim_host_memory()
         return len(loaded)
 
+    def rotate_sync(self) -> int:
+        """Deterministic synchronous shard rotation (guarantees bit-identical draw order across ablation arms)."""
+        if self._full_resident:
+            return 0
+        next_ids = [self._pop_next_id() for _ in range(self.rotate_count)]
+        loaded = [
+            _load_one_v21_shard(self.cache_root, sid, self.spec_by_id[sid]["split_name"])
+            for sid in next_ids
+        ]
+        evicted: List[_LoadedV21Shard] = []
+        with self._lock:
+            for bdl in loaded:
+                if len(self._active) >= self.window_shards:
+                    evicted.append(self._active.popleft())
+                self._active.append(bdl)
+            self._rebuild_active_tables()
+        if evicted:
+            evicted.clear()
+            _reclaim_host_memory()
+        return len(loaded)
+
     def close(self) -> None:
         if self._io_pool is not None:
             self._io_pool.shutdown(wait=False, cancel_futures=True)
@@ -271,11 +385,30 @@ class V21TraitWindowedStore:
     ) -> Dict[str, Any]:
         with self._lock:
             use_bn = bucket_name
+            substituted = False
             if use_bn not in self._bucket_entries or not self._bucket_entries[use_bn]:
-                use_bn = max(self._bucket_entries.keys(), key=lambda bn: len(self._bucket_entries[bn]))
+                if not self._bucket_entries:
+                    raise RuntimeError("V21TraitWindowedStore has zero eligible rows across all buckets")
+                # Deterministic tie-break by canonical bucket name (rank-consistent!)
+                use_bn = sorted(self._bucket_entries.keys(), key=lambda bn: (-len(self._bucket_entries[bn]), bn))[0]
+                substituted = True
             entries = self._bucket_entries[use_bn]
             cdf = self._bucket_cdf[use_bn]
-            chosen = [entries[int(np.searchsorted(cdf, rng.random(), side="right"))] for _ in range(batch_size)]
+            src_kind = "sub" if substituted else self._bucket_source.get(use_bn, "active")
+            chosen = [entries[min(int(np.searchsorted(cdf, rng.random(), side="right")), len(entries) - 1)] for _ in range(batch_size)]
+            self._tel_req_buckets[bucket_name] += batch_size
+            self._tel_deliv_buckets[use_bn] += batch_size
+            if src_kind == "sub":
+                self._tel_sub_draws += batch_size
+            elif src_kind == "donor":
+                self._tel_donor_draws += batch_size
+            else:
+                self._tel_active_draws += batch_size
+            for bdl, loc_r, _ in chosen:
+                self._tel_split_draws[bdl.split_name] += 1
+                lf = bdl.leaves[loc_r] if loc_r < len(bdl.leaves) else ""
+                if lf:
+                    self._tel_leaf_draws[lf] += 1
 
         spec = ALL_CHICKEN_BUCKETS[use_bn]
         lat_h, lat_w = spec.lat_h, spec.lat_w

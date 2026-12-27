@@ -59,10 +59,28 @@ from lucia_flow_exp.chicken_run.core_v2_store import (  # noqa: E402
     move_v2_microbatch_to_device,
 )
 from lucia_flow_exp.chicken_run.v21_trait_store import V21TraitWindowedStore  # noqa: E402
+from lucia_flow_exp.chicken_run.svd_oplora import (  # noqa: E402
+    VALID_MUON_BACKENDS,
+    DifferentialSVDMuonAdamOptimizer,
+    attach_oplora_to_dit,
+    build_oplora_param_groups,
+    extract_merged_phema_state_dict,
+    measure_dit_weight_diagnostics,
+    measure_oplora_diagnostics,
+)
 from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d, _unpatchify_4d  # noqa: E402
+import hashlib  # noqa: E402
 import run_core_imprint3d_stage_ab as ab  # noqa: E402
 import train_chicken_run_apache_ddp as td  # noqa: E402
 import train_chicken_run_v2_ddp as v2t  # noqa: E402
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for ch in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(ch)
+    return h.hexdigest()
 
 
 # --------------------------------------------------------------------------- Dual-Aligned Regularized Masked Flow Loss
@@ -151,19 +169,30 @@ def _save_v21_checkpoint_nvme_first(
     hf_repo: str = "",
     hf_path_in_repo: str = "",
     keep_local_nvme: bool = False,
-) -> Path:
-    """Write checkpoint to local NVMe first, verify safetensors, upload to HF, then mirror to /workspace.
+) -> Tuple[Path, Dict[str, Any], Dict[str, torch.Tensor]]:
+    """Write clean merged checkpoint to local NVMe first, verify safetensors, upload to HF, then mirror to /workspace.
 
-    Immune to network-volume FUSE close() stalls: HF receives the verified checkpoint from local NVMe
-    before any write touches `/workspace`.
+    Handles both full-trunk DiT and OPLoRA-wrapped DiT cleanly (exact fp64 merge -> 674-key AutoModel schema).
+    Returns `(verified_path, merge_diagnostics, merged_sd_cpu)`.
     """
     import shutil
+    from safetensors.torch import save_file
+
     local_dir = Path(nvme_dir) if nvme_dir is not None else dst_path.parent
     local_dir.mkdir(parents=True, exist_ok=True)
     local_ckpt = local_dir / dst_path.name
-    v2t.save_v2_checkpoint(dit, phema, local_ckpt, gamma=gamma, metadata=metadata)
+
+    merged_sd, merge_diag = extract_merged_phema_state_dict(dit, phema, gamma=gamma, prefix="model.")
+    meta_out = {str(k): str(v) for k, v in (metadata or {}).items()}
+    if merge_diag.get("merged_oplora_layers", 0) > 0:
+        meta_out["oplora_merged_layers"] = str(merge_diag["merged_oplora_layers"])
+        meta_out["oplora_max_leak"] = f"{merge_diag['merged_max_subspace_leak']:.3e}"
+    tmp_local = local_ckpt.with_suffix(local_ckpt.suffix + f".tmp.{os.getpid()}")
+    save_file(merged_sd, str(tmp_local), metadata=meta_out)
+    os.replace(tmp_local, local_ckpt)
+
     n_keys, _ = _verify_safetensors_quick(local_ckpt)
-    print(f"  [NVME-CKPT] Verified {local_ckpt} ({n_keys} keys, {local_ckpt.stat().st_size / 1e9:.2f} GB)", flush=True)
+    print(f"  [NVME-CKPT] Verified {local_ckpt} ({n_keys} keys, {local_ckpt.stat().st_size / 1e9:.2f} GB, merge={merge_diag})", flush=True)
 
     uploaded_hf = False
     if hf_tok and hf_repo and hf_path_in_repo:
@@ -182,6 +211,7 @@ def _save_v21_checkpoint_nvme_first(
         except Exception as exc:
             print(f"  [HF-CKPT WARN] Failed uploading {local_ckpt.name}: {exc}", flush=True)
 
+    final_ret = local_ckpt
     if local_ckpt.resolve() != dst_path.resolve():
         try:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,12 +219,14 @@ def _save_v21_checkpoint_nvme_first(
             shutil.copyfile(local_ckpt, tmp_dst)
             os.replace(tmp_dst, dst_path)
             print(f"  [WS-CKPT] Mirrored {local_ckpt.name} -> {dst_path}", flush=True)
-            if (not keep_local_nvme) and uploaded_hf:
-                local_ckpt.unlink(missing_ok=True)
+            if not keep_local_nvme:
+                final_ret = dst_path
+                if uploaded_hf:
+                    local_ckpt.unlink(missing_ok=True)
         except Exception as exc:
             print(f"  [WS-CKPT WARN] Mirror to {dst_path} failed (safe on NVMe/HF): {exc}", flush=True)
-            return local_ckpt
-    return dst_path
+            final_ret = local_ckpt
+    return final_ret, merge_diag, merged_sd
 
 
 def sample_dual_regime_timesteps(
@@ -261,22 +293,60 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
     mean_32 = torch.tensor(st_j.get("mean_32") or st_j["mean"], dtype=torch.float32)
     std_32 = torch.tensor(st_j.get("std_32") or st_j["std"], dtype=torch.float32)
 
+    saved_g8_for_eval: Optional[Path] = None
     if args.mode in ("all", "train"):
-        # 1) Build trainable student DiT warm-started from v2-1024-polished (or R1 for Phase 3!)
+        # Verify parent checkpoint SHA-256 identity when local file (per bmo d6e7d8f)
+        resume_sha = ""
+        resume_p = Path(args.resume_ckpt)
+        if resume_p.is_file():
+            resume_sha = _sha256_file(resume_p)
+            if str(args.expected_resume_sha256 or "").strip():
+                exp_sha = str(args.expected_resume_sha256).strip().lower()
+                if resume_sha.lower() != exp_sha:
+                    raise RuntimeError(f"Parent checkpoint SHA-256 mismatch: got {resume_sha}, expected {exp_sha}")
+
+        # 1) Build trainable student DiT warm-started from v2-1024-polished (or R1/R3!)
         dit = td.build_chicken_run_dit(args.arch, flow_shift=float(args.flow_shift), fast_sdpa=True, device=device)
         dit.scene_encoder.enable_reasoning_strength()
         dit.scene_encoder.to(device)
         if rank == 0:
-            print(f"[V2.1 INIT] Student warm-start: {args.resume_ckpt}", flush=True)
+            print(f"[V2.1 INIT] Student warm-start: {args.resume_ckpt} (sha256={resume_sha[:16] or 'remote'})", flush=True)
         td.load_resume_weights(dit, args.resume_ckpt, hf_token=hf_tok or None)
         for p in dit.parameters():
             p.requires_grad_(True)
+
+        # Snapshot CPU reference state_dict on rank 0 for exact relative Delta-W diagnostics
+        base_ref_sd: Optional[Dict[str, torch.Tensor]] = None
+        if rank == 0:
+            base_ref_sd = {
+                f"model.{k}": v.detach().cpu().clone()
+                for k, v in dit.state_dict().items()
+                if v.ndim == 2 and ("blocks." in k or "scene_conditioners." in k)
+            }
+
+        oplora_stats: Dict[str, Any] = {}
+        use_oplora = int(args.oplora_rank) > 0
+        if use_oplora:
+            t_op0 = time.monotonic()
+            oplora_stats, _ = attach_oplora_to_dit(
+                dit,
+                rank=int(args.oplora_rank),
+                alpha=float(args.oplora_alpha),
+                energy_threshold=float(args.oplora_energy_threshold),
+                target_scope=str(args.oplora_scope),
+            )
+            if rank == 0:
+                print(
+                    f"[V2.1 OPLORA] Attached in {time.monotonic()-t_op0:.1f}s: {oplora_stats}",
+                    flush=True,
+                )
+
         if dist.is_initialized():
             for p in dit.parameters():
                 dist.broadcast(p.data, src=0)
             dist.barrier()
 
-        # 2) Build Frozen BF16 Teacher Anchor (`v2-1024-polished`, only 1.41 GB VRAM!)
+        # 2) Build Frozen BF16 Teacher Anchor (only when bg or replay teacher weight > 0!)
         teacher_ckpt = args.teacher_ckpt or args.resume_ckpt
         teacher_dit = None
         if float(args.bg_teacher_weight) > 0.0 or float(args.replay_teacher_weight) > 0.0:
@@ -290,21 +360,34 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             if rank == 0:
                 print(f"[V2.1 ANCHOR] Frozen BF16 teacher loaded from {teacher_ckpt} (bg={args.bg_teacher_weight}, replay={args.replay_teacher_weight})", flush=True)
 
-        # 3) Optimizer, async bucketed grad sync, PostHocEMA
-        groups, _ = v2t.build_v2_param_groups(
-            dit,
-            lr=float(args.lr),
-            muon_lr_ratio=float(args.muon_lr_ratio),
-            toggle_lr_mult=float(args.toggle_lr_mult),
-            weight_decay=float(args.weight_decay),
-        )
-        all_params = list(dit.parameters())
+        # 3) Optimizer (SVD/Polar Muon + Adam or pure OPLoRA Adam), grad sync, PostHocEMA
+        if use_oplora:
+            groups = build_oplora_param_groups(
+                dit,
+                lr=float(args.lr),
+                weight_decay=float(args.weight_decay),
+            )
+        else:
+            groups, _ = v2t.build_v2_param_groups(
+                dit,
+                lr=float(args.lr),
+                muon_lr_ratio=float(args.muon_lr_ratio),
+                toggle_lr_mult=float(args.toggle_lr_mult),
+                weight_decay=float(args.weight_decay),
+            )
+        all_params = [p for p in dit.parameters() if p.requires_grad]
         grad_sync: Any = (
             td.AsyncBucketedGradSync(all_params, dit.blocks, device=device, sync_dtype="fp32", blocks_per_bucket=4)
-            if str(args.grad_sync_mode) == "overlap"
+            if (str(args.grad_sync_mode) == "overlap" and dist.is_initialized() and not use_oplora)
             else td.FlatFp32GradSync(all_params, device=device, sync_dtype="fp32")
         )
-        opt = ab.DifferentialMuonAdamOptimizer(groups)
+        opt = DifferentialSVDMuonAdamOptimizer(
+            groups,
+            muon_backend=str(args.muon_backend),
+            polar_lower_bound=float(args.polar_lower_bound),
+            notch_c2=float(args.notch_c2),
+            notch_c4=float(args.notch_c4),
+        )
         phema = PostHocEMA(dit, gammas=(8.0, 16.0)) if (rank == 0 and not args.no_phema) else None
 
         # 4) Dual Windowed Stores: 70% v2.1 Traits + 30% Core v2 Preservation Replay
@@ -314,6 +397,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         if args.leaf_weight_json and Path(args.leaf_weight_json).is_file():
             leaf_mults = {str(k): float(v) for k, v in json.loads(Path(args.leaf_weight_json).read_text(encoding="utf-8")).items()}
 
+        use_sync_rot = bool(args.sync_rotate)
         trait_store = V21TraitWindowedStore(
             Path(args.trait_cache_dir),
             uncond_pt=Path(args.uncond_pt),
@@ -323,7 +407,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             window_shards=int(args.trait_window_shards),
             rotate_count=int(args.trait_rotate_count),
             active_3d_prob=float(args.active_3d_prob),
-            async_rotate=True,
+            async_rotate=(not use_sync_rot),
             split_weight_mults=split_mults,
             leaf_weight_mults=leaf_mults,
             bg_teacher_weight=float(args.bg_teacher_weight),
@@ -339,7 +423,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             rotate_count=int(args.replay_rotate_count),
             modality_mix=CORE_V2_PRODUCTION_MIX,
             active_3d_prob=float(args.active_3d_prob),
-            async_rotate=True,
+            async_rotate=(not use_sync_rot),
             split_weight_mults=replay_split_mults or None,
         )
 
@@ -354,8 +438,9 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 f"\n=== CHICKEN-RUN-V2.1 DIRECT REGULARIZED MASKED FINETUNE ({run_tag} | {world} GPUs) ===\n"
                 f"  patch_mask_ratio=0.00 (100% 4,096-token native 1024px) | low_t_frac={args.low_t_frac:.2f} [0.005..{args.low_t_max:.2f}] | roi_power={args.roi_power:.2f}\n"
                 f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch} | steps={steps:,} ({steps*eff_batch:,} views)\n"
+                f"  optimizer: backend={args.muon_backend} (lb={args.polar_lower_bound}, c2={args.notch_c2}, c4={args.notch_c4}) | oplora_rank={args.oplora_rank} (e={args.oplora_energy_threshold}, scope={args.oplora_scope})\n"
                 f"  lr={args.lr:.1e} (muon {args.lr*args.muon_lr_ratio:.1e}, min_ratio={args.min_lr_ratio:.2f}) | x0_w={args.x0_weight} grad_w={args.grad_weight} | w_3d={args.w_3d}\n"
-                f"  teacher_anchor: bg={args.bg_teacher_weight} replay={args.replay_teacher_weight} | replay_frac={replay_frac:.2f}\n"
+                f"  teacher_anchor: bg={args.bg_teacher_weight} replay={args.replay_teacher_weight} | replay_frac={replay_frac:.2f} | sync_rotate={use_sync_rot}\n"
                 f"  trait_shards={trait_store.window_shards}/{len(trait_store.all_shard_ids)} | replay_shards={replay_store.window_shards}/{len(replay_store.all_shard_ids)}\n"
                 f"  leaf_mults_active={len(leaf_mults)} | split_mults={split_mults or 'default'} | replay_split_mults={replay_split_mults or 'default'}\n"
                 f"  nvme_ckpt_dir={args.nvme_ckpt_dir or 'disabled'} | upload_mid_ckpts={bool(args.upload_mid_ckpts)}",
@@ -364,10 +449,12 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
 
         dit.train()
         dit.set_gradient_checkpointing(True, every=max(1, int(args.grad_ckpt_every)))
-        if bool(args.compile):
+        if bool(args.compile) and not use_oplora:
             n_cmp = td.compile_dit_modules(dit, dynamic=True, mode="default")
             if rank == 0:
                 print(f"  [COMPILE] Compiled {n_cmp} student DiT submodules (dynamic=True)", flush=True)
+        elif bool(args.compile) and use_oplora and rank == 0:
+            print("  [COMPILE] Skipped torch.compile on OPLoRA arm (preserves exact ieee_fp32_matmul subspace projection)", flush=True)
 
         # Rank-synchronized deterministic (is_replay, bucket_name) plan!
         plan: List[Tuple[bool, str]] = []
@@ -395,12 +482,19 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             half_rot = max(1, rotate_every // 2) if rotate_every > 0 else 0
             for step in range(steps):
                 if rotate_every > 0 and step > 0:
-                    if ((step + rank_stagger) % rotate_every) == 0:
-                        trait_store.start_async_rotation()
-                    if ((step + rank_stagger + half_rot) % rotate_every) == 0:
-                        replay_store.start_async_rotation()
-                trait_store.finish_rotation_if_ready(wait=False)
-                replay_store.finish_rotation_if_ready(wait=False)
+                    if use_sync_rot:
+                        if (step % rotate_every) == 0:
+                            trait_store.rotate_sync()
+                        if ((step + half_rot) % rotate_every) == 0:
+                            replay_store.rotate_sync()
+                    else:
+                        if ((step + rank_stagger) % rotate_every) == 0:
+                            trait_store.start_async_rotation()
+                        if ((step + rank_stagger + half_rot) % rotate_every) == 0:
+                            replay_store.start_async_rotation()
+                if not use_sync_rot:
+                    trait_store.finish_rotation_if_ready(wait=False)
+                    replay_store.finish_rotation_if_ready(wait=False)
 
                 lr_mult = ab._cosine_lr_scale(step, steps, warmup_steps=int(args.warmup_steps), min_ratio=float(args.min_lr_ratio))
                 opt.set_lr_scale(lr_mult)
@@ -576,6 +670,8 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                     if dist.is_initialized():
                         dist.barrier()
         finally:
+            trait_tel = trait_store.realized_telemetry()
+            replay_tel = replay_store.realized_telemetry()
             trait_store.close()
             replay_store.close()
             if hasattr(grad_sync, "close"):
@@ -584,8 +680,9 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         dit.set_gradient_checkpointing(False, every=1)
         wall_s = time.monotonic() - t0
         if rank == 0:
+            oplora_live_diag = measure_oplora_diagnostics(dit) if use_oplora else {}
             nvme_d = Path(args.nvme_ckpt_dir) if str(args.nvme_ckpt_dir or "").strip() else None
-            saved_g8 = _save_v21_checkpoint_nvme_first(
+            saved_g8, merge_diag_g8, merged_sd_g8 = _save_v21_checkpoint_nvme_first(
                 dit, phema, final_g8, gamma=8.0,
                 metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "8.0"},
                 nvme_dir=nvme_d,
@@ -594,20 +691,35 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 hf_path_in_repo=f"stages/{run_tag}/{final_g8.name}",
                 keep_local_nvme=(args.mode == "all"),
             )
-            saved_g16 = _save_v21_checkpoint_nvme_first(
-                dit, phema, final_g16, gamma=16.0,
-                metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "16.0"},
-                nvme_dir=nvme_d,
-                hf_tok=(hf_tok if args.upload_hf else ""),
-                hf_repo=args.hf_upload_repo,
-                hf_path_in_repo=f"stages/{run_tag}/{final_g16.name}",
-                keep_local_nvme=False,
-            )
+            saved_g8_for_eval = saved_g8
+            weight_diag = measure_dit_weight_diagnostics(merged_sd_g8, base_sd=base_ref_sd, device=device, prefix="model.")
+            del merged_sd_g8
+            saved_g16_str = ""
+            if not bool(args.skip_g16):
+                saved_g16, _, _ = _save_v21_checkpoint_nvme_first(
+                    dit, phema, final_g16, gamma=16.0,
+                    metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "16.0"},
+                    nvme_dir=nvme_d,
+                    hf_tok=(hf_tok if args.upload_hf else ""),
+                    hf_repo=args.hf_upload_repo,
+                    hf_path_in_repo=f"stages/{run_tag}/{final_g16.name}",
+                    keep_local_nvme=False,
+                )
+                saved_g16_str = str(saved_g16)
             train_rec = {
                 "codename": "chicken-run-v2.1",
                 "run_tag": run_tag,
                 "resume_ckpt": args.resume_ckpt,
+                "parent_ckpt_sha256": resume_sha,
                 "teacher_ckpt": teacher_ckpt,
+                "muon_backend": str(args.muon_backend),
+                "polar_lower_bound": float(args.polar_lower_bound),
+                "notch_c2": float(args.notch_c2),
+                "notch_c4": float(args.notch_c4),
+                "oplora_stats": oplora_stats,
+                "oplora_live_diagnostics": oplora_live_diag,
+                "oplora_merge_diagnostics": merge_diag_g8,
+                "weight_diagnostics": weight_diag,
                 "steps": steps,
                 "effective_batch": eff_batch,
                 "total_views": steps * eff_batch,
@@ -621,23 +733,34 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "bg_teacher_weight": float(args.bg_teacher_weight),
                 "replay_teacher_weight": float(args.replay_teacher_weight),
                 "replay_frac": replay_frac,
+                "sync_rotate": use_sync_rot,
                 "split_weight_mults": split_mults,
                 "replay_split_weight_mults": replay_split_mults,
                 "leaf_weight_json": str(args.leaf_weight_json or ""),
                 "patch_mask_ratio": 0.0,
                 "wall_sec": round(wall_s, 1),
                 "sec_per_step": round(wall_s / max(1, steps), 4),
+                "non_finite_skips": int(non_finite_skips),
                 "vel_end": round(float(np.mean(hist_vel[-40:])), 5) if hist_vel else None,
                 "grad_end": round(float(np.mean(hist_grad[-40:])), 5) if hist_grad else None,
                 "anchor_end": round(float(np.mean(hist_anc[-40:])), 5) if hist_anc else None,
+                "l3d_end": round(float(np.mean(hist_l3d[-40:])), 5) if hist_l3d else None,
                 "final_g8_ckpt": str(saved_g8),
-                "final_g16_ckpt": str(saved_g16),
+                "final_g8_sha256": _sha256_file(saved_g8) if saved_g8.is_file() else "",
+                "final_g16_ckpt": saved_g16_str,
+                "realized_trait_telemetry": trait_tel,
+                "realized_replay_telemetry": replay_tel,
             }
             rec_name = f"train_receipt_{run_tag}.json"
             rec_nvme = (nvme_d / rec_name) if nvme_d is not None else (out_dir / rec_name)
             rec_nvme.parent.mkdir(parents=True, exist_ok=True)
             rec_nvme.write_text(json.dumps(train_rec, indent=2), encoding="utf-8")
-            print(f"[V2.1 TRAIN DONE] {saved_g8.name} saved in {wall_s/60.0:.1f}m ({wall_s/max(1,steps):.2f}s/st)", flush=True)
+            print(
+                f"[V2.1 TRAIN DONE] {saved_g8.name} saved in {wall_s/60.0:.1f}m ({wall_s/max(1,steps):.2f}s/st) | "
+                f"erank={weight_diag.get('mean_block_erank')} rel_dw={weight_diag.get('mean_rel_dw_norm_vs_base')} "
+                f"patch_out_sn={weight_diag.get('patch_out_spectral_norm')}",
+                flush=True,
+            )
             if hf_tok and args.upload_hf:
                 try:
                     from huggingface_hub import HfApi
@@ -654,7 +777,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 except Exception as exc:
                     print(f"[WS WARN] Receipt mirror failed (safe on NVMe/HF): {exc}", flush=True)
 
-        del dit, teacher_dit, opt, phema
+        del dit, teacher_dit, opt, phema, base_ref_sd
         if hasattr(torch, "_dynamo"):
             torch._dynamo.reset()
         gc.collect()
@@ -663,13 +786,19 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         if dist.is_initialized():
             dist.barrier()
 
-    # Tear down NCCL BEFORE rank-0 dual eval (~30m) so ranks 1..world-1 exit cleanly with zero barrier timeout risk!
+    # Tear down NCCL BEFORE rank-0 dual eval (~25m) so ranks 1..world-1 exit cleanly with zero barrier timeout risk!
     if dist.is_initialized():
         dist.destroy_process_group()
 
     # End-of-run Dual Evaluation Gate on Rank 0: Core v2 256-holdout + Unified v2.1 Trait Battery!
     if args.mode in ("all", "eval") and rank == 0:
-        eval_ckpt = Path(args.eval_ckpt) if args.eval_ckpt else final_g8
+        # Per bmo f369820: in all-mode ALWAYS prefer the verified just-saved local NVMe g8 checkpoint!
+        if args.eval_ckpt:
+            eval_ckpt = Path(args.eval_ckpt)
+        elif saved_g8_for_eval is not None and saved_g8_for_eval.is_file():
+            eval_ckpt = saved_g8_for_eval
+        else:
+            eval_ckpt = final_g8
         if not eval_ckpt.is_file():
             from safetensors import safe_open
             rec_info: Dict[str, Any] = {"requested_ckpt": str(eval_ckpt), "recovered_from": None, "metadata": {}}
@@ -759,6 +888,7 @@ def main() -> int:
     ap.add_argument("--run-tag", default="stage_1024px_v21_r1")
     ap.add_argument("--arch", default="706m")
     ap.add_argument("--resume-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
+    ap.add_argument("--expected-resume-sha256", default="")
     ap.add_argument("--teacher-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
     ap.add_argument("--eval-ckpt", default="")
     ap.add_argument("--trait-cache-dir", default="/workspace/caches/core_v2_1_traits")
@@ -771,6 +901,16 @@ def main() -> int:
     ap.add_argument("--upload-hf", action="store_true", default=True)
     ap.add_argument("--no-upload-hf", dest="upload_hf", action="store_false")
     ap.add_argument("--upload-mid-ckpts", action="store_true", default=False)
+    ap.add_argument("--skip-g16", action="store_true", default=False)
+    ap.add_argument("--muon-backend", choices=VALID_MUON_BACKENDS, default="torch_ns5_bf16")
+    ap.add_argument("--polar-lower-bound", type=float, default=2e-4)
+    ap.add_argument("--notch-c2", type=float, default=0.35)
+    ap.add_argument("--notch-c4", type=float, default=0.0)
+    ap.add_argument("--oplora-rank", type=int, default=0)
+    ap.add_argument("--oplora-alpha", type=float, default=64.0)
+    ap.add_argument("--oplora-energy-threshold", type=float, default=0.55)
+    ap.add_argument("--oplora-scope", choices=("blocks_and_scene", "blocks_only"), default="blocks_and_scene")
+    ap.add_argument("--sync-rotate", action="store_true", default=False)
     ap.add_argument("--steps", type=int, default=3800)
     ap.add_argument("--micro-batch", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=4)
