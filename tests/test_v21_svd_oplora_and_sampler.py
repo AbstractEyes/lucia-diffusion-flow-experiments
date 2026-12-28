@@ -509,3 +509,114 @@ def test_v21_trait_store_and_apply_quarantine_end_to_end(tmp_path: Path) -> None
     assert store.realized_telemetry()["quarantined_sample_ids"] == 1
 
 
+def test_normuon_ns8_fp16_no_rank_deficient_inflation() -> None:
+    """Verify `triton_normuon_ns8_fp16` with `target_rms=None` matches canonical 0.2*sqrt(max(M,N))
+    scaling on rank-deficient gradients without the 5.5x step inflation of forced `target_rms=0.2`."""
+    torch.manual_seed(77)
+    w_full = nn.Parameter(torch.randn(64, 64))
+    w_rank1 = nn.Parameter(torch.randn(64, 64))
+    g_full = torch.randn(64, 64)
+    u = torch.randn(64, 1); v = torch.randn(1, 64)
+    g_rank1 = u @ v
+
+    lr = 1e-3
+    opt = DifferentialSVDMuonAdamOptimizer(
+        [{"name": "m", "params": [w_full, w_rank1], "lr": lr, "weight_decay": 0.0, "muon": True}],
+        muon_backend="triton_normuon_ns8_fp16",
+        target_rms=None,
+        normuon_beta2=0.95,
+    )
+    opt.zero_grad(set_to_none=True)
+    w_full.grad = g_full.clone()
+    w_rank1.grad = g_rank1.clone()
+    p_full0 = w_full.detach().clone()
+    p_r10 = w_rank1.detach().clone()
+    opt.step()
+
+    rms_full = float((w_full.detach() - p_full0).pow(2).mean().sqrt().item()) / lr
+    rms_r1 = float((w_rank1.detach() - p_r10).pow(2).mean().sqrt().item()) / lr
+    # Full-rank 64x64 polar has RMS ~ 0.2; rank-1 64x64 polar has RMS ~ 0.2 / sqrt(64) = 0.025 (NOT inflated to 0.2!)
+    assert 0.17 <= rms_full <= 0.23
+    assert rms_r1 < 0.06, f"Rank-1 gradient was inflated: rms={rms_r1}"
+
+
+def test_bmo_oplora_paired_init_scopes_and_one_sided_leaks() -> None:
+    """Verify bmo 20261227T142020Z paired init_seed, blocks_find_and_scene / blocks_find_no_w2 scopes,
+    and bmo 20261227T155900Z exact E11/E12/E21/E22 one-sided leak metrics."""
+    from lucia_flow_exp.chicken_run.svd_oplora import _compute_subspace_leak_metrics
+
+    # Exact E11/E12/E21/E22 fixtures
+    I = torch.eye(8, dtype=torch.float64)
+    Uk, Vk = I[:, :2], I[:, :2]
+    E12 = torch.zeros((8, 8), dtype=torch.float64); E12[:2, 2:] = 1.0
+    E21 = torch.zeros((8, 8), dtype=torch.float64); E21[2:, :2] = 1.0
+    E22 = torch.zeros((8, 8), dtype=torch.float64); E22[2:, 2:] = 1.0
+    m12 = _compute_subspace_leak_metrics(E12, Uk, Vk)
+    m21 = _compute_subspace_leak_metrics(E21, Uk, Vk)
+    m22 = _compute_subspace_leak_metrics(E22, Uk, Vk)
+    assert m12["joint_norm"] == pytest.approx(0.0, abs=1e-12) and m12["left_norm"] == pytest.approx(1.0, abs=1e-12)
+    assert m21["joint_norm"] == pytest.approx(0.0, abs=1e-12) and m21["right_norm"] == pytest.approx(1.0, abs=1e-12)
+    assert m22["left_norm"] == pytest.approx(0.0, abs=1e-12) and m22["right_norm"] == pytest.approx(0.0, abs=1e-12)
+
+    # Paired init_seed across two different energy thresholds -> identical raw lora_A!
+    def _tiny_dit():
+        torch.manual_seed(99)
+        cfg = UnifiedFlowDiTConfig(patch_dim=16, hidden_dim=32, cond_dim=32, num_layers=2, num_heads=4, mlp_ratio=2.0, find_layers=(1,))
+        return UnifiedFlowDiT(cfg)
+
+    d1, d2, d3 = _tiny_dit(), _tiny_dit(), _tiny_dit()
+    st1, _ = attach_oplora_to_dit(d1, rank=4, alpha=4.0, energy_threshold=0.35, target_scope="blocks_find_and_scene", init_seed=2026)
+    st2, _ = attach_oplora_to_dit(d2, rank=4, alpha=4.0, energy_threshold={"find_attn": 0.75, "default": 0.55}, target_scope="blocks_find_and_scene", init_seed=2026)
+    st3, _ = attach_oplora_to_dit(d3, rank=4, alpha=4.0, energy_threshold=0.55, target_scope="blocks_find_no_w2", init_seed=2026)
+
+    assert any("find_attn." in n for n, m in d1.named_modules() if m.__class__.__name__ == "OPLoRALinear")
+    assert not any(n.endswith(".w2") for n, m in d3.named_modules() if m.__class__.__name__ == "OPLoRALinear")
+    assert st1["n_wrapped_layers"] == st2["n_wrapped_layers"]
+    for (n1, p1), (n2, p2) in zip(d1.named_parameters(), d2.named_parameters()):
+        if n1.endswith(".lora_A"):
+            assert torch.equal(p1, p2), f"Paired init_seed diverged on {n1}"
+
+
+def test_bmo_fail_closed_parent_admission_and_atomic_swap() -> None:
+    """Verify bmo 20261227T165600Z fail-closed parent_ckpt_sha256 check BEFORE clear()."""
+    from lucia_flow_exp.chicken_run.svd_oplora import OPLoRAStackManager, extract_oplora_adapter_state_dict
+
+    torch.manual_seed(55)
+    cfg = UnifiedFlowDiTConfig(patch_dim=16, hidden_dim=32, cond_dim=32, num_layers=2, num_heads=4, mlp_ratio=2.0)
+    dit_base = UnifiedFlowDiT(cfg)
+    dit_a = UnifiedFlowDiT(cfg)
+    dit_a.load_state_dict(dit_base.state_dict())
+    attach_oplora_to_dit(dit_a, rank=4, alpha=4.0, energy_threshold=0.55, target_scope="blocks_only", init_seed=11)
+    with torch.no_grad():
+        for n, p in dit_a.named_parameters():
+            if n.endswith(".lora_B"):
+                nn.init.normal_(p, std=0.05)
+
+    good_sha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000"
+    wrong_sha = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+    asd_good, meta_good, _ = extract_oplora_adapter_state_dict(dit_a, None, parent_ckpt_sha256=good_sha)
+    asd_bad, meta_bad, _ = extract_oplora_adapter_state_dict(dit_a, None, parent_ckpt_sha256=wrong_sha)
+    meta_missing = dict(meta_good); meta_missing["parent_ckpt_sha256"] = ""
+
+    mgr = OPLoRAStackManager(dit_base, base_ckpt_sha256=good_sha)
+    # 1. Valid adapter applies cleanly
+    info = mgr.set_adapters([((asd_good, meta_good), 1.0)])
+    assert info["parent_verified_all"] is True
+    active_snap = {k: v.detach().clone() for k, v in dit_base.state_dict().items()}
+    active_specs_before = list(mgr.active_specs)
+
+    # 2. Mixed stack with bad second adapter MUST fail AND leave adapter 1 weights & active_specs untouched!
+    with pytest.raises(ValueError, match="parent_ckpt_sha256 mismatch"):
+        mgr.set_adapters([((asd_good, meta_good), 1.0), ((asd_bad, meta_bad), 0.5)])
+    for k, v in active_snap.items():
+        assert torch.equal(dit_base.state_dict()[k], v), f"Rejected swap mutated {k}"
+    assert mgr.active_specs == active_specs_before
+
+    # 3. Missing parent fingerprint fails closed by default, succeeds only when allow_unverified_parent=True
+    with pytest.raises(ValueError, match="missing `parent_ckpt_sha256`"):
+        mgr.set_adapters([((asd_good, meta_missing), 1.0)])
+    info_unv = mgr.set_adapters([((asd_good, meta_missing), 1.0)], allow_unverified_parent=True)
+    assert info_unv["parent_verified_all"] is False
+
+
+

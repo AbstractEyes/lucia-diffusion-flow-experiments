@@ -31,16 +31,38 @@ VALID_MUON_BACKENDS = (
     "torch_ns5_bf16",
     "triton_ns7_s8_fp16",
     "triton_pe7_notch_s8_fp16",
+    "triton_ns8_fp16",
+    "triton_normuon_ns8_fp16",
 )
 
 OPLORA_ADAPTER_FORMAT = "geofractal_oplora_v1"
 
 _BLOCK_LINEAR_SUFFIXES = (".qkv", ".proj", ".w1", ".w2")
+_BLOCK_NO_W2_LINEAR_SUFFIXES = (".qkv", ".proj", ".w1")
+_FIND_ATTN_LINEAR_SUFFIXES = (".find_attn.q_proj", ".find_attn.k_proj", ".find_attn.v_proj", ".find_attn.out_proj")
 _SCENE_COND_LINEAR_SUFFIXES = (".q_proj", ".k_proj", ".v_proj", ".out_proj")
 
 
 def _clean_key(k: str) -> str:
     return k.replace("_orig_mod.", "")
+
+
+def _apply_normuon_batched_(
+    D_stack: torch.Tensor,
+    v_stack: torch.Tensor,
+    beta2: float,
+    red_dim: int,
+    eps: float = 1e-10,
+) -> torch.Tensor:
+    """Norm-preserving neuron-wise second-moment normalization (NorMuon, matching geolip-svd-triton@489e74b)."""
+    red_dim_size = D_stack.size(red_dim)
+    v_mean = D_stack.float().square().mean(dim=red_dim, keepdim=True)
+    v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    v_stack.lerp_(v_mean, 1.0 - float(beta2))
+    step_size = v_stack.clamp_min(eps).rsqrt()
+    v_norm_new = ((v_mean * step_size.square()).sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    scale = step_size * (v_norm / v_norm_new.clamp_min(eps))
+    return D_stack * scale.to(D_stack.dtype)
 
 
 def _import_geolip_svd():
@@ -57,7 +79,8 @@ def _import_geolip_svd():
 
 class DifferentialSVDMuonAdamOptimizer:
     """Drop-in replacement for `DifferentialMuonAdamOptimizer` supporting `geolip-svd-triton`
-    shape-batched `NS_7 + Schatten-8 + fp16` and `PE_7 + Polar Top-Notch + Schatten-8 + fp16`
+    shape-batched `NorMuon NS_8 fp16` (pure-Frobenius champion, match_rms_adamw scaling without
+    rank-deficient inflation), `NS_8 fp16`, `NS_7 + Schatten-8 + fp16`, and `PE_7 + Polar Top-Notch`
     alongside exact PyTorch `torch.optim.Muon` (`ns_steps=5`, `bf16`) control parity.
     """
 
@@ -73,7 +96,8 @@ class DifferentialSVDMuonAdamOptimizer:
         polar_lower_bound: float = 2e-4,
         notch_c2: float = 0.35,
         notch_c4: float = 0.0,
-        target_rms: float = 0.2,
+        target_rms: Optional[float] = None,
+        normuon_beta2: float = 0.95,
     ) -> None:
         if muon_backend not in VALID_MUON_BACKENDS:
             raise ValueError(f"Unsupported muon_backend={muon_backend!r}; choose from {VALID_MUON_BACKENDS}")
@@ -84,7 +108,10 @@ class DifferentialSVDMuonAdamOptimizer:
         self.polar_lower_bound = float(polar_lower_bound)
         self.notch_c2 = float(notch_c2)
         self.notch_c4 = float(notch_c4)
-        self.target_rms = float(target_rms)
+        # Note: target_rms=None uses canonical `0.2 * sqrt(max(M, N))` scaling matching torch.optim.Muon,
+        # avoiding the 5.5x step inflation on rank-deficient fine-tuning layers caused by forced target_rms=0.2!
+        self.target_rms: Optional[float] = float(target_rms) if target_rms is not None else None
+        self.normuon_beta2 = float(normuon_beta2)
 
         self.muon_groups: List[Dict[str, Any]] = []
         self.adam_groups: List[Dict[str, Any]] = []
@@ -257,15 +284,46 @@ class DifferentialSVDMuonAdamOptimizer:
                         notch_c4=self.notch_c4,
                         target_rms=self.target_rms,
                     )
+                elif self.muon_backend in ("triton_ns8_fp16", "triton_normuon_ns8_fp16"):
+                    # Pure-Frobenius NS_8 in fp16 (Law D safe; Tasks 127-166 horizon champion)
+                    deltas = self._svd_dispatch.newton_schulz_polar(
+                        X_batch,
+                        steps=8,
+                        compute_dtype=pe_dt,
+                        schatten8_norm=False,
+                        use_triton_ops=(dev.type == "cuda"),
+                        target_rms=self.target_rms,
+                    )
                 else:
                     raise ValueError(f"Unhandled backend {self.muon_backend}")
 
-                # Ensure exact target_rms parity even on CPU fallback or edge shapes
                 delta_f32 = deltas.to(dtype=torch.float32)
-                if not dev.type == "cuda":
-                    inv_sqrt_mn = 1.0 / math.sqrt(float(M * N))
-                    cur_rms = (torch.linalg.vector_norm(delta_f32.reshape(len(p_list), -1), dim=-1) * inv_sqrt_mn).clamp_min(1e-12)
-                    delta_f32 = delta_f32 * (self.target_rms / cur_rms).view(-1, 1, 1)
+                if self.target_rms is not None:
+                    # Explicit fixed target_rms mode (legacy compatibility)
+                    if dev.type != "cuda":
+                        inv_sqrt_mn = 1.0 / math.sqrt(float(M * N))
+                        cur_rms = (torch.linalg.vector_norm(delta_f32.reshape(len(p_list), -1), dim=-1) * inv_sqrt_mn).clamp_min(1e-12)
+                        delta_f32 = delta_f32 * (self.target_rms / cur_rms).view(-1, 1, 1)
+                else:
+                    # Canonical Moonlight / torch.optim.Muon match_rms_adamw scaling: 0.2 * sqrt(max(M, N))
+                    # Avoids 5.5x step inflation on rank-deficient fine-tuning layers!
+                    delta_f32 = delta_f32 * (0.2 * math.sqrt(float(max(M, N))))
+
+                if self.muon_backend == "triton_normuon_ns8_fp16" and self.normuon_beta2 > 0.0:
+                    red_dim = -1 if M >= N else -2
+                    v_shape = (M, 1) if M >= N else (1, N)
+                    v_list: List[torch.Tensor] = []
+                    for p in p_list:
+                        st = self._svd_state[id(p)]
+                        if "normuon_v" not in st:
+                            st["normuon_v"] = torch.zeros(v_shape, device=dev, dtype=torch.float32)
+                        v_list.append(st["normuon_v"])
+                    v_stack = torch.stack(v_list, dim=0)
+                    delta_f32 = _apply_normuon_batched_(delta_f32, v_stack, self.normuon_beta2, red_dim)
+                    for idx_p, p in enumerate(p_list):
+                        self._svd_state[id(p)]["normuon_v"].copy_(v_stack[idx_p])
+
+                step_rms_vals.append(float(delta_f32.pow(2).mean().sqrt().item()))
 
                 if wd != 0.0:
                     decay_mult = 1.0 - lr * wd
@@ -295,11 +353,29 @@ class DifferentialSVDMuonAdamOptimizer:
 
 # --------------------------------------------------------------------------- OPLoRA Attachment & Exact Merge
 
+VALID_OPLORA_SCOPES = (
+    "blocks_only",
+    "blocks_and_scene",
+    "blocks_find_and_scene",
+    "blocks_find_no_w2",
+    "blocks_find_only",
+)
+
+
 def _is_oplora_target(name: str, scope: str) -> bool:
     clean = _clean_key(name)
+    if scope == "blocks_find_no_w2":
+        if clean.startswith("blocks.") and any(clean.endswith(sfx) for sfx in _BLOCK_NO_W2_LINEAR_SUFFIXES):
+            return True
+        if clean.startswith("blocks.") and any(clean.endswith(sfx) for sfx in _FIND_ATTN_LINEAR_SUFFIXES):
+            return True
+        return False
     if clean.startswith("blocks.") and any(clean.endswith(sfx) for sfx in _BLOCK_LINEAR_SUFFIXES):
         return True
-    if scope == "blocks_and_scene":
+    if scope in ("blocks_find_and_scene", "blocks_find_only"):
+        if clean.startswith("blocks.") and any(clean.endswith(sfx) for sfx in _FIND_ATTN_LINEAR_SUFFIXES):
+            return True
+    if scope in ("blocks_and_scene", "blocks_find_and_scene"):
         if clean.startswith("scene_conditioners.") and any(clean.endswith(sfx) for sfx in _SCENE_COND_LINEAR_SUFFIXES):
             return True
     return False
@@ -313,22 +389,43 @@ def _set_submodule(root: nn.Module, path: str, new_mod: nn.Module) -> None:
     setattr(parent, parts[-1], new_mod)
 
 
+def _resolve_layer_energy_threshold(
+    name: str,
+    energy_threshold: Union[float, Mapping[str, float]],
+) -> float:
+    if not isinstance(energy_threshold, Mapping):
+        return float(energy_threshold)
+    clean = _clean_key(name)
+    if ".find_attn." in clean and "find_attn" in energy_threshold:
+        return float(energy_threshold["find_attn"])
+    if clean.startswith("scene_conditioners.") and "scene" in energy_threshold:
+        return float(energy_threshold["scene"])
+    if clean.endswith(".w2") and "w2" in energy_threshold:
+        return float(energy_threshold["w2"])
+    if clean.endswith(".w1") and "w1" in energy_threshold:
+        return float(energy_threshold["w1"])
+    return float(energy_threshold.get("default", 0.55))
+
+
 def attach_oplora_to_dit(
     dit: nn.Module,
     *,
     rank: int = 64,
     alpha: float = 64.0,
-    energy_threshold: float = 0.55,
+    energy_threshold: Union[float, Mapping[str, float]] = 0.55,
     top_k: Optional[int] = None,
     target_scope: str = "blocks_and_scene",
+    init_seed: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Freeze all base weights of `dit` and wrap targeted interior Linear layers with
     `geolip_svd_triton.ortho.OPLoRALinear` (exact fp64 SVD top-k subspace projection).
 
-    Returns `(stats_dict, optimizer_param_groups)` ready for `DifferentialSVDMuonAdamOptimizer`.
+    When `init_seed` is provided (per bmo 20261227T142020Z), each layer's raw `lora_A` is
+    deterministically Kaiming-initialized on CPU with `init_seed + layer_idx` so paired
+    threshold/hyperparameter sweeps share identical raw `lora_A` before SVD projection.
     """
-    if target_scope not in ("blocks_only", "blocks_and_scene"):
-        raise ValueError(f"Unsupported target_scope={target_scope!r}")
+    if target_scope not in VALID_OPLORA_SCOPES:
+        raise ValueError(f"Unsupported target_scope={target_scope!r}; choose from {VALID_OPLORA_SCOPES}")
     _, svd_ortho = _import_geolip_svd()
     OPLoRALinear = svd_ortho.OPLoRALinear
 
@@ -346,19 +443,27 @@ def attach_oplora_to_dit(
     k_list: List[int] = []
     frac_list: List[float] = []
     lora_params: List[nn.Parameter] = []
-    for name, lin in targets:
+    for idx_t, (name, lin) in enumerate(targets):
+        e_thr_i = _resolve_layer_energy_threshold(name, energy_threshold)
         wrapped = OPLoRALinear(
             lin,
             rank=int(rank),
             alpha=float(alpha),
-            energy_threshold=float(energy_threshold),
+            energy_threshold=e_thr_i,
             top_k=top_k,
         )
         # Ensure lora_A / lora_B live on exact same device & fp32 dtype as base layer
         dev = lin.weight.device
         wrapped.to(device=dev)
-        wrapped.lora_A.data = wrapped.lora_A.data.to(device=dev, dtype=torch.float32)
-        wrapped.lora_B.data = wrapped.lora_B.data.to(device=dev, dtype=torch.float32)
+        if init_seed is not None:
+            g = torch.Generator(device="cpu").manual_seed(int(init_seed) + idx_t * 1009)
+            a_init = torch.empty(wrapped.lora_A.shape, dtype=torch.float32)
+            nn.init.kaiming_uniform_(a_init, a=math.sqrt(5.0), generator=g)
+            wrapped.lora_A.data.copy_(a_init.to(device=dev, dtype=torch.float32))
+            wrapped.lora_B.data.zero_()
+        else:
+            wrapped.lora_A.data = wrapped.lora_A.data.to(device=dev, dtype=torch.float32)
+            wrapped.lora_B.data = wrapped.lora_B.data.to(device=dev, dtype=torch.float32)
         wrapped.U_k = wrapped.U_k.to(device=dev, dtype=torch.float32)
         wrapped.V_k = wrapped.V_k.to(device=dev, dtype=torch.float32)
         _set_submodule(dit, name, wrapped)
@@ -374,8 +479,9 @@ def attach_oplora_to_dit(
         "target_scope": target_scope,
         "rank": int(rank),
         "alpha": float(alpha),
-        "energy_threshold": float(energy_threshold),
+        "energy_threshold": energy_threshold if isinstance(energy_threshold, Mapping) else float(energy_threshold),
         "top_k": top_k,
+        "init_seed": init_seed,
         "trainable_params": int(trainable_params),
         "total_params": int(total_params),
         "trainable_frac": round(trainable_params / max(1, total_params), 6),
@@ -409,25 +515,75 @@ def build_oplora_param_groups(
 
 
 @torch.no_grad()
+def _compute_subspace_leak_metrics(
+    dW: torch.Tensor,
+    Uk: torch.Tensor,
+    Vk: torch.Tensor,
+) -> Dict[str, float]:
+    """Compute exact fp64 joint, left-only (`||U_k^T dW||_F`), right-only (`||dW V_k||_F`),
+    and pure-complement energy metrics (per bmo 20261227T155900Z)."""
+    d64 = dW.detach().to(dtype=torch.float64)
+    dn = float(d64.norm().item())
+    if Uk.shape[1] == 0 or Vk.shape[1] == 0:
+        return {
+            "joint_norm": 0.0, "left_norm": 0.0, "right_norm": 0.0,
+            "joint_abs": 0.0, "left_abs": 0.0, "right_abs": 0.0,
+            "pure_complement_frac": 1.0 if dn > 0.0 else 0.0,
+        }
+    u64 = Uk.detach().to(device=d64.device, dtype=torch.float64)
+    v64 = Vk.detach().to(device=d64.device, dtype=torch.float64)
+    left_m = u64.transpose(0, 1) @ d64
+    right_m = d64 @ v64
+    joint_m = left_m @ v64
+    left_abs = float(left_m.norm().item())
+    right_abs = float(right_m.norm().item())
+    joint_abs = float(joint_m.norm().item())
+    denom = dn + 1e-12
+    comp_sq = max(0.0, dn * dn - left_abs * left_abs - right_abs * right_abs + joint_abs * joint_abs)
+    return {
+        "joint_norm": joint_abs / denom,
+        "left_norm": left_abs / denom,
+        "right_norm": right_abs / denom,
+        "joint_abs": joint_abs,
+        "left_abs": left_abs,
+        "right_abs": right_abs,
+        "pure_complement_frac": math.sqrt(comp_sq) / denom,
+    }
+
+
+@torch.no_grad()
 def measure_oplora_diagnostics(dit: nn.Module) -> Dict[str, Any]:
-    """Measure subspace leak and relative Delta-W magnitude across all OPLoRALinear modules."""
+    """Measure joint, left-only, right-only subspace leaks and relative Delta-W magnitude across all OPLoRALinear modules."""
     _, svd_ortho = _import_geolip_svd()
     OPLoRALinear = svd_ortho.OPLoRALinear
-    leaks: List[float] = []
+    j_leaks: List[float] = []
+    l_leaks: List[float] = []
+    r_leaks: List[float] = []
+    l_abs: List[float] = []
+    r_abs: List[float] = []
     rel_dws: List[float] = []
     for _, mod in dit.named_modules():
         if isinstance(mod, OPLoRALinear):
-            leaks.append(float(mod.subspace_leak()))
             B_proj, A_proj = mod.projected_factors()
-            dW = mod.scale * (B_proj.float() @ A_proj.float())
+            dW = float(mod.scale) * (B_proj.detach().to(torch.float64) @ A_proj.detach().to(torch.float64))
+            lk = _compute_subspace_leak_metrics(dW, mod.U_k, mod.V_k) if int(mod.k_protected) > 0 else _compute_subspace_leak_metrics(dW, mod.U_k[:, :0], mod.V_k[:, :0])
+            j_leaks.append(lk["joint_norm"])
+            l_leaks.append(lk["left_norm"])
+            r_leaks.append(lk["right_norm"])
+            l_abs.append(lk["left_abs"])
+            r_abs.append(lk["right_abs"])
             w0_n = mod.base.weight.detach().float().norm().item()
             rel_dws.append(float(dW.norm().item()) / (w0_n + 1e-12))
-    if not leaks:
+    if not j_leaks:
         return {}
     return {
-        "n_oplora_layers": len(leaks),
-        "max_subspace_leak": float(max(leaks)),
-        "mean_subspace_leak": float(sum(leaks) / len(leaks)),
+        "n_oplora_layers": len(j_leaks),
+        "max_subspace_leak": float(max(j_leaks)),
+        "mean_subspace_leak": float(sum(j_leaks) / len(j_leaks)),
+        "max_left_subspace_leak": float(max(l_leaks)),
+        "max_right_subspace_leak": float(max(r_leaks)),
+        "max_left_subspace_leak_abs": float(max(l_abs)),
+        "max_right_subspace_leak_abs": float(max(r_abs)),
         "mean_rel_dw_norm": round(float(sum(rel_dws) / len(rel_dws)), 6),
         "max_rel_dw_norm": round(float(max(rel_dws)), 6),
     }
@@ -445,7 +601,8 @@ def extract_merged_phema_state_dict(
     `pHEMA` (or live weights), folding any `OPLoRALinear` layers via exact `fp64` projection merge:
         W_merged = W_0 + (alpha / r) * (P_L @ B) @ (A @ P_R)
 
-    Returns `(clean_state_dict_cpu_fp32, merge_diagnostics)`.
+    Reports BOTH internal `fp64` pre-cast leaks AND post-cast `fp32` stored-delta readback leaks
+    (`joint`, `left`, `right`, normalized & absolute, per bmo 20261227T155900Z).
     """
     raw_sd: Dict[str, torch.Tensor] = {}
     if phema is not None and hasattr(phema, "shadows") and float(gamma) in phema.shadows:
@@ -453,7 +610,6 @@ def extract_merged_phema_state_dict(
     else:
         raw_sd = {_clean_key(k): v for k, v in dit.state_dict().items()}
 
-    # Discover any OPLoRALinear modules (works even if geolip_svd_triton isn't imported when not using OPLoRA)
     oplora_mods: Dict[str, Any] = {}
     for name, mod in dit.named_modules():
         if mod.__class__.__name__ == "OPLoRALinear" and hasattr(mod, "lora_A") and hasattr(mod, "U_k"):
@@ -471,7 +627,12 @@ def extract_merged_phema_state_dict(
             continue
         out_sd[f"{prefix}{k}"] = v.detach().to(device="cpu", dtype=torch.float32 if v.is_floating_point() else v.dtype).contiguous()
 
-    merge_leaks: List[float] = []
+    merge_j: List[float] = []
+    merge_l: List[float] = []
+    merge_r: List[float] = []
+    rb_j: List[float] = []
+    rb_l: List[float] = []
+    rb_r: List[float] = []
     merge_rel_dws: List[float] = []
     for name, mod in oplora_mods.items():
         w0 = raw_sd[f"{name}.base.weight"].detach().to(dtype=torch.float64)
@@ -485,14 +646,15 @@ def extract_merged_phema_state_dict(
         else:
             B_proj, A_proj = B, A
         dW = float(mod.scale) * (B_proj @ A_proj)
-        if int(mod.k_protected) > 0:
-            leak = float((Uk.transpose(0, 1) @ dW @ Vk).norm().item()) / (float(dW.norm().item()) + 1e-12)
-        else:
-            leak = 0.0
-        merge_leaks.append(leak)
+        w_merged = (w0 + dW).to(device="cpu", dtype=torch.float32).contiguous()
+        dw_readback = w_merged.to(dtype=torch.float64) - w0.to(device="cpu", dtype=torch.float64)
+
+        lk_pre = _compute_subspace_leak_metrics(dW, Uk, Vk) if int(mod.k_protected) > 0 else _compute_subspace_leak_metrics(dW, Uk[:, :0], Vk[:, :0])
+        lk_rb = _compute_subspace_leak_metrics(dw_readback, Uk.cpu(), Vk.cpu()) if int(mod.k_protected) > 0 else _compute_subspace_leak_metrics(dw_readback, Uk[:, :0].cpu(), Vk[:, :0].cpu())
+        merge_j.append(lk_pre["joint_norm"]); merge_l.append(lk_pre["left_norm"]); merge_r.append(lk_pre["right_norm"])
+        rb_j.append(lk_rb["joint_norm"]); rb_l.append(lk_rb["left_norm"]); rb_r.append(lk_rb["right_norm"])
         merge_rel_dws.append(float(dW.norm().item()) / (float(w0.norm().item()) + 1e-12))
 
-        w_merged = (w0 + dW).to(device="cpu", dtype=torch.float32).contiguous()
         out_sd[f"{prefix}{name}.weight"] = w_merged
         bias_k = f"{name}.base.bias"
         if bias_k in raw_sd:
@@ -500,8 +662,13 @@ def extract_merged_phema_state_dict(
 
     diag = {
         "merged_oplora_layers": len(oplora_mods),
-        "merged_max_subspace_leak": float(max(merge_leaks)) if merge_leaks else 0.0,
-        "merged_mean_subspace_leak": float(sum(merge_leaks) / len(merge_leaks)) if merge_leaks else 0.0,
+        "merged_max_subspace_leak": float(max(merge_j)) if merge_j else 0.0,
+        "merged_mean_subspace_leak": float(sum(merge_j) / len(merge_j)) if merge_j else 0.0,
+        "merged_max_left_leak": float(max(merge_l)) if merge_l else 0.0,
+        "merged_max_right_leak": float(max(merge_r)) if merge_r else 0.0,
+        "readback_fp32_max_joint_leak": float(max(rb_j)) if rb_j else 0.0,
+        "readback_fp32_max_left_leak": float(max(rb_l)) if rb_l else 0.0,
+        "readback_fp32_max_right_leak": float(max(rb_r)) if rb_r else 0.0,
         "merged_mean_rel_dw_norm": round(float(sum(merge_rel_dws) / len(merge_rel_dws)), 6) if merge_rel_dws else 0.0,
         "merged_max_rel_dw_norm": round(float(max(merge_rel_dws)), 6) if merge_rel_dws else 0.0,
     }
@@ -652,7 +819,9 @@ def extract_oplora_adapter_state_dict(
         raise RuntimeError("extract_oplora_adapter_state_dict found 0 OPLoRALinear modules on model.")
 
     adapter_sd: Dict[str, torch.Tensor] = {}
-    leaks: List[float] = []
+    j_leaks: List[float] = []
+    l_leaks: List[float] = []
+    r_leaks: List[float] = []
     rel_dws: List[float] = []
     ranks = set()
     alphas = set()
@@ -675,11 +844,10 @@ def extract_oplora_adapter_state_dict(
 
         scale_f = float(mod.scale)
         dW = scale_f * (B_proj @ A_proj)
-        if k_prot > 0:
-            leak = float((Uk.transpose(0, 1) @ dW @ Vk).norm().item()) / (float(dW.norm().item()) + 1e-12)
-        else:
-            leak = 0.0
-        leaks.append(leak)
+        lk = _compute_subspace_leak_metrics(dW, Uk, Vk) if k_prot > 0 else _compute_subspace_leak_metrics(dW, Uk[:, :0], Vk[:, :0])
+        j_leaks.append(lk["joint_norm"])
+        l_leaks.append(lk["left_norm"])
+        r_leaks.append(lk["right_norm"])
         rel_dws.append(float(dW.norm().item()) / (float(w0.norm().item()) + 1e-12))
 
         ranks.add(int(A.shape[0]))
@@ -700,8 +868,10 @@ def extract_oplora_adapter_state_dict(
         "alpha": alpha_val,
         "scale": scale_val,
         "mean_k_protected": round(sum(k_prot_list) / len(k_prot_list), 2),
-        "max_subspace_leak": float(max(leaks)) if leaks else 0.0,
-        "mean_subspace_leak": float(sum(leaks) / len(leaks)) if leaks else 0.0,
+        "max_subspace_leak": float(max(j_leaks)) if j_leaks else 0.0,
+        "mean_subspace_leak": float(sum(j_leaks) / len(j_leaks)) if j_leaks else 0.0,
+        "max_left_subspace_leak": float(max(l_leaks)) if l_leaks else 0.0,
+        "max_right_subspace_leak": float(max(r_leaks)) if r_leaks else 0.0,
         "mean_rel_dw_norm": round(float(sum(rel_dws) / len(rel_dws)), 6) if rel_dws else 0.0,
         "max_rel_dw_norm": round(float(max(rel_dws)), 6) if rel_dws else 0.0,
         "n_tensors": len(adapter_sd),
@@ -717,6 +887,8 @@ def extract_oplora_adapter_state_dict(
         "n_layers": str(len(oplora_mods)),
         "mean_k_protected": str(diag["mean_k_protected"]),
         "max_subspace_leak": f"{diag['max_subspace_leak']:.3e}",
+        "max_left_subspace_leak": f"{diag['max_left_subspace_leak']:.3e}",
+        "max_right_subspace_leak": f"{diag['max_right_subspace_leak']:.3e}",
         "mean_rel_dw_norm": str(diag["mean_rel_dw_norm"]),
         "parent_ckpt": str(parent_ckpt),
         "parent_ckpt_sha256": str(parent_ckpt_sha256),
@@ -778,6 +950,39 @@ def _adapter_base_scale(meta: Mapping[str, str], A: torch.Tensor) -> float:
     return 1.0
 
 
+def _verify_parent_fingerprint(
+    label: str,
+    meta: Mapping[str, str],
+    *,
+    expected_parent_sha256: Optional[str],
+    allow_unverified_parent: bool = False,
+) -> bool:
+    """Fail-closed parent identity admission (per bmo 20261227T165600Z).
+
+    Returns True if verified against `expected_parent_sha256`, False if explicitly allowed unverified.
+    Raises ValueError on mismatch or missing fingerprint when `expected_parent_sha256` is supplied.
+    """
+    exp = str(expected_parent_sha256 or "").strip().lower()
+    if not exp:
+        return False
+    declared = str(meta.get("parent_ckpt_sha256") or "").strip().lower()
+    if not declared:
+        if allow_unverified_parent:
+            return False
+        raise ValueError(
+            f"OP-LoRA adapter {label!r} is missing `parent_ckpt_sha256` metadata "
+            f"(required to verify against base {exp[:16]}...; pass allow_unverified_parent=True to override)."
+        )
+    if declared != exp:
+        if allow_unverified_parent:
+            return False
+        raise ValueError(
+            f"OP-LoRA parent_ckpt_sha256 mismatch for {label!r}: "
+            f"adapter declares {declared[:16]}... != active base {exp[:16]}..."
+        )
+    return True
+
+
 @torch.no_grad()
 def apply_oplora_adapters(
     target: Union[nn.Module, Dict[str, torch.Tensor]],
@@ -786,13 +991,16 @@ def apply_oplora_adapters(
     unapply: bool = False,
     hf_token: Optional[str] = None,
     prefix: str = "",
+    expected_parent_sha256: Optional[str] = None,
+    allow_unverified_parent: bool = False,
 ) -> Dict[str, Any]:
     """Compose one or more standalone OP-LoRA adapters directly onto a loaded `UnifiedFlowDiT`
     or `state_dict` in memory with `fp64` delta accumulation:
 
         W <- W +/- sum_i (weight_i * (alpha_i / r_i) * B_proj^(i) @ A_proj^(i))
 
-    Supports hot-swapping via `unapply=True` or `OPLoRAStackManager` without duplicating full base weights.
+    Performs atomic preflight validation (parent SHA-256, layer keys, and tensor shapes) across
+    EVERY adapter BEFORE mutating a single base parameter (per bmo 20261227T165600Z).
     """
     if not adapters:
         return {"applied_adapters": 0, "touched_layers": 0}
@@ -803,7 +1011,7 @@ def apply_oplora_adapters(
     else:
         param_map = target  # type: ignore[assignment]
 
-    loaded: List[Tuple[str, Dict[str, Tuple[torch.Tensor, torch.Tensor]], Mapping[str, str], float]] = []
+    loaded: List[Tuple[str, Dict[str, Tuple[torch.Tensor, torch.Tensor]], Mapping[str, str], float, bool]] = []
     all_layer_names = set()
     for idx, (spec, w_scale) in enumerate(adapters):
         if isinstance(spec, tuple):
@@ -812,12 +1020,18 @@ def apply_oplora_adapters(
         else:
             a_sd, a_meta = load_oplora_adapter(spec, hf_token=hf_token, device="cpu")
             label = str(spec)
+        parent_verified = _verify_parent_fingerprint(
+            label,
+            a_meta,
+            expected_parent_sha256=expected_parent_sha256,
+            allow_unverified_parent=allow_unverified_parent,
+        )
         layers = _parse_adapter_layers(a_sd)
         all_layer_names.update(layers.keys())
-        loaded.append((label, layers, a_meta, float(w_scale)))
+        loaded.append((label, layers, a_meta, float(w_scale), parent_verified))
 
-    sign = -1.0 if unapply else 1.0
-    touched = 0
+    # Preflight every target key & shape BEFORE mutating any parameter!
+    resolved_keys: Dict[str, str] = {}
     for layer_name in sorted(all_layer_names):
         candidates = (
             f"{prefix}{layer_name}.weight",
@@ -827,19 +1041,34 @@ def apply_oplora_adapters(
         t_key = next((c for c in candidates if c in param_map), None)
         if t_key is None:
             raise KeyError(f"OP-LoRA layer {layer_name!r} has no matching `.weight` in target (tried {candidates})")
+        w_shape = tuple(param_map[t_key].shape)
+        for lbl, layers, _, w_scale, _ in loaded:
+            pair = layers.get(layer_name)
+            if pair is None or w_scale == 0.0:
+                continue
+            B, A = pair
+            if (int(B.shape[0]), int(A.shape[1])) != w_shape:
+                raise ValueError(
+                    f"Shape mismatch on {layer_name} ({lbl}): "
+                    f"adapter ({int(B.shape[0])}, {int(A.shape[1])}) vs base={w_shape}"
+                )
+        resolved_keys[layer_name] = t_key
+
+    sign = -1.0 if unapply else 1.0
+    touched = 0
+    for layer_name in sorted(all_layer_names):
+        t_key = resolved_keys[layer_name]
         w_ref = param_map[t_key]
         dev = w_ref.device
         orig_dt = w_ref.dtype
         acc = torch.zeros(w_ref.shape, device="cpu", dtype=torch.float64)
-        for _, layers, a_meta, w_scale in loaded:
+        for _, layers, a_meta, w_scale, _ in loaded:
             pair = layers.get(layer_name)
             if pair is None or w_scale == 0.0:
                 continue
             B, A = pair
             eff_scale = sign * w_scale * _adapter_base_scale(a_meta, A)
             dW = eff_scale * (B.detach().to(device="cpu", dtype=torch.float64) @ A.detach().to(device="cpu", dtype=torch.float64))
-            if tuple(dW.shape) != tuple(w_ref.shape):
-                raise ValueError(f"Shape mismatch on {layer_name}: adapter dW={tuple(dW.shape)} vs base={tuple(w_ref.shape)}")
             acc.add_(dW)
         w_new = (w_ref.detach().to(device="cpu", dtype=torch.float64) + acc).to(device=dev, dtype=orig_dt)
         if is_module:
@@ -852,7 +1081,11 @@ def apply_oplora_adapters(
         "applied_adapters": len(loaded),
         "unapply": bool(unapply),
         "touched_layers": touched,
-        "specs": [{"label": lbl, "weight": ws, "n_layers": len(ly)} for lbl, ly, _, ws in loaded],
+        "parent_verified_all": all(pv for _, _, _, _, pv in loaded),
+        "specs": [
+            {"label": lbl, "weight": ws, "n_layers": len(ly), "parent_verified": pv}
+            for lbl, ly, _, ws, pv in loaded
+        ],
     }
 
 
@@ -861,11 +1094,13 @@ class OPLoRAStackManager:
 
     Snapshots exact `fp32` base copies of only the touched layers on first modification so arbitrary
     multi-LoRA combinations (`[(loraA, 1.0), (loraB, 0.5)]`) can be swapped indefinitely in `<0.1s`
-    with zero floating-point drift and zero full-checkpoint duplication.
+    with zero floating-point drift, fail-closed parent SHA-256 admission BEFORE clearing active
+    weights, and zero full-checkpoint duplication.
     """
 
-    def __init__(self, dit: nn.Module) -> None:
+    def __init__(self, dit: nn.Module, *, base_ckpt_sha256: str = "") -> None:
         self.dit = dit
+        self.base_ckpt_sha256 = str(base_ckpt_sha256 or "").strip().lower()
         self._base_snapshots: Dict[str, torch.Tensor] = {}
         self.active_specs: List[Dict[str, Any]] = []
 
@@ -886,25 +1121,55 @@ class OPLoRAStackManager:
         adapters: Sequence[Tuple[Union[str, Path, Tuple[Mapping[str, torch.Tensor], Mapping[str, str]]], float]],
         *,
         hf_token: Optional[str] = None,
+        allow_unverified_parent: bool = False,
     ) -> Dict[str, Any]:
-        self.clear()
         if not adapters:
+            self.clear()
             return {"applied_adapters": 0, "touched_layers": 0}
         pmap = {_clean_key(n): p for n, p in self.dit.named_parameters()}
-        # Pre-load once so we snapshot untouched base layers before modifying them
+        # Preflight load, parse, parent-fingerprint, key, & shape validation BEFORE calling clear()!
+        # A rejected swap MUST leave previously active weights & active_specs 100% unchanged.
         materialized: List[Tuple[Tuple[Dict[str, torch.Tensor], Dict[str, str]], float]] = []
-        for spec, w_scale in adapters:
+        touched_keys: List[str] = []
+        for idx, (spec, w_scale) in enumerate(adapters):
             if isinstance(spec, tuple):
                 a_sd, a_meta = spec
+                label = f"in_memory_{idx}"
             else:
                 a_sd, a_meta = load_oplora_adapter(spec, hf_token=hf_token, device="cpu")
+                label = str(spec)
+            _verify_parent_fingerprint(
+                label,
+                a_meta,
+                expected_parent_sha256=self.base_ckpt_sha256 or None,
+                allow_unverified_parent=allow_unverified_parent,
+            )
             layers = _parse_adapter_layers(a_sd)
-            for layer_name in layers.keys():
+            for layer_name, (B, A) in layers.items():
                 t_key = f"{layer_name}.weight"
-                if t_key in pmap and t_key not in self._base_snapshots:
-                    self._base_snapshots[t_key] = pmap[t_key].detach().to(device="cpu", dtype=torch.float32).clone()
+                if t_key not in pmap:
+                    raise KeyError(f"OP-LoRA layer {layer_name!r} has no matching `.weight` in model")
+                w_shape = tuple(pmap[t_key].shape)
+                if float(w_scale) != 0.0 and (int(B.shape[0]), int(A.shape[1])) != w_shape:
+                    raise ValueError(
+                        f"Shape mismatch on {layer_name} ({label}): "
+                        f"adapter ({int(B.shape[0])}, {int(A.shape[1])}) vs base={w_shape}"
+                    )
+                touched_keys.append(t_key)
             materialized.append(((dict(a_sd), dict(a_meta)), float(w_scale)))
-        info = apply_oplora_adapters(self.dit, materialized, unapply=False)
+
+        # All adapters validated -> now safely clear previous state, snapshot any newly touched layers, and apply!
+        self.clear()
+        for t_key in touched_keys:
+            if t_key not in self._base_snapshots:
+                self._base_snapshots[t_key] = pmap[t_key].detach().to(device="cpu", dtype=torch.float32).clone()
+        info = apply_oplora_adapters(
+            self.dit,
+            materialized,
+            unapply=False,
+            expected_parent_sha256=self.base_ckpt_sha256 or None,
+            allow_unverified_parent=allow_unverified_parent,
+        )
         self.active_specs = list(info.get("specs", []))
         return info
 
