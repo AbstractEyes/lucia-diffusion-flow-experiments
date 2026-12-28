@@ -632,7 +632,11 @@ def _load_fixed_trait_batches(
         for bi in range(n_batches):
             chosen = [entries[(bi * batch_size + j * 17) % len(entries)] for j in range(batch_size)]
             b_cpu = _pack_forced_full_v21_batch(chosen, bname, store.uncond_emb, store.uncond_mask)
-            b_list.append(move_v2_microbatch_to_device(b_cpu, device))
+            b_dev = {
+                k: (v.to(device=device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                for k, v in b_cpu.items()
+            }
+            b_list.append(b_dev)
         store.close()
         out[sp_name] = b_list
         print(f"  [DATA] Loaded {sp_name}: {len(b_list)}x B={batch_size} ({bname})", flush=True)
@@ -792,8 +796,12 @@ def _load_core_v2_train_batches(
     device: torch.device,
 ) -> List[Dict[str, Any]]:
     """Load training-split 1024x1024 Core v2 batches for direct train-vs-holdout overfitting measurement."""
-    from lucia_flow_exp.chicken_run.core_v2_store import CoreV2WindowedStore, move_v2_microbatch_to_device
+    from lucia_flow_exp.chicken_run.core_v2_store import CoreV2WindowedStore, ThreeLevelModalityMix, move_v2_microbatch_to_device
 
+    full_mix = ThreeLevelModalityMix(
+        p_uncond=0.0, p_text_only=0.0, p_scene_only=0.0, p_dual=1.0,
+        p_depth_quick=0.0, p_depth_medium=0.0, p_depth_deep=1.0, p_facet_only=0.0,
+    )
     store = CoreV2WindowedStore(
         replay_cache_root,
         stage="1024",
@@ -802,6 +810,7 @@ def _load_core_v2_train_batches(
         seed=9090,
         window_shards=4,
         rotate_count=1,
+        modality_mix=full_mix,
         active_3d_prob=1.0,
         async_rotate=False,
     )
