@@ -2177,8 +2177,8 @@ def main() -> int:
             torch.cuda.empty_cache()
 
         stats_j = json.loads(Path(args.latent_stats_json).read_text(encoding="utf-8"))
-        mean_32 = torch.tensor(stats_j["mean"], dtype=torch.float32, device=device)
-        std_32 = torch.tensor(stats_j["std"], dtype=torch.float32, device=device)
+        mean_32 = torch.tensor(stats_j.get("mean_32") or stats_j["mean"], dtype=torch.float32, device=device)
+        std_32 = torch.tensor(stats_j.get("std_32") or stats_j["std"], dtype=torch.float32, device=device)
         vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
 
         def _sc_for(tid: str):

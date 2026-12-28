@@ -311,18 +311,30 @@ def attach_sigma_oplora_to_dit(
     if not targets:
         raise RuntimeError(f"attach_sigma_oplora_to_dit matched 0 Linear modules for scope={target_scope!r}")
 
+    def _organ_key(lname: str) -> str:
+        c = _clean_key(lname)
+        if ".find_attn." in c:
+            return "find_attn"
+        if c.startswith("scene_conditioners."):
+            parts = c.split(".")
+            li = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            return "early_scene" if li <= 6 else "mid_late_scene"
+        if c.endswith(".w2"):
+            return "w2"
+        if c.endswith(".w1"):
+            return "w1"
+        if c.endswith(".qkv") or c.endswith(".proj"):
+            return "self_attn"
+        return "default"
+
     def _ranks_for(lname: str) -> Tuple[int, int, int]:
         if not per_group_band_ranks:
             return tuple(int(r) for r in band_ranks)
-        c = _clean_key(lname)
-        if ".find_attn." in c and "find_attn" in per_group_band_ranks:
-            return tuple(int(r) for r in per_group_band_ranks["find_attn"])
-        if c.startswith("scene_conditioners.") and "scene" in per_group_band_ranks:
+        ok = _organ_key(lname)
+        if ok in per_group_band_ranks:
+            return tuple(int(r) for r in per_group_band_ranks[ok])
+        if ok in ("early_scene", "mid_late_scene") and "scene" in per_group_band_ranks:
             return tuple(int(r) for r in per_group_band_ranks["scene"])
-        if c.endswith(".w2") and "w2" in per_group_band_ranks:
-            return tuple(int(r) for r in per_group_band_ranks["w2"])
-        if c.endswith(".w1") and "w1" in per_group_band_ranks:
-            return tuple(int(r) for r in per_group_band_ranks["w1"])
         return tuple(int(r) for r in per_group_band_ranks.get("default", band_ranks))
 
     lora_params: List[nn.Parameter] = []
@@ -569,3 +581,189 @@ def attach_standalone_sigma_oplora(
         "xfade": xfade,
         "parent_verified": parent_verified,
     }
+
+
+def build_sigma_oplora_param_groups(
+    dit: nn.Module,
+    *,
+    lr: float = 2.0e-4,
+    weight_decay: float = 0.0,
+    band_lr_mults: Tuple[float, float, float] = (1.0, 1.0, 1.0),
+    per_group_lr_mults: Optional[Mapping[str, float]] = None,
+) -> List[Dict[str, Any]]:
+    """Build AdamW parameter groups for all attached `SigmaBandedOPLoRALinear` adapters,
+    with optional per-band LR multipliers `(low, mid, high)` AND per-organ LR multipliers
+    (e.g. `{"w1": 0.5, "mid_late_scene": 0.35, "self_attn": 1.0, "find_attn": 1.0, "w2": 1.0}`)."""
+    def _org(lname: str) -> str:
+        c = _clean_key(lname)
+        if ".find_attn." in c:
+            return "find_attn"
+        if c.startswith("scene_conditioners."):
+            parts = c.split(".")
+            li = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            return "early_scene" if li <= 6 else "mid_late_scene"
+        if c.endswith(".w2"):
+            return "w2"
+        if c.endswith(".w1"):
+            return "w1"
+        if c.endswith(".qkv") or c.endswith(".proj"):
+            return "self_attn"
+        return "default"
+
+    def _org_mult(ok: str) -> float:
+        if not per_group_lr_mults:
+            return 1.0
+        if ok in per_group_lr_mults:
+            return float(per_group_lr_mults[ok])
+        if ok in ("early_scene", "mid_late_scene") and "scene" in per_group_lr_mults:
+            return float(per_group_lr_mults["scene"])
+        return float(per_group_lr_mults.get("default", 1.0))
+
+    buckets: Dict[Tuple[str, float], List[nn.Parameter]] = {}
+    for lname, mod in dit.named_modules():
+        if isinstance(mod, SigmaBandedOPLoRALinear):
+            om = _org_mult(_org(lname))
+            for b, bn in enumerate(BAND_NAMES):
+                if bn in mod.lora_A:
+                    eff_lr = float(lr) * float(band_lr_mults[b]) * om
+                    key = (bn, round(eff_lr, 12))
+                    for p in (mod.lora_A[bn], mod.lora_B[bn]):
+                        if p.requires_grad:
+                            buckets.setdefault(key, []).append(p)
+    groups: List[Dict[str, Any]] = []
+    for idx_g, ((bn, eff_lr), ps) in enumerate(sorted(buckets.items(), key=lambda kv: (BAND_NAMES.index(kv[0][0]), -kv[0][1]))):
+        if ps:
+            groups.append(
+                {
+                    "name": f"sigma_oplora_{bn}_g{idx_g}_adam",
+                    "params": ps,
+                    "lr": float(eff_lr),
+                    "weight_decay": float(weight_decay),
+                    "use_muon": False,
+                }
+            )
+    if not groups:
+        raise RuntimeError("build_sigma_oplora_param_groups found 0 trainable SigmaBandedOPLoRALinear parameters.")
+    return groups
+
+
+@torch.no_grad()
+def measure_sigma_oplora_diagnostics(dit: nn.Module) -> Dict[str, Any]:
+    """Measure live joint, left-only, right-only leak and per-band relative `||dW||/||W0||` across all Sigma OP-LoRA layers."""
+    j_leaks: List[float] = []
+    l_leaks: List[float] = []
+    r_leaks: List[float] = []
+    rel_by_band: Dict[str, List[float]] = {bn: [] for bn in BAND_NAMES}
+    n_layers = 0
+    for mod in dit.modules():
+        if not isinstance(mod, SigmaBandedOPLoRALinear):
+            continue
+        n_layers += 1
+        w0_n = float(mod.base.weight.detach().float().norm().item()) + 1e-12
+        Uk = mod.U_k.detach().to(dtype=torch.float64)
+        Vk = mod.V_k.detach().to(dtype=torch.float64)
+        for b, bn in enumerate(BAND_NAMES):
+            if bn not in mod.lora_A:
+                continue
+            Bp, Ap = mod.projected_band_factors(bn)
+            dW = (Bp.detach().to(dtype=torch.float64) @ Ap.detach().to(dtype=torch.float64)) * float(mod.band_scales[b])
+            lk = _compute_subspace_leak_metrics(dW, Uk, Vk)
+            j_leaks.append(lk["joint_norm"])
+            l_leaks.append(lk["left_norm"])
+            r_leaks.append(lk["right_norm"])
+            rel_by_band[bn].append(float(dW.norm().item()) / w0_n)
+    return {
+        "n_sigma_oplora_layers": n_layers,
+        "max_joint_leak": round(max(j_leaks), 10) if j_leaks else 0.0,
+        "max_left_leak": round(max(l_leaks), 10) if l_leaks else 0.0,
+        "max_right_leak": round(max(r_leaks), 10) if r_leaks else 0.0,
+        "mean_rel_dw_by_band": {
+            bn: round(float(sum(vs) / len(vs)), 6) if vs else 0.0
+            for bn, vs in rel_by_band.items()
+        },
+    }
+
+
+def inspect_adapter_format(path: Union[str, Path]) -> Tuple[str, Dict[str, str]]:
+    """Read only safetensors header metadata to identify adapter format (`geofractal_sigma_oplora_v1` vs `geofractal_oplora_v1`)."""
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        meta = dict(f.metadata() or {})
+    return str(meta.get("format") or "geofractal_oplora_v1"), meta
+
+
+@torch.no_grad()
+def apply_any_oplora_adapters(
+    dit: nn.Module,
+    adapter_specs: Sequence[Tuple[str, float]],
+    *,
+    hf_token: Optional[str] = None,
+    expected_parent_sha256: Optional[str] = None,
+    allow_unverified_parent: bool = False,
+    sigma_band_scales: Tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> Dict[str, Any]:
+    """Unified fail-closed adapter loader supporting BOTH standard `geofractal_oplora_v1`
+    and 3-band `geofractal_sigma_oplora_v1` standalone adapters seamlessly!
+
+    Standard adapters compose additively into base weights (preserving zero overhead), while a
+    `geofractal_sigma_oplora_v1` adapter wraps target layers with `SigmaBandedOPLoRALinear` and
+    installs the automatic `dit.time_embed` pre-hook for exact shift-warped timestep gating.
+    """
+    from .svd_oplora import _resolve_adapter_path, apply_oplora_adapters
+
+    std_specs: List[Tuple[str, float]] = []
+    sigma_specs: List[Tuple[Path, float, str]] = []
+    for raw_spec, sc in adapter_specs:
+        lp = _resolve_adapter_path(raw_spec, hf_token=hf_token)
+        fmt, _ = inspect_adapter_format(lp)
+        if fmt == SIGMA_OPLORA_ADAPTER_FORMAT:
+            sigma_specs.append((lp, float(sc), str(raw_spec)))
+        else:
+            std_specs.append((str(lp), float(sc)))
+
+    if len(sigma_specs) > 1:
+        raise ValueError(f"At most 1 Sigma-Banded OP-LoRA adapter may be active simultaneously (got {len(sigma_specs)}).")
+
+    out: Dict[str, Any] = {
+        "applied_adapters": 0,
+        "standard_adapters": 0,
+        "sigma_adapters": 0,
+        "specs": [],
+        "sigma_ctx": None,
+        "sigma_handles": [],
+    }
+    if std_specs:
+        std_info = apply_oplora_adapters(
+            dit,
+            std_specs,
+            hf_token=hf_token,
+            expected_parent_sha256=expected_parent_sha256,
+            allow_unverified_parent=allow_unverified_parent,
+        )
+        out["applied_adapters"] += int(std_info.get("applied_adapters", 0))
+        out["standard_adapters"] = int(std_info.get("applied_adapters", 0))
+        out["specs"].extend(std_info.get("specs", []))
+
+    if sigma_specs:
+        lp, sc, raw_s = sigma_specs[0]
+        eff_scales = tuple(float(x) * float(sc) for x in sigma_band_scales)
+        ctx, handles, s_info = attach_standalone_sigma_oplora(
+            dit,
+            lp,
+            expected_parent_sha256=expected_parent_sha256,
+            allow_unverified_parent=allow_unverified_parent,
+            band_scales=eff_scales,
+        )
+        out["applied_adapters"] += 1
+        out["sigma_adapters"] = 1
+        out["sigma_ctx"] = ctx
+        out["sigma_handles"] = handles
+        out["specs"].append({
+            "spec": raw_s,
+            "path": str(lp),
+            "format": SIGMA_OPLORA_ADAPTER_FORMAT,
+            "scale": float(sc),
+            "band_scales": list(eff_scales),
+            **s_info,
+        })
+    return out
+

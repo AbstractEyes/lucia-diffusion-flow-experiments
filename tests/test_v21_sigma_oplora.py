@@ -175,3 +175,78 @@ def test_sigma_oplora_zero_birth_surgical_gradient_isolation_and_roundtrip(tmp_p
 
     for h in handles + h_inf:
         h.remove()
+
+
+def test_apply_any_oplora_adapters_and_param_groups(tmp_path: Path) -> None:
+    from lucia_flow_exp.chicken_run.sigma_oplora import (
+        apply_any_oplora_adapters,
+        build_sigma_oplora_param_groups,
+        measure_sigma_oplora_diagnostics,
+    )
+    from safetensors.torch import save_file
+    from lucia_flow_exp.chicken_run.svd_oplora import (
+        attach_oplora_to_dit,
+        extract_oplora_adapter_state_dict,
+    )
+
+    dit_base = _tiny_dit(seed=23)
+    dit_sig = _tiny_dit(seed=23)
+    dit_sig.load_state_dict(dit_base.state_dict())
+    dit_std = _tiny_dit(seed=23)
+    dit_std.load_state_dict(dit_base.state_dict())
+
+    _, _, _, h_sig = attach_sigma_oplora_to_dit(
+        dit_sig, band_ranks=(4, 4, 2), target_scope="blocks_find_and_scene", init_seed=99,
+    )
+    groups = build_sigma_oplora_param_groups(dit_sig, lr=2e-4, band_lr_mults=(1.5, 1.0, 0.5))
+    assert len(groups) == 3
+    assert groups[0]["lr"] == pytest.approx(3e-4)
+    assert groups[2]["lr"] == pytest.approx(1e-4)
+
+    with torch.no_grad():
+        for n, p in dit_sig.named_parameters():
+            if ".lora_B." in n:
+                nn.init.normal_(p, std=0.05)
+    live_d = measure_sigma_oplora_diagnostics(dit_sig)
+    assert live_d["max_joint_leak"] < 1e-6
+    assert live_d["max_left_leak"] < 1e-6
+    assert live_d["max_right_leak"] < 1e-6
+
+    good_sha = "cafe" * 16
+    asd_s, ameta_s, _ = extract_sigma_oplora_adapter_state_dict(dit_sig, None, parent_ckpt_sha256=good_sha)
+    p_sig = save_sigma_oplora_adapter(tmp_path / "sig.safetensors", asd_s, ameta_s)
+
+    attach_oplora_to_dit(dit_std, rank=4, alpha=4.0, target_scope="blocks_only", init_seed=77)
+    with torch.no_grad():
+        for n, p in dit_std.named_parameters():
+            if ".lora_B" in n:
+                nn.init.normal_(p, std=0.05)
+    asd_o, ameta_o, _ = extract_oplora_adapter_state_dict(dit_std, None, parent_ckpt_sha256=good_sha)
+    p_std = tmp_path / "std.safetensors"
+    save_file(asd_o, str(p_std), metadata=ameta_o)
+
+    dit_eval = _tiny_dit(seed=23)
+    dit_eval.load_state_dict(dit_base.state_dict())
+    info = apply_any_oplora_adapters(
+        dit_eval,
+        [(str(p_std), 1.0), (str(p_sig), 0.5)],
+        expected_parent_sha256=good_sha,
+        sigma_band_scales=(1.0, 0.8, 0.0),
+    )
+    assert info["applied_adapters"] == 2
+    assert info["standard_adapters"] == 1
+    assert info["sigma_adapters"] == 1
+    assert info["sigma_ctx"] is not None
+    assert info["sigma_ctx"].band_scales == pytest.approx((0.5, 0.4, 0.0))
+
+    x = torch.randn(2, 4, 16)
+    c = torch.randn(2, 5, 32)
+    m = torch.ones(2, 5, dtype=torch.bool)
+    t = torch.tensor([0.2, 0.85])
+    with torch.no_grad():
+        out = dit_eval(x, t, 2, 2, cond=c, cond_valid_mask=m)
+    assert torch.isfinite(out[0] if isinstance(out, tuple) else out).all()
+
+    for h in h_sig + info["sigma_handles"]:
+        h.remove()
+

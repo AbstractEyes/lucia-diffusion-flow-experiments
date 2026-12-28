@@ -79,8 +79,14 @@ V21_DEFAULT_SPLIT_WEIGHTS: Dict[str, float] = {
     "v21_synth_niche_ocr_apache": 1.35,
     "v21_owned_apache_wave9_synth": 0.50,
     "v21_megalith_cc0_traits": 0.0,  # Quarantined after Phase 1A visual audit (~50% watermarks/PIP-frames/empty landscapes)
-    "v21_pd12m_cc0_traits": 1.00,
-    "v21_pxhere_cc0_traits": 1.00,
+    "v21_real_hand_crops_from_vol_cc0": 2.40,  # Visually verified real CC0 5-finger macro hand crops (bone_sanity>=0.92)
+    "v21_pd12m_cc0_hand_crops": 2.40,
+    "v21_megalith_cc0_hand_crops": 2.40,
+    "v21_megalith_cc0_traits_v2": 1.40,  # Visually verified 23/24 crisp borderless real CC0 human poses/hands
+    "v21_pd12m_cc0_traits": 0.0,  # Quarantined after visual audit (~50% museum statues/paintings/buildings/upside-down)
+    "v21_wikimedia_niche_sniper_cc0": 0.0,  # Hold at 0.0 until road-sign / burst-frame cleanup pass
+    "v21_pxhere_cc0_traits": 0.0,  # Terminated low-yield (post-2018 uploads)
+    "v21_pxhere_cc0_hand_crops": 0.0,
 }
 
 # GroundingDINO open-vocab prompt covering all Phase 0 entities, limbs/hands, props, and niche traits
@@ -277,11 +283,28 @@ def run_phase_index(args: argparse.Namespace) -> int:
     cache_root.mkdir(parents=True, exist_ok=True)
     allow_splits = {s.strip() for s in args.splits.split(",") if s.strip()} if args.splits else None
 
+    specs_path = cache_root / "shard_specs.json"
     shard_specs: List[Dict[str, Any]] = []
+    existing_paths: set = set()
+    next_sid = 0
+    if specs_path.is_file():
+        existing_specs = json.loads(specs_path.read_text(encoding="utf-8"))
+        for sp in existing_specs:
+            shard_specs.append(sp)
+            existing_paths.add(str(sp["parquet_path"]))
+            next_sid = max(next_sid, int(sp["shard_id"]) + 1)
+        print(f"[INDEX APPEND-SAFE] Preserved {len(shard_specs)} existing shard specs (next_sid={next_sid})", flush=True)
+
     split_counts = collections.Counter()
     bucket_counts = collections.Counter()
     total_rows = 0
+    for sp in shard_specs:
+        split_counts[str(sp["split_name"])] += int(sp["n_rows"])
+        total_rows += int(sp["n_rows"])
+        for bn, cnt in (sp.get("bucket_counts") or {}).items():
+            bucket_counts[str(bn)] += int(cnt)
 
+    added_shards = 0
     for ds_dir in sorted(p for p in src_root.iterdir() if p.is_dir() and not p.name.startswith("_")):
         ds_name = ds_dir.name
         if allow_splits and ds_name not in allow_splits:
@@ -293,6 +316,8 @@ def run_phase_index(args: argparse.Namespace) -> int:
         if not pqs:
             continue
         for pq_p in pqs:
+            if str(pq_p) in existing_paths:
+                continue
             pf = pq.ParquetFile(pq_p)
             n = int(pf.metadata.num_rows)
             if n <= 0:
@@ -312,7 +337,9 @@ def run_phase_index(args: argparse.Namespace) -> int:
                 sh_b["1024x1024"] = n
                 bucket_counts["1024x1024"] += n
 
-            sid = len(shard_specs)
+            sid = next_sid
+            next_sid += 1
+            added_shards += 1
             shard_specs.append({
                 "shard_id": sid,
                 "split_name": ds_name,
@@ -321,18 +348,20 @@ def run_phase_index(args: argparse.Namespace) -> int:
                 "base_weight": float(V21_DEFAULT_SPLIT_WEIGHTS.get(ds_name, 1.0)),
                 "bucket_counts": dict(sh_b),
             })
+            existing_paths.add(str(pq_p))
             split_counts[ds_name] += n
             total_rows += n
 
     if not shard_specs:
         raise RuntimeError(f"No shard_*.parquet files found under {src_root}")
 
-    (cache_root / "shard_specs.json").write_text(json.dumps(shard_specs, indent=2), encoding="utf-8")
+    specs_path.write_text(json.dumps(shard_specs, indent=2), encoding="utf-8")
     idx_rec = {
         "schema": "core_v2_1_traits_cache_v1",
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "src_root": str(src_root),
         "total_shards": len(shard_specs),
+        "added_shards": added_shards,
         "total_rows": total_rows,
         "split_counts": dict(sorted(split_counts.items())),
         "bucket_counts_1024": dict(sorted(bucket_counts.items())),

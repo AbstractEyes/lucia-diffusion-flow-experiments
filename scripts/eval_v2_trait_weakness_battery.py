@@ -1561,11 +1561,31 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     dit.scene_encoder.enable_reasoning_strength()
     dit.scene_encoder.to(device)
     td.load_resume_weights(dit, str(args.ckpt), hf_token=hf_tok or None)
+    ckpt_sha = ""
+    if Path(args.ckpt).is_file():
+        import hashlib as _hl
+        _h = _hl.sha256()
+        with open(args.ckpt, "rb") as _fh:
+            for _ch in iter(lambda: _fh.read(4 * 1024 * 1024), b""):
+                _h.update(_ch)
+        ckpt_sha = _h.hexdigest()
+    applied_adapter_specs: List[Dict[str, Any]] = []
     if str(getattr(args, "oplora_adapters", "") or "").strip():
-        from lucia_flow_exp.chicken_run.svd_oplora import apply_oplora_adapters, parse_oplora_adapter_specs
+        from lucia_flow_exp.chicken_run.svd_oplora import parse_oplora_adapter_specs
+        from lucia_flow_exp.chicken_run.sigma_oplora import apply_any_oplora_adapters
         a_specs = parse_oplora_adapter_specs(str(args.oplora_adapters))
-        a_info = apply_oplora_adapters(dit, a_specs, hf_token=hf_tok or None)
-        print(f"  [V2.1 EVAL · STEP B] Composed {a_info['applied_adapters']} standalone OP-LoRA adapter(s) in memory: {a_info['specs']}", flush=True)
+        s_bs = tuple(float(x) for x in str(getattr(args, "sigma_band_scales", "1.0,1.0,1.0")).split(","))
+        if len(s_bs) != 3:
+            raise ValueError(f"--sigma-band-scales expects 3 floats (low,mid,high), got {s_bs}")
+        a_info = apply_any_oplora_adapters(
+            dit,
+            a_specs,
+            hf_token=hf_tok or None,
+            expected_parent_sha256=(ckpt_sha or None),
+            sigma_band_scales=(s_bs[0], s_bs[1], s_bs[2]),
+        )
+        applied_adapter_specs = list(a_info.get("specs", []))
+        print(f"  [V2.1 EVAL · STEP B] Composed {a_info['applied_adapters']} standalone OP-LoRA/Sigma adapter(s) in memory: {applied_adapter_specs}", flush=True)
     dit.eval()
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
 
@@ -2375,7 +2395,10 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "schema_version": "v2.1_unified_trait_and_strengths_eval",
         "ckpt_path": str(args.ckpt),
+        "ckpt_sha256": str(ckpt_sha),
+        "applied_adapters": applied_adapter_specs,
         "judge_model": str(args.judge_model),
+        "judge_backend": str(args.judge_backend),
         "sampling_cfg": {
             "steps": int(args.steps),
             "cfg_scale": float(args.cfg_scale),
@@ -2461,7 +2484,8 @@ def parse_args() -> argparse.Namespace:
         "--ckpt",
         default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors",
     )
-    ap.add_argument("--oplora-adapters", default="", help="Comma-separated standalone OP-LoRA adapter specs (`path[:scale],...`) composed onto --ckpt in memory.")
+    ap.add_argument("--oplora-adapters", default="", help="Comma-separated standalone OP-LoRA/Sigma-OPLoRA adapter specs (`path[:scale],...`) composed onto --ckpt in memory.")
+    ap.add_argument("--sigma-band-scales", default="1.0,1.0,1.0", help="Per-band inference scales `(low,mid,high)` for attached `geofractal_sigma_oplora_v1` adapter.")
     ap.add_argument("--arch", default="706m")
     ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
     ap.add_argument("--uncond-pt", default="/workspace/caches/core_v2_unified/text_3depth/uncond.pt")

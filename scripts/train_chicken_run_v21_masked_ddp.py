@@ -61,6 +61,7 @@ from lucia_flow_exp.chicken_run.core_v2_store import (  # noqa: E402
 from lucia_flow_exp.chicken_run.v21_trait_store import V21TraitWindowedStore  # noqa: E402
 from lucia_flow_exp.chicken_run.svd_oplora import (  # noqa: E402
     VALID_MUON_BACKENDS,
+    VALID_OPLORA_SCOPES,
     DifferentialSVDMuonAdamOptimizer,
     attach_oplora_to_dit,
     build_oplora_param_groups,
@@ -69,6 +70,12 @@ from lucia_flow_exp.chicken_run.svd_oplora import (  # noqa: E402
     measure_dit_weight_diagnostics,
     measure_oplora_diagnostics,
     parse_oplora_adapter_specs,
+)
+from lucia_flow_exp.chicken_run.sigma_oplora import (  # noqa: E402
+    attach_sigma_oplora_to_dit,
+    build_sigma_oplora_param_groups,
+    extract_sigma_oplora_adapter_state_dict,
+    measure_sigma_oplora_diagnostics,
 )
 from lucia_flow_exp.imprint_3d.hip_adapter import _patchify_4d, _unpatchify_4d  # noqa: E402
 import hashlib  # noqa: E402
@@ -246,8 +253,9 @@ def _save_oplora_adapter_nvme_first(
     hf_repo: str = "",
     hf_path_in_repo: str = "",
     keep_local_nvme: bool = False,
+    is_sigma_oplora: bool = False,
 ) -> Tuple[Path, Dict[str, Any]]:
-    """Write standalone pre-projected OP-LoRA adapter (~126MB fp32 / ~63MB bf16) to NVMe,
+    """Write standalone pre-projected OP-LoRA or 3-band Sigma OP-LoRA adapter to NVMe,
     verify safetensors, upload to HF, and mirror to /workspace without duplicating base weights.
     """
     import shutil
@@ -257,26 +265,45 @@ def _save_oplora_adapter_nvme_first(
     local_dir.mkdir(parents=True, exist_ok=True)
     local_ckpt = local_dir / dst_path.name
 
-    adapter_sd, meta_out, diag = extract_oplora_adapter_state_dict(
-        dit,
-        phema,
-        gamma=gamma,
-        dtype=dtype,
-        parent_ckpt=parent_ckpt,
-        parent_ckpt_sha256=parent_ckpt_sha256,
-        extra_metadata=metadata,
-    )
+    if is_sigma_oplora:
+        adapter_sd, meta_out, diag = extract_sigma_oplora_adapter_state_dict(
+            dit,
+            phema,
+            gamma=gamma,
+            dtype=dtype,
+            parent_ckpt=parent_ckpt,
+            parent_ckpt_sha256=parent_ckpt_sha256,
+            extra_metadata=metadata,
+        )
+    else:
+        adapter_sd, meta_out, diag = extract_oplora_adapter_state_dict(
+            dit,
+            phema,
+            gamma=gamma,
+            dtype=dtype,
+            parent_ckpt=parent_ckpt,
+            parent_ckpt_sha256=parent_ckpt_sha256,
+            extra_metadata=metadata,
+        )
     tmp_local = local_ckpt.with_suffix(local_ckpt.suffix + f".tmp.{os.getpid()}")
     save_file(adapter_sd, str(tmp_local), metadata=meta_out)
     os.replace(tmp_local, local_ckpt)
 
     n_keys, _ = _verify_safetensors_quick(local_ckpt)
     mb = local_ckpt.stat().st_size / 1e6
-    print(
-        f"  [NVME-LORA] Verified {local_ckpt} ({n_keys} keys, {mb:.1f} MB, "
-        f"leak={diag['max_subspace_leak']:.2e}, rel_dw={diag['mean_rel_dw_norm']})",
-        flush=True,
-    )
+    if is_sigma_oplora:
+        print(
+            f"  [NVME-SIGMA-LORA] Verified {local_ckpt} ({n_keys} keys, {mb:.1f} MB, "
+            f"j/l/r_leak={diag['max_joint_leak']:.2e}/{diag['max_left_leak']:.2e}/{diag['max_right_leak']:.2e}, "
+            f"rel_dw={diag['mean_rel_dw_by_band']})",
+            flush=True,
+        )
+    else:
+        print(
+            f"  [NVME-LORA] Verified {local_ckpt} ({n_keys} keys, {mb:.1f} MB, "
+            f"leak={diag['max_subspace_leak']:.2e}, rel_dw={diag['mean_rel_dw_norm']})",
+            flush=True,
+        )
 
     uploaded_hf = False
     if hf_tok and hf_repo and hf_path_in_repo:
@@ -412,15 +439,52 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             }
 
         oplora_stats: Dict[str, Any] = {}
-        use_oplora = int(args.oplora_rank) > 0
-        if use_oplora:
+        sigma_ranks_raw = str(getattr(args, "sigma_oplora_ranks", "") or "").strip()
+        use_sigma_oplora = bool(sigma_ranks_raw)
+        use_oplora = use_sigma_oplora or (int(args.oplora_rank) > 0)
+        energy_cfg: Any = float(args.oplora_energy_threshold)
+        if str(getattr(args, "oplora_energy_map", "") or "").strip():
+            energy_cfg = {str(k): float(v) for k, v in json.loads(str(args.oplora_energy_map)).items()}
+        init_seed_opt = int(args.oplora_init_seed) if int(getattr(args, "oplora_init_seed", -1)) >= 0 else None
+
+        if use_sigma_oplora:
+            t_op0 = time.monotonic()
+            s_ranks = tuple(int(x) for x in sigma_ranks_raw.split(","))
+            if len(s_ranks) != 3:
+                raise ValueError(f"--sigma-oplora-ranks expects 3 ints (low,mid,high), got {s_ranks}")
+            s_edges = tuple(float(x) for x in str(args.sigma_oplora_edges).split(","))
+            if len(s_edges) != 2:
+                raise ValueError(f"--sigma-oplora-edges expects 2 floats (e1,e2), got {s_edges}")
+            grp_ranks = None
+            if str(getattr(args, "sigma_oplora_group_ranks", "") or "").strip():
+                grp_ranks = {
+                    str(k): tuple(int(x) for x in v)
+                    for k, v in json.loads(str(args.sigma_oplora_group_ranks)).items()
+                }
+            _sigma_ctx, oplora_stats, _, _sigma_handles = attach_sigma_oplora_to_dit(
+                dit,
+                band_ranks=(s_ranks[0], s_ranks[1], s_ranks[2]),
+                band_edges=(s_edges[0], s_edges[1]),
+                xfade=float(args.sigma_oplora_xfade),
+                energy_threshold=energy_cfg,
+                target_scope=str(args.oplora_scope),
+                per_group_band_ranks=grp_ranks,
+                init_seed=init_seed_opt,
+            )
+            if rank == 0:
+                print(
+                    f"[V2.1 SIGMA-OPLORA] Attached in {time.monotonic()-t_op0:.1f}s: {oplora_stats}",
+                    flush=True,
+                )
+        elif use_oplora:
             t_op0 = time.monotonic()
             oplora_stats, _ = attach_oplora_to_dit(
                 dit,
                 rank=int(args.oplora_rank),
                 alpha=float(args.oplora_alpha),
-                energy_threshold=float(args.oplora_energy_threshold),
+                energy_threshold=energy_cfg,
                 target_scope=str(args.oplora_scope),
+                init_seed=init_seed_opt,
             )
             if rank == 0:
                 print(
@@ -447,8 +511,22 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             if rank == 0:
                 print(f"[V2.1 ANCHOR] Frozen BF16 teacher loaded from {teacher_ckpt} (bg={args.bg_teacher_weight}, replay={args.replay_teacher_weight})", flush=True)
 
-        # 3) Optimizer (SVD/Polar Muon + Adam or pure OPLoRA Adam), grad sync, PostHocEMA
-        if use_oplora:
+        # 3) Optimizer (SVD/Polar/NorMuon + Adam or pure OPLoRA/Sigma-OPLoRA Adam), grad sync, PostHocEMA
+        if use_sigma_oplora:
+            b_lr_m = tuple(float(x) for x in str(args.sigma_oplora_band_lr_mults).split(","))
+            if len(b_lr_m) != 3:
+                raise ValueError(f"--sigma-oplora-band-lr-mults expects 3 floats, got {b_lr_m}")
+            grp_lr_m = None
+            if str(getattr(args, "sigma_oplora_group_lr_mults", "") or "").strip():
+                grp_lr_m = {str(k): float(v) for k, v in json.loads(str(args.sigma_oplora_group_lr_mults)).items()}
+            groups = build_sigma_oplora_param_groups(
+                dit,
+                lr=float(args.lr),
+                weight_decay=float(args.weight_decay),
+                band_lr_mults=(b_lr_m[0], b_lr_m[1], b_lr_m[2]),
+                per_group_lr_mults=grp_lr_m,
+            )
+        elif use_oplora:
             groups = build_oplora_param_groups(
                 dit,
                 lr=float(args.lr),
@@ -743,9 +821,10 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 if int(args.save_every) > 0 and (step + 1) % int(args.save_every) == 0 and (step + 1) < steps:
                     if rank == 0:
                         nvme_d = Path(args.nvme_ckpt_dir) if str(args.nvme_ckpt_dir or "").strip() else None
-                        if use_oplora and not bool(args.oplora_save_merged):
+                        if use_oplora and (use_sigma_oplora or not bool(args.oplora_save_merged)):
                             ad_dt = torch.bfloat16 if str(args.oplora_adapter_dtype) == "bf16" else torch.float32
-                            ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_oplora_adapter_g8.safetensors"
+                            tag_sfx = "sigma_oplora_adapter" if use_sigma_oplora else "oplora_adapter"
+                            ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_{tag_sfx}_g8.safetensors"
                             _save_oplora_adapter_nvme_first(
                                 dit, phema, ckpt_mid, gamma=8.0, dtype=ad_dt,
                                 parent_ckpt=str(args.resume_ckpt),
@@ -756,6 +835,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                                 hf_repo=args.hf_upload_repo,
                                 hf_path_in_repo=f"loras/{run_tag}/{ckpt_mid.name}",
                                 keep_local_nvme=False,
+                                is_sigma_oplora=use_sigma_oplora,
                             )
                         else:
                             ckpt_mid = out_dir / f"{run_tag}_step{step+1:06d}_phema_g8.safetensors"
@@ -782,7 +862,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         dit.set_gradient_checkpointing(False, every=1)
         wall_s = time.monotonic() - t0
         if rank == 0:
-            oplora_live_diag = measure_oplora_diagnostics(dit) if use_oplora else {}
+            oplora_live_diag = (
+                measure_sigma_oplora_diagnostics(dit)
+                if use_sigma_oplora
+                else (measure_oplora_diagnostics(dit) if use_oplora else {})
+            )
             nvme_d = Path(args.nvme_ckpt_dir) if str(args.nvme_ckpt_dir or "").strip() else None
             ad_dt = torch.bfloat16 if str(args.oplora_adapter_dtype) == "bf16" else torch.float32
             saved_adapter_g8: Optional[Path] = None
@@ -791,10 +875,21 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             saved_g8: Optional[Path] = None
             saved_g16_str = ""
             merge_diag_g8: Dict[str, Any] = {}
+            weight_diag: Dict[str, Any] = {}
 
             if use_oplora:
+                ad_g8_dst = (
+                    out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_sigma_oplora_adapter_g8.safetensors"
+                    if use_sigma_oplora
+                    else final_adapter_g8
+                )
+                ad_g16_dst = (
+                    out_dir / f"chicken_run_v21_{args.arch}_{run_tag}_sigma_oplora_adapter_g16.safetensors"
+                    if use_sigma_oplora
+                    else final_adapter_g16
+                )
                 saved_adapter_g8, adapter_diag_g8 = _save_oplora_adapter_nvme_first(
-                    dit, phema, final_adapter_g8, gamma=8.0, dtype=ad_dt,
+                    dit, phema, ad_g8_dst, gamma=8.0, dtype=ad_dt,
                     parent_ckpt=str(args.resume_ckpt),
                     parent_ckpt_sha256=resume_sha,
                     metadata={
@@ -808,13 +903,14 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                     nvme_dir=nvme_d,
                     hf_tok=(hf_tok if args.upload_hf else ""),
                     hf_repo=args.hf_upload_repo,
-                    hf_path_in_repo=f"loras/{run_tag}/{final_adapter_g8.name}",
+                    hf_path_in_repo=f"loras/{run_tag}/{ad_g8_dst.name}",
                     keep_local_nvme=(args.mode == "all"),
+                    is_sigma_oplora=use_sigma_oplora,
                 )
                 saved_adapter_g8_for_eval = saved_adapter_g8
                 if not bool(args.skip_g16):
                     saved_ad16, _ = _save_oplora_adapter_nvme_first(
-                        dit, phema, final_adapter_g16, gamma=16.0, dtype=ad_dt,
+                        dit, phema, ad_g16_dst, gamma=16.0, dtype=ad_dt,
                         parent_ckpt=str(args.resume_ckpt),
                         parent_ckpt_sha256=resume_sha,
                         metadata={
@@ -828,12 +924,13 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                         nvme_dir=nvme_d,
                         hf_tok=(hf_tok if args.upload_hf else ""),
                         hf_repo=args.hf_upload_repo,
-                        hf_path_in_repo=f"loras/{run_tag}/{final_adapter_g16.name}",
+                        hf_path_in_repo=f"loras/{run_tag}/{ad_g16_dst.name}",
                         keep_local_nvme=False,
+                        is_sigma_oplora=use_sigma_oplora,
                     )
                     saved_adapter_g16_str = str(saved_ad16)
 
-            if (not use_oplora) or bool(args.oplora_save_merged):
+            if (not use_oplora) or (bool(args.oplora_save_merged) and not use_sigma_oplora):
                 saved_g8, merge_diag_g8, merged_sd_g8 = _save_v21_checkpoint_nvme_first(
                     dit, phema, final_g8, gamma=8.0,
                     metadata={"codename": "chicken-run-v2.1", "run_tag": run_tag, "step": str(steps), "gamma": "8.0"},
@@ -857,11 +954,14 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                         keep_local_nvme=False,
                     )
                     saved_g16_str = str(saved_g16)
-            else:
+            elif not use_sigma_oplora:
                 # Adapter-only OP-LoRA mode: compute spectral diagnostics in memory without writing a 2.85GB fused copy!
                 merged_sd_mem, merge_diag_g8 = extract_merged_phema_state_dict(dit, phema, gamma=8.0, prefix="model.")
                 weight_diag = measure_dit_weight_diagnostics(merged_sd_mem, base_sd=base_ref_sd, device=device, prefix="model.")
                 del merged_sd_mem
+            else:
+                # Sigma OP-LoRA is timestep-gated (dynamic per-band, never statically merged)
+                weight_diag = {"sigma_oplora_adapter": adapter_diag_g8}
 
             primary_saved_name = saved_g8.name if saved_g8 is not None else (saved_adapter_g8.name if saved_adapter_g8 is not None else "unknown")
             train_rec = {
@@ -1020,6 +1120,9 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                     print(f"[HF WARN] {exc}", flush=True)
 
         eval_adapters_cli = ",".join(f"{p}:{s}" for p, s in eval_adapter_specs)
+        s_bs = tuple(float(x) for x in str(getattr(args, "eval_sigma_band_scales", "1.0,1.0,1.0")).split(","))
+        if len(s_bs) != 3:
+            raise ValueError(f"--eval-sigma-band-scales expects 3 floats, got {s_bs}")
         adapter_banner = f" + adapters=[{eval_adapters_cli}]" if eval_adapters_cli else ""
         if not args.skip_core_v2_eval:
             (out_dir / "eval_core_v2").mkdir(parents=True, exist_ok=True)
@@ -1036,10 +1139,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 device=device,
                 hf_token=hf_tok,
                 oplora_adapters=eval_adapter_specs,
+                sigma_band_scales=(s_bs[0], s_bs[1], s_bs[2]),
             )
         if not args.skip_trait_eval:
             (out_dir / "eval_v21_traits").mkdir(parents=True, exist_ok=True)
-            print(f"\n=== [EVAL 2/2] Unified v2.1 Master Trait Battery (156 imgs + Pass D5 Limb Audit){adapter_banner} ===", flush=True)
+            print(f"\n=== [EVAL 2/2] Unified v2.1 Master Trait Battery (156 imgs + Audit v2.3 {args.eval_judge_model}/{args.eval_judge_backend}){adapter_banner} ===", flush=True)
             eval_cmd = [
                 sys.executable, "-u", str(_ROOT / "scripts" / "eval_v2_trait_weakness_battery.py"),
                 "--ckpt", str(eval_ckpt),
@@ -1051,6 +1155,9 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "--cfg-scale", "4.0",
                 "--guidance-mode", "apg",
                 "--flow-shift", str(args.flow_shift),
+                "--judge-model", str(args.eval_judge_model),
+                "--judge-backend", str(args.eval_judge_backend),
+                "--sigma-band-scales", str(args.eval_sigma_band_scales),
                 "--include-v21-extended",
             ]
             if eval_adapters_cli:
@@ -1069,7 +1176,10 @@ def main() -> int:
     ap.add_argument("--expected-resume-sha256", default="")
     ap.add_argument("--teacher-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
     ap.add_argument("--eval-ckpt", default="")
-    ap.add_argument("--eval-oplora-adapters", default="", help="Comma-separated standalone OP-LoRA adapter specs (`path[:scale],...`) for --mode eval.")
+    ap.add_argument("--eval-oplora-adapters", default="", help="Comma-separated standalone OP-LoRA/Sigma-OPLoRA adapter specs (`path[:scale],...`) for --mode eval.")
+    ap.add_argument("--eval-sigma-band-scales", default="1.0,1.0,1.0", help="Per-band inference scales `(low,mid,high)` for Sigma OP-LoRA evaluation.")
+    ap.add_argument("--eval-judge-model", default="Qwen/Qwen3.5-27B-FP8", help="VLM judge model passed to trait battery eval.")
+    ap.add_argument("--eval-judge-backend", default="auto", choices=("auto", "vllm", "hf"), help="VLM judge backend passed to trait battery eval (default auto -> vLLM).")
     ap.add_argument("--trait-cache-dir", default="/workspace/caches/core_v2_1_traits")
     ap.add_argument("--replay-cache-dir", default="/workspace/caches/core_v2_unified")
     ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
@@ -1088,7 +1198,15 @@ def main() -> int:
     ap.add_argument("--oplora-rank", type=int, default=0)
     ap.add_argument("--oplora-alpha", type=float, default=64.0)
     ap.add_argument("--oplora-energy-threshold", type=float, default=0.55)
-    ap.add_argument("--oplora-scope", choices=("blocks_and_scene", "blocks_only"), default="blocks_and_scene")
+    ap.add_argument("--oplora-energy-map", default="", help="Optional JSON dict overriding energy_threshold per organ group (e.g. '{\"w2\":0.85,\"find_attn\":0.55,\"default\":0.55}').")
+    ap.add_argument("--oplora-init-seed", type=int, default=-1, help="Deterministic lora_A init seed (paired ablation fairness per bmo 20261227T142020Z; -1 disables).")
+    ap.add_argument("--oplora-scope", choices=VALID_OPLORA_SCOPES, default="blocks_and_scene")
+    ap.add_argument("--sigma-oplora-ranks", default="", help="Enable Asymmetric 3-Band Sigma-Gated Double-Sided OP-LoRA with `r_low,r_mid,r_high` (e.g. `64,48,16` or `64,32,0`).")
+    ap.add_argument("--sigma-oplora-edges", default="0.35,0.75", help="Band boundaries `e1,e2` on shift-warped flow timestep `t in [0,1]`.")
+    ap.add_argument("--sigma-oplora-xfade", type=float, default=0.06, help="Cosine crossfade half-width between adjacent sigma bands.")
+    ap.add_argument("--sigma-oplora-group-ranks", default="", help="Optional JSON per-organ band ranks override (e.g. '{\"early_scene\":[0,0,0],\"mid_late_scene\":[24,24,16],\"w1\":[32,24,16]}').")
+    ap.add_argument("--sigma-oplora-band-lr-mults", default="1.0,1.0,1.0", help="Per-band LR multipliers `(low,mid,high)` for Sigma OP-LoRA.")
+    ap.add_argument("--sigma-oplora-group-lr-mults", default="", help="Optional JSON per-organ LR multipliers (e.g. '{\"w1\":0.5,\"mid_late_scene\":0.35}').")
     ap.add_argument("--oplora-adapter-dtype", choices=("fp32", "bf16"), default="fp32")
     ap.add_argument(
         "--oplora-save-merged",
