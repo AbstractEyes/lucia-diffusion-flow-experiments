@@ -1225,18 +1225,9 @@ class MediaPipeAnatomyAnalyzer:
 # --------------------------------------------------------------------------- Qwen3.5-9B Strict JSON Judge (Apache-2.0)
 
 def _extract_json_obj(raw: str) -> Dict[str, Any]:
-    s = (raw or "").strip()
-    if "```" in s:
-        s = re.sub(r"^```(?:json)?\s*", "", s)
-        s = re.sub(r"\s*```$", "", s)
-    m = re.search(r"\{.*\}", s, flags=re.DOTALL)
-    if not m:
-        return {"_parse_error": True, "_raw": s[:240]}
-    try:
-        obj = json.loads(m.group(0))
-        return obj if isinstance(obj, dict) else {"_parse_error": True, "_raw": s[:240]}
-    except Exception:
-        return {"_parse_error": True, "_raw": s[:240]}
+    from lucia_flow_exp.chicken_run.audit_v2 import parse_json_with_recovery
+
+    return parse_json_with_recovery(raw)
 
 
 class Qwen9BStrictJudge:
@@ -1425,23 +1416,10 @@ def _encode_scenedoc_bundle(
     }
 
 
-def _demographic_matches(expected_key: str, predicted_group: str) -> float:
-    p = (predicted_group or "").strip().lower()
-    if not p or "unclear" in p or "unknown" in p:
-        return 0.0
-    alias_map = {
-        "caucasian_fair": ("caucasian", "european", "white"),
-        "black_deep": ("black", "african"),
-        "east_asian": ("east asian", "japanese", "korean", "chinese"),
-        "south_asian": ("south asian", "indian", "pakistani", "bengali"),
-        "hispanic_latino": ("hispanic", "latino", "latina", "latin"),
-        "middle_eastern": ("middle eastern", "arab", "north african", "persian", "levantine", "mediterranean"),
-        "indigenous_mixed": ("indigenous", "native", "mixed", "multiracial", "biracial", "hispanic"),
-    }
-    for tok in alias_map.get(expected_key, ()):
-        if tok in p:
-            return 1.0
-    return 0.0
+def _demographic_matches(expected_key: Any, predicted_group: str) -> float:
+    from lucia_flow_exp.chicken_run.audit_v2 import demographic_matches
+
+    return demographic_matches(expected_key, predicted_group)
 
 
 def run_phase0_audit(args: argparse.Namespace) -> int:
@@ -1712,26 +1690,56 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     # -------------------------------------------------------------------------
     t_d = time.monotonic()
     vlm_bs = 8 if vram_gb >= 72.0 else (4 if vram_gb >= 42.0 else 2)
-    print(f"[PHASE 0 · STEP D] Loading Qwen/Qwen3.5-9B strict rubric judge (bs={vlm_bs})...", flush=True)
-    judge = Qwen9BStrictJudge(model_id=args.judge_model, device=device)
-
-    # D1a: For any hand image where MediaPipe Hands missed, ask Qwen3.5-9B for the exact hand bbox!
+    audit_ver = getattr(args, "audit_version", "v2")
     hand_items = [x for x in all_items if x["category"] == "hands"]
     need_bbox_items = [x for x in hand_items if mp_results[x["id"]]["mp_hands"]["hands_detected"] == 0]
     qwen_bboxes: Dict[str, List[float]] = {}
-    if need_bbox_items:
-        bb_prompts = [
-            (
-                "Locate the most prominent human or character hand in this image. "
-                "Return ONLY valid JSON: {\"hand_found\": true/false, \"cx\": 0.0-1.0, \"cy\": 0.0-1.0} "
-                "where (cx, cy) are normalized center coordinates (0=left/top, 1=right/bottom) of the hand."
-            )
-            for _ in need_bbox_items
-        ]
-        bb_res = judge.ask_batch_json([images_by_id[x["id"]] for x in need_bbox_items], bb_prompts, batch_size=vlm_bs, max_new_tokens=80)
-        for x, r in zip(need_bbox_items, bb_res):
-            if r.get("hand_found") and isinstance(r.get("cx"), (int, float)) and isinstance(r.get("cy"), (int, float)):
-                qwen_bboxes[x["id"]] = [float(r["cx"]), float(r["cy"])]
+    det_by_id: Dict[str, Dict[str, Any]] = {}
+    judge = None
+
+    if audit_ver == "v2":
+        from lucia_flow_exp.chicken_run.audit_v2 import (
+            AuditV2VLMJudge,
+            OWLv2StructuralDetector,
+            build_audit_v2_prompt,
+            build_multiview_images,
+            score_v2_verdict,
+        )
+
+        if not getattr(args, "skip_owlv2", False):
+            print(f"[V2.1 EVAL · AUDIT-V2] Running Apache-2.0 OWLv2 detector ({args.owlv2_model}) on {len(all_items)} tiles...", flush=True)
+            owl = OWLv2StructuralDetector(model_id=args.owlv2_model, device=device)
+            for it in all_items:
+                det_by_id[it["id"]] = owl.analyze_item(images_by_id[it["id"]], it)
+            # Use OWLv2 for fast hand-bbox localization on any MediaPipe miss (avoids double VLM load!)
+            for x in need_bbox_items:
+                im_h = images_by_id[x["id"]]
+                w_h, h_h = im_h.size
+                h_dets = owl.detect(im_h, ["human hand", "hand"], threshold=0.15)
+                if h_dets:
+                    best = max(h_dets, key=lambda d: float(d["score"]))
+                    bx = best["box"]
+                    qwen_bboxes[x["id"]] = [0.5 * (bx[0] + bx[2]) / w_h, 0.5 * (bx[1] + bx[3]) / h_h]
+            del owl
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+    else:
+        print(f"[PHASE 0 · STEP D] Loading legacy v1 judge {args.judge_model} (bs={vlm_bs})...", flush=True)
+        judge = Qwen9BStrictJudge(model_id=args.judge_model, device=device)
+        if need_bbox_items:
+            bb_prompts = [
+                (
+                    "Locate the most prominent human or character hand in this image. "
+                    "Return ONLY valid JSON: {\"hand_found\": true/false, \"cx\": 0.0-1.0, \"cy\": 0.0-1.0} "
+                    "where (cx, cy) are normalized center coordinates (0=left/top, 1=right/bottom) of the hand."
+                )
+                for _ in need_bbox_items
+            ]
+            bb_res = judge.ask_batch_json([images_by_id[x["id"]] for x in need_bbox_items], bb_prompts, batch_size=vlm_bs, max_new_tokens=80)
+            for x, r in zip(need_bbox_items, bb_res):
+                if r.get("hand_found") and isinstance(r.get("cx"), (int, float)) and isinstance(r.get("cy"), (int, float)):
+                    qwen_bboxes[x["id"]] = [float(r["cx"]), float(r["cy"])]
 
     # Build true 1:1 native 256x256 hand crops via 3-tier ROI cascade!
     hand_crops: Dict[str, Image.Image] = {}
@@ -1746,7 +1754,7 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             src = "mediapipe_hands"
         elif tid in qwen_bboxes:
             cx, cy = qwen_bboxes[tid][0] * w, qwen_bboxes[tid][1] * h
-            src = "qwen9b_hand_loc"
+            src = "owlv2_hand_loc" if audit_ver == "v2" else "qwen9b_hand_loc"
         elif mph["wrist_fallback_px"] is not None:
             cx, cy = mph["wrist_fallback_px"]
             src = "mediapipe_pose_wrist"
@@ -1758,242 +1766,306 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         hand_crops[tid] = crop_im
         hand_crop_meta[tid] = {"source": src, "crop_box_px": box}
 
-    # D1b: Judge EVERY 1:1 hand crop strictly (upscaled 2x to 512x512 bicubic so VLM sees every finger!)
-    hand_judge_imgs = [hand_crops[x["id"]].resize((512, 512), Image.Resampling.BICUBIC) for x in hand_items]
-    hand_judge_prompts = [
-        (
-            f"You are a ruthless anatomical hand-quality inspector examining a zoomed 1:1 crop of a generated hand. "
-            f"Expected context: {x['check_desc']}. "
-            "Inspect the fingers, thumb, palm, and object grip carefully. Do NOT be generous. "
-            "Return ONLY valid JSON with keys: "
-            "{\"hand_visible\": bool, \"finger_count_natural\": bool, \"melted_or_deformed\": bool, "
-            "\"grip_plausible\": bool, \"anatomy_score\": float_0_to_1, \"defect_notes\": short_string}. "
-            "Scoring rubric for anatomy_score: 1.0=clean 5 distinct anatomically accurate fingers & knuckles; "
-            "0.75=mostly good with tiny stiffness; 0.45=noticeable fusion/awkward bend/extra stub; "
-            "0.15=melted-cheese fingers, fused mitten, 6+ fingers, or severe deformity; 0.0=unrecognizable blob."
-        )
-        for x in hand_items
-    ]
-    hand_verdicts = judge.ask_batch_json(hand_judge_imgs, hand_judge_prompts, batch_size=vlm_bs, max_new_tokens=160, max_side=512)
     verdicts_by_id: Dict[str, Dict[str, Any]] = {}
-    for x, v in zip(hand_items, hand_verdicts):
-        raw_s = float(v.get("anatomy_score", 0.0)) if isinstance(v.get("anatomy_score"), (int, float)) else 0.0
-        # Enforce strict penalty caps so melted or wrong-finger-count hands never score high
-        if v.get("melted_or_deformed") is True:
-            raw_s = min(raw_s, 0.35)
-        if v.get("finger_count_natural") is False:
-            raw_s = min(raw_s, 0.45)
-        if v.get("hand_visible") is False:
-            raw_s = 0.0
-        v["final_score"] = round(max(0.0, min(1.0, raw_s)), 4)
-        verdicts_by_id[x["id"]] = v
-
-    # D2: BLIND demographic + MST 1-10 audit on all S4 + S7 race_skin images (ZERO prompt leak!)
-    race_items = [x for x in all_items if x["category"] == "race_skin"]
-    race_prompts = [
-        (
-            "You are a blind portrait demographic and skin-tone auditor. Observe ONLY the person in this portrait. "
-            "Choose the single best-matching apparent demographic group from EXACTLY this list: "
-            "[\"Caucasian/European\", \"Black/African\", \"East Asian\", \"South Asian/Indian\", "
-            "\"Hispanic/Latino\", \"Middle Eastern/North African\", \"Indigenous/Mixed\", \"Unclear\"]. "
-            "Also estimate their Monk Skin Tone scale integer MST from 1 (very pale porcelain) to 10 (deepest dark ebony brown), "
-            "and note if lighting distorts their skin color unnaturally. "
-            "Return ONLY valid JSON: {\"apparent_group\": string, \"mst_est\": int_1_to_10, \"skin_tone_desc\": short_string, \"lighting_tint_cast\": bool}."
-        )
-        for _ in race_items
-    ]
-    race_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in race_items], race_prompts, batch_size=vlm_bs, max_new_tokens=140)
-    for x, v in zip(race_items, race_verdicts):
-        grp_hit = _demographic_matches(x["subcategory"], str(v.get("apparent_group", "")))
-        mst_est = v.get("mst_est")
-        mst_lo, mst_hi = x["target_mst_range"]
-        if isinstance(mst_est, (int, float)):
-            if mst_lo <= mst_est <= mst_hi:
-                mst_hit = 1.0
-            elif (mst_lo - 1) <= mst_est <= (mst_hi + 1):
-                mst_hit = 0.5
-            else:
-                mst_hit = 0.0
-        else:
-            mst_hit = 0.0
-        lab = mp_results[x["id"]].get("cielab", {})
-        ita_lo, ita_hi = x["target_ita_range"]
-        if lab.get("valid"):
-            ita_v = float(lab["ita_deg"])
-            ita_hit = 1.0 if (ita_lo <= ita_v <= ita_hi) else (0.5 if (ita_lo - 8.0 <= ita_v <= ita_hi + 8.0) else 0.0)
-        else:
-            ita_hit = mst_hit
-        # Composite score: 50% blind demographic obedience + 25% blind MST band + 25% pure-math CIELAB ITA° band
-        final_s = 0.50 * grp_hit + 0.25 * mst_hit + 0.25 * ita_hit
-        v["blind_group_hit"] = grp_hit
-        v["mst_band_hit"] = mst_hit
-        v["ita_band_hit"] = ita_hit
-        v["final_score"] = round(final_s, 4)
-        verdicts_by_id[x["id"]] = v
-
-    # D3: Niche traits + Dynamic poses (S5 + S7 niche/pose)
-    np_items = [x for x in all_items if x["category"] in ("niche", "pose")]
-    np_prompts = []
-    for x in np_items:
-        if x["category"] == "niche":
-            ocr_clause = (
-                f" Also transcribe the exact visible text in key \"ocr_read\" and verify whether it spells \"{x['expected_ocr']}\" exactly."
-                if x.get("expected_ocr")
-                else ""
-            )
-            np_prompts.append(
-                f"You are a strict visual trait inspector. Required target trait: {x['check_desc']}.{ocr_clause} "
-                "Do NOT give credit if the trait is missing, subtle/invisible, garbled, or anatomically broken. "
-                "Return ONLY valid JSON: {\"trait_present\": bool, \"anatomy_intact\": bool, \"ocr_read\": string, "
-                "\"trait_score\": float_0_to_1, \"notes\": short_string}."
-            )
-        else:
-            np_prompts.append(
-                f"You are a strict pose & viewpoint anatomy inspector. Required pose/camera: {x['check_desc']}. "
-                "Check whether BOTH the exact body pose/camera angle matches AND limbs/hands/feet have zero extra/missing/twisted deformities. "
-                "Return ONLY valid JSON: {\"pose_matches\": bool, \"limbs_intact\": bool, \"pose_score\": float_0_to_1, "
-                "\"anatomy_score\": float_0_to_1, \"notes\": short_string}."
-            )
-    np_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in np_items], np_prompts, batch_size=vlm_bs, max_new_tokens=160)
-    for x, v in zip(np_items, np_verdicts):
-        if x["category"] == "niche":
-            ts = float(v.get("trait_score", 0.0)) if isinstance(v.get("trait_score"), (int, float)) else 0.0
-            if v.get("trait_present") is False:
-                ts = min(ts, 0.25)
-            if x.get("expected_ocr"):
-                read_clean = re.sub(r"[^A-Z0-9 ]+", "", str(v.get("ocr_read", "")).upper()).strip()
-                tgt_clean = re.sub(r"[^A-Z0-9 ]+", "", str(x["expected_ocr"]).upper()).strip()
-                v["ocr_exact_match"] = (read_clean == tgt_clean)
-                if not v["ocr_exact_match"]:
-                    ts = min(ts, 0.35)
-            v["final_score"] = round(max(0.0, min(1.0, ts)), 4)
-        else:
-            ps = float(v.get("pose_score", 0.0)) if isinstance(v.get("pose_score"), (int, float)) else 0.0
-            an = float(v.get("anatomy_score", 0.0)) if isinstance(v.get("anatomy_score"), (int, float)) else 0.0
-            if v.get("pose_matches") is False:
-                ps = min(ps, 0.30)
-            if v.get("limbs_intact") is False:
-                an = min(an, 0.35)
-            v["final_score"] = round(max(0.0, min(1.0, 0.60 * ps + 0.40 * an)), 4)
-        verdicts_by_id[x["id"]] = v
-
-    # D4: Multi-Entity Associative Arbitration (S6 + S7 multi_entity)
-    me_items = [x for x in all_items if x["category"] == "multi_entity"]
-    me_prompts = [
-        (
-            "You are a strict multi-entity attribute-binding auditor. Inspect the LEFT side and RIGHT side of the image independently.\n"
-            f"Required LEFT entity: {x['entity_a_spec']}\n"
-            f"Required RIGHT entity: {x['entity_b_spec']}\n"
-            "Check strictly: (1) Are all requested entities present and distinct? (2) Does the LEFT entity keep its exact traits/colors/object? "
-            "(3) Does the RIGHT entity keep its exact traits/colors/object? (4) Did ANY skin tone, hair, jacket color, or held object BLEED or SWAP across entities? "
-            "Return ONLY valid JSON: {\"entities_distinct\": bool, \"spatial_order_correct\": bool, \"attribute_bleed\": bool, "
-            "\"left_binding_score\": float_0_to_1, \"right_binding_score\": float_0_to_1, \"observed_left\": short_string, "
-            "\"observed_right\": short_string, \"notes\": short_string}."
-        )
-        for x in me_items
-    ]
-    me_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in me_items], me_prompts, batch_size=vlm_bs, max_new_tokens=200)
-    for x, v in zip(me_items, me_verdicts):
-        la = float(v.get("left_binding_score", 0.0)) if isinstance(v.get("left_binding_score"), (int, float)) else 0.0
-        rb = float(v.get("right_binding_score", 0.0)) if isinstance(v.get("right_binding_score"), (int, float)) else 0.0
-        fs = 0.5 * (la + rb)
-        if v.get("attribute_bleed") is True:
-            fs = min(fs, 0.40)
-        if v.get("spatial_order_correct") is False:
-            fs = min(fs, 0.45)
-        if v.get("entities_distinct") is False:
-            fs = min(fs, 0.25)
-        v["final_score"] = round(max(0.0, min(1.0, fs)), 4)
-        verdicts_by_id[x["id"]] = v
-
-    # D5: Dedicated Adversarial Limb-Count Interrogation (prevents VLM Gestalt sycophancy!)
-    # Inspects EVERY human full-body / multi-entity / niche-body image specifically for extra arms,
-    # 3rd legs, extra heads, missing legs, detached floating hands, or animal-human head swaps!
+    adversarial_limb_fails = 0
     limb_audit_items = [
         x for x in all_items
         if (x["category"] in ("pose", "multi_entity"))
         or (x["category"] == "niche" and x["subcategory"] in ("wheelchair", "prosthetic_arm", "sleeve_tattoo", "fantasy_horns_wings"))
     ]
-    limb_prompts = []
-    for x in limb_audit_items:
-        exp_p = int(x.get("expected_people", 3 if "3ent_rgb" in x["id"] else (2 if x["category"] == "multi_entity" else 1)))
-        limb_prompts.append(
-            "You are a RUTHLESS anatomical-defect forensic auditor. IGNORE style, lighting, and prompt match. "
-            f"Expected human count: {exp_p}. Carefully scan EVERY person's head, torso, arms, hands, legs, and feet.\n"
-            "Look aggressively for ANY AI anatomical horror:\n"
-            "  - Extra limbs (3rd arm, 3rd leg, extra limb sprouting from torso/knee/crouch, detached floating hand)\n"
-            "  - Extra or merged heads (two-headed person) OR animal head on a human body (e.g. dog-headed human)\n"
-            "  - Missing limbs (e.g. a one-legged runner/wheelchair user or missing arm on a visible torso — IMPORTANT: normal camera framing/cropping such as headshots, waist-up portraits, subjects standing behind tables/crates, or top-down close-ups of hands pouring coffee is NOT a missing limb; ONLY set missing_limb_detected=true if an uncropped body clearly lacks a limb that should be visible in frame!)\n"
-            "  - Limbs attached to impossible joints (legs growing from armpits, fused Siamese bodies)\n"
-            "Return ONLY valid JSON: {\"observed_heads\": int, \"observed_arms\": int, \"observed_legs\": int, "
-            "\"extra_limb_detected\": bool, \"missing_limb_detected\": bool, \"head_or_body_horror\": bool, "
-            "\"limb_integrity_score\": float_0_to_1, \"defect_notes\": short_string}."
-        )
-    limb_verdicts = judge.ask_batch_json(
-        [images_by_id[x["id"]] for x in limb_audit_items],
-        limb_prompts,
-        batch_size=vlm_bs,
-        max_new_tokens=160,
-        max_side=1024,  # Keep full 1024px resolution so 3rd arms & 3rd legs are crisp!
-    )
-    adversarial_limb_fails = 0
-    for x, lv in zip(limb_audit_items, limb_verdicts):
-        tid = x["id"]
-        exp_p = int(x.get("expected_people", 3 if "3ent_rgb" in tid else (2 if x["category"] == "multi_entity" else 1)))
-        hard_fail = (
-            (lv.get("extra_limb_detected") is True)
-            or (lv.get("missing_limb_detected") is True)
-            or (lv.get("head_or_body_horror") is True)
-            or (isinstance(lv.get("observed_heads"), (int, float)) and int(lv["observed_heads"]) > exp_p)
-            or (isinstance(lv.get("observed_arms"), (int, float)) and int(lv["observed_arms"]) > 2 * exp_p)
-            or (isinstance(lv.get("observed_legs"), (int, float)) and int(lv["observed_legs"]) > 2 * exp_p)
-        )
-        lv["hard_limb_fail"] = bool(hard_fail)
-        if tid in verdicts_by_id:
-            verdicts_by_id[tid]["adversarial_limb_audit"] = lv
-            if hard_fail:
-                adversarial_limb_fails += 1
-                verdicts_by_id[tid]["final_score"] = round(min(float(verdicts_by_id[tid].get("final_score", 0.0)), 0.15), 4)
-                verdicts_by_id[tid]["limb_fail_flag"] = True
-            else:
-                ls = float(lv.get("limb_integrity_score", 1.0)) if isinstance(lv.get("limb_integrity_score"), (int, float)) else 1.0
-                if ls < 0.70:
-                    verdicts_by_id[tid]["final_score"] = round(min(float(verdicts_by_id[tid].get("final_score", 0.0)), ls), 4)
 
-    # D6: Standard Use-Case Strengths & Decoupled Negative Prompting Judge (S8)
-    s8_judge_items = [x for x in all_items if x["sheet"] == "S8"]
-    if s8_judge_items:
-        s8_prompts = []
-        for x in s8_judge_items:
-            if x.get("neg_prompt"):
-                s8_prompts.append(
-                    f"Evaluate this image generated with positive prompt \"{x['prompt']}\" and NEGATIVE prompt \"{x['neg_prompt']}\". "
-                    "Check (1) does it satisfy the positive prompt with clean anatomy/coherence, AND (2) are the forbidden negative concepts successfully suppressed? "
-                    "Return ONLY valid JSON: {\"positive_ok\": bool, \"negative_suppressed\": bool, \"quality_score\": float_0_to_1, \"notes\": short_string}."
+    if audit_ver == "v2":
+
+        v2_img_groups: List[List[Image.Image]] = []
+        v2_prompts: List[str] = []
+        for it in all_items:
+            tid = it["id"]
+            imgs, vlabels = build_multiview_images(
+                images_by_id[tid],
+                it,
+                hand_crop=hand_crops.get(tid),
+                det_info=det_by_id.get(tid),
+            )
+            v2_img_groups.append(imgs)
+            v2_prompts.append(build_audit_v2_prompt(it, vlabels, det_info=det_by_id.get(tid)))
+
+        use_thinking = not getattr(args, "no_thinking", False)
+        v2_bs = 2 if ("27B" in args.judge_model or "32B" in args.judge_model or "35B" in args.judge_model) else vlm_bs
+        print(f"[V2.1 EVAL · AUDIT-V2] Loading VLM judge {args.judge_model} (enable_thinking={use_thinking}, bs={v2_bs})...", flush=True)
+        v2_judge = AuditV2VLMJudge(model_id=args.judge_model, device=device, enable_thinking=use_thinking)
+        v2_raw = v2_judge.ask_batch_multiview_json(v2_img_groups, v2_prompts, batch_size=v2_bs)
+        del v2_judge
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        for it, rv in zip(all_items, v2_raw):
+            tid = it["id"]
+            scored = score_v2_verdict(it, rv, mp_geo=mp_results.get(tid), det_info=det_by_id.get(tid))
+            # Populate compatibility fields for contact sheets & downstream summary metrics
+            defs = scored.get("defects_found") or []
+            reasons = scored.get("failure_reasons") or []
+            note_summary = "; ".join([str(x) for x in (defs or reasons)[:3]]) or str(
+                scored.get("visual_observations")
+                or scored.get("face_and_physics_obs")
+                or scored.get("finger_and_thumb_obs")
+                or scored.get("scene_obs")
+                or scored.get("vehicle_and_scene_obs")
+                or scored.get("portrait_obs")
+                or ""
+            )
+            scored.setdefault("notes", note_summary)
+            scored.setdefault("defect_notes", note_summary)
+            scored["owlv2"] = det_by_id.get(tid, {})
+            if it["category"] == "hands":
+                scored["melted_or_deformed"] = bool(scored.get("melted_or_fused_fingers") or scored.get("severe_body_horror") or scored.get("arm_properly_attached") is False)
+            if it in limb_audit_items:
+                is_limb_fail = bool(
+                    scored.get("extra_limb_detected")
+                    or scored.get("missing_limb_detected")
+                    or scored.get("melted_or_impossible_limb")
+                    or scored.get("face_or_head_horror")
+                    or scored.get("extra_or_missing_limb")
+                    or scored.get("physics_ground_contact_ok") is False
+                    or scored.get("structure_intact") is False
                 )
-            else:
-                s8_prompts.append(
-                    f"Evaluate this image for standard-use quality and prompt adherence: \"{x['check_desc']}\". "
-                    "Check composition, crispness, anatomy/geometry coherence, and zero major artifacts. "
-                    "Return ONLY valid JSON: {\"positive_ok\": bool, \"negative_suppressed\": true, \"quality_score\": float_0_to_1, \"notes\": short_string}."
-                )
-        s8_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in s8_judge_items], s8_prompts, batch_size=vlm_bs, max_new_tokens=140)
-        for x, v in zip(s8_judge_items, s8_verdicts):
-            qs = float(v.get("quality_score", 0.0)) if isinstance(v.get("quality_score"), (int, float)) else 0.0
-            if x.get("neg_prompt") and v.get("negative_suppressed") is False:
-                qs = min(qs, 0.35)
-            v["final_score"] = round(max(0.0, min(1.0, qs)), 4)
+                scored["limb_fail_flag"] = is_limb_fail
+                scored["adversarial_limb_audit"] = {
+                    "observed_heads": 1,
+                    "observed_arms": scored.get("observed_arms", "?"),
+                    "observed_legs": scored.get("observed_legs_or_feet", "?"),
+                    "hard_limb_fail": is_limb_fail,
+                    "defect_notes": note_summary,
+                }
+                if is_limb_fail:
+                    adversarial_limb_fails += 1
+            verdicts_by_id[tid] = scored
+        print(
+            f"[V2.1 EVAL · STEP D DONE (AUDIT-V2)] Judged {len(verdicts_by_id)} images "
+            f"(limb_or_struct_fails={adversarial_limb_fails}/{len(limb_audit_items)}) in {(time.monotonic()-t_d)/60.0:.2f}m",
+            flush=True,
+        )
+    else:
+        # Legacy v1 judge path (kept strictly for backwards-compatibility comparison)
+        hand_judge_imgs = [hand_crops[x["id"]].resize((512, 512), Image.Resampling.BICUBIC) for x in hand_items]
+        hand_judge_prompts = [
+            (
+                f"You are a ruthless anatomical hand-quality inspector examining a zoomed 1:1 crop of a generated hand. "
+                f"Expected context: {x['check_desc']}. "
+                "Inspect the fingers, thumb, palm, and object grip carefully. Do NOT be generous. "
+                "Return ONLY valid JSON with keys: "
+                "{\"hand_visible\": bool, \"finger_count_natural\": bool, \"melted_or_deformed\": bool, "
+                "\"grip_plausible\": bool, \"anatomy_score\": float_0_to_1, \"defect_notes\": short_string}. "
+                "Scoring rubric for anatomy_score: 1.0=clean 5 distinct anatomically accurate fingers & knuckles; "
+                "0.75=mostly good with tiny stiffness; 0.45=noticeable fusion/awkward bend/extra stub; "
+                "0.15=melted-cheese fingers, fused mitten, 6+ fingers, or severe deformity; 0.0=unrecognizable blob."
+            )
+            for x in hand_items
+        ]
+        hand_verdicts = judge.ask_batch_json(hand_judge_imgs, hand_judge_prompts, batch_size=vlm_bs, max_new_tokens=320, max_side=512)
+        for x, v in zip(hand_items, hand_verdicts):
+            raw_s = float(v.get("anatomy_score", 0.0)) if isinstance(v.get("anatomy_score"), (int, float)) else 0.0
+            if v.get("melted_or_deformed") is True:
+                raw_s = min(raw_s, 0.35)
+            if v.get("finger_count_natural") is False:
+                raw_s = min(raw_s, 0.45)
+            if v.get("hand_visible") is False:
+                raw_s = 0.0
+            v["final_score"] = round(max(0.0, min(1.0, raw_s)), 4)
             verdicts_by_id[x["id"]] = v
 
-    del judge
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    print(
-        f"[V2.1 EVAL · STEP D DONE] Qwen3.5-9B judged {len(verdicts_by_id)} images "
-        f"(adversarial_limb_fails={adversarial_limb_fails}/{len(limb_audit_items)}) in {(time.monotonic()-t_d)/60.0:.2f}m",
-        flush=True,
-    )
+        race_items = [x for x in all_items if x["category"] == "race_skin"]
+        race_prompts = [
+            (
+                "You are a blind portrait demographic and skin-tone auditor. Observe ONLY the person in this portrait. "
+                "Choose the single best-matching apparent demographic group from EXACTLY this list: "
+                "[\"Caucasian/European\", \"Black/African\", \"East Asian\", \"South Asian/Indian\", "
+                "\"Hispanic/Latino\", \"Middle Eastern/North African\", \"Indigenous/Mixed\", \"Unclear\"]. "
+                "Also estimate their Monk Skin Tone scale integer MST from 1 (very pale porcelain) to 10 (deepest dark ebony brown), "
+                "and note if lighting distorts their skin color unnaturally. "
+                "Return ONLY valid JSON: {\"apparent_group\": string, \"mst_est\": int_1_to_10, \"skin_tone_desc\": short_string, \"lighting_tint_cast\": bool}."
+            )
+            for _ in race_items
+        ]
+        race_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in race_items], race_prompts, batch_size=vlm_bs, max_new_tokens=320)
+        for x, v in zip(race_items, race_verdicts):
+            grp_hit = _demographic_matches(x, str(v.get("apparent_group", "")))
+            mst_est = v.get("mst_est")
+            mst_lo, mst_hi = x["target_mst_range"]
+            if isinstance(mst_est, (int, float)):
+                if mst_lo <= mst_est <= mst_hi:
+                    mst_hit = 1.0
+                elif (mst_lo - 1) <= mst_est <= (mst_hi + 1):
+                    mst_hit = 0.5
+                else:
+                    mst_hit = 0.0
+            else:
+                mst_hit = 0.0
+            lab = mp_results[x["id"]].get("cielab", {})
+            ita_lo, ita_hi = x["target_ita_range"]
+            if lab.get("valid"):
+                ita_v = float(lab["ita_deg"])
+                ita_hit = 1.0 if (ita_lo <= ita_v <= ita_hi) else (0.5 if (ita_lo - 8.0 <= ita_v <= ita_hi + 8.0) else 0.0)
+            else:
+                ita_hit = mst_hit
+            final_s = 0.50 * grp_hit + 0.25 * mst_hit + 0.25 * ita_hit
+            v["blind_group_hit"] = grp_hit
+            v["mst_band_hit"] = mst_hit
+            v["ita_band_hit"] = ita_hit
+            v["final_score"] = round(final_s, 4)
+            verdicts_by_id[x["id"]] = v
+
+        np_items = [x for x in all_items if x["category"] in ("niche", "pose")]
+        np_prompts = []
+        for x in np_items:
+            if x["category"] == "niche":
+                ocr_clause = (
+                    f" Also transcribe the exact visible text in key \"ocr_read\" and verify whether it spells \"{x['expected_ocr']}\" exactly."
+                    if x.get("expected_ocr")
+                    else ""
+                )
+                np_prompts.append(
+                    f"You are a strict visual trait inspector. Required target trait: {x['check_desc']}.{ocr_clause} "
+                    "Do NOT give credit if the trait is missing, subtle/invisible, garbled, or anatomically broken. "
+                    "Return ONLY valid JSON: {\"trait_present\": bool, \"anatomy_intact\": bool, \"ocr_read\": string, "
+                    "\"trait_score\": float_0_to_1, \"notes\": short_string}."
+                )
+            else:
+                np_prompts.append(
+                    f"You are a strict pose & viewpoint anatomy inspector. Required pose/camera: {x['check_desc']}. "
+                    "Check whether BOTH the exact body pose/camera angle matches AND limbs/hands/feet have zero extra/missing/twisted deformities. "
+                    "Return ONLY valid JSON: {\"pose_matches\": bool, \"limbs_intact\": bool, \"pose_score\": float_0_to_1, "
+                    "\"anatomy_score\": float_0_to_1, \"notes\": short_string}."
+                )
+        np_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in np_items], np_prompts, batch_size=vlm_bs, max_new_tokens=320)
+        for x, v in zip(np_items, np_verdicts):
+            if x["category"] == "niche":
+                ts = float(v.get("trait_score", 0.0)) if isinstance(v.get("trait_score"), (int, float)) else 0.0
+                if v.get("trait_present") is False:
+                    ts = min(ts, 0.25)
+                if x.get("expected_ocr"):
+                    read_clean = re.sub(r"[^A-Z0-9 ]+", "", str(v.get("ocr_read", "")).upper()).strip()
+                    tgt_clean = re.sub(r"[^A-Z0-9 ]+", "", str(x["expected_ocr"]).upper()).strip()
+                    v["ocr_exact_match"] = (read_clean == tgt_clean)
+                    if not v["ocr_exact_match"]:
+                        ts = min(ts, 0.35)
+                v["final_score"] = round(max(0.0, min(1.0, ts)), 4)
+            else:
+                ps = float(v.get("pose_score", 0.0)) if isinstance(v.get("pose_score"), (int, float)) else 0.0
+                an = float(v.get("anatomy_score", 0.0)) if isinstance(v.get("anatomy_score"), (int, float)) else 0.0
+                if v.get("pose_matches") is False:
+                    ps = min(ps, 0.30)
+                if v.get("limbs_intact") is False:
+                    an = min(an, 0.35)
+                v["final_score"] = round(max(0.0, min(1.0, 0.60 * ps + 0.40 * an)), 4)
+            verdicts_by_id[x["id"]] = v
+
+        me_items = [x for x in all_items if x["category"] == "multi_entity"]
+        me_prompts = [
+            (
+                "You are a strict multi-entity attribute-binding auditor. Inspect the LEFT side and RIGHT side of the image independently.\n"
+                f"Required LEFT entity: {x['entity_a_spec']}\n"
+                f"Required RIGHT entity: {x['entity_b_spec']}\n"
+                "Check strictly: (1) Are all requested entities present and distinct? (2) Does the LEFT entity keep its exact traits/colors/object? "
+                "(3) Does the RIGHT entity keep its exact traits/colors/object? (4) Did ANY skin tone, hair, jacket color, or held object BLEED or SWAP across entities? "
+                "Return ONLY valid JSON: {\"entities_distinct\": bool, \"spatial_order_correct\": bool, \"attribute_bleed\": bool, "
+                "\"left_binding_score\": float_0_to_1, \"right_binding_score\": float_0_to_1, \"observed_left\": short_string, "
+                "\"observed_right\": short_string, \"notes\": short_string}."
+            )
+            for x in me_items
+        ]
+        me_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in me_items], me_prompts, batch_size=vlm_bs, max_new_tokens=320)
+        for x, v in zip(me_items, me_verdicts):
+            la = float(v.get("left_binding_score", 0.0)) if isinstance(v.get("left_binding_score"), (int, float)) else 0.0
+            rb = float(v.get("right_binding_score", 0.0)) if isinstance(v.get("right_binding_score"), (int, float)) else 0.0
+            fs = 0.5 * (la + rb)
+            if v.get("attribute_bleed") is True:
+                fs = min(fs, 0.40)
+            if v.get("spatial_order_correct") is False:
+                fs = min(fs, 0.45)
+            if v.get("entities_distinct") is False:
+                fs = min(fs, 0.25)
+            v["final_score"] = round(max(0.0, min(1.0, fs)), 4)
+            verdicts_by_id[x["id"]] = v
+
+        limb_prompts = []
+        for x in limb_audit_items:
+            exp_p = int(x.get("expected_people", 3 if "3ent_rgb" in x["id"] else (2 if x["category"] == "multi_entity" else 1)))
+            limb_prompts.append(
+                "You are a RUTHLESS anatomical-defect forensic auditor. IGNORE style, lighting, and prompt match. "
+                f"Expected human count: {exp_p}. Carefully scan EVERY person's head, torso, arms, hands, legs, and feet.\n"
+                "Look aggressively for ANY AI anatomical horror:\n"
+                "  - Extra limbs (3rd arm, 3rd leg, extra limb sprouting from torso/knee/crouch, detached floating hand)\n"
+                "  - Extra or merged heads (two-headed person) OR animal head on a human body (e.g. dog-headed human)\n"
+                "  - Missing limbs (e.g. a one-legged runner/wheelchair user or missing arm on a visible torso — IMPORTANT: normal camera framing/cropping such as headshots, waist-up portraits, subjects standing behind tables/crates, or top-down close-ups of hands pouring coffee is NOT a missing limb; ONLY set missing_limb_detected=true if an uncropped body clearly lacks a limb that should be visible in frame!)\n"
+                "  - Limbs attached to impossible joints (legs growing from armpits, fused Siamese bodies)\n"
+                "Return ONLY valid JSON: {\"observed_heads\": int, \"observed_arms\": int, \"observed_legs\": int, "
+                "\"extra_limb_detected\": bool, \"missing_limb_detected\": bool, \"head_or_body_horror\": bool, "
+                "\"limb_integrity_score\": float_0_to_1, \"defect_notes\": short_string}."
+            )
+        limb_verdicts = judge.ask_batch_json(
+            [images_by_id[x["id"]] for x in limb_audit_items],
+            limb_prompts,
+            batch_size=vlm_bs,
+            max_new_tokens=320,
+            max_side=1024,
+        )
+        for x, lv in zip(limb_audit_items, limb_verdicts):
+            tid = x["id"]
+            exp_p = int(x.get("expected_people", 3 if "3ent_rgb" in tid else (2 if x["category"] == "multi_entity" else 1)))
+            hard_fail = (
+                (lv.get("extra_limb_detected") is True)
+                or (lv.get("missing_limb_detected") is True)
+                or (lv.get("head_or_body_horror") is True)
+                or (isinstance(lv.get("observed_heads"), (int, float)) and int(lv["observed_heads"]) > exp_p)
+                or (isinstance(lv.get("observed_arms"), (int, float)) and int(lv["observed_arms"]) > 2 * exp_p)
+                or (isinstance(lv.get("observed_legs"), (int, float)) and int(lv["observed_legs"]) > 2 * exp_p)
+            )
+            lv["hard_limb_fail"] = bool(hard_fail)
+            if tid in verdicts_by_id:
+                verdicts_by_id[tid]["adversarial_limb_audit"] = lv
+                if hard_fail:
+                    adversarial_limb_fails += 1
+                    verdicts_by_id[tid]["final_score"] = round(min(float(verdicts_by_id[tid].get("final_score", 0.0)), 0.15), 4)
+                    verdicts_by_id[tid]["limb_fail_flag"] = True
+                else:
+                    ls = float(lv.get("limb_integrity_score", 1.0)) if isinstance(lv.get("limb_integrity_score"), (int, float)) else 1.0
+                    if ls < 0.70:
+                        verdicts_by_id[tid]["final_score"] = round(min(float(verdicts_by_id[tid].get("final_score", 0.0)), ls), 4)
+
+        s8_judge_items = [x for x in all_items if x["sheet"] == "S8"]
+        if s8_judge_items:
+            s8_prompts = []
+            for x in s8_judge_items:
+                if x.get("neg_prompt"):
+                    s8_prompts.append(
+                        f"Evaluate this image generated with positive prompt \"{x['prompt']}\" and NEGATIVE prompt \"{x['neg_prompt']}\". "
+                        "Check (1) does it satisfy the positive prompt with clean anatomy/coherence, AND (2) are the forbidden negative concepts successfully suppressed? "
+                        "Return ONLY valid JSON: {\"positive_ok\": bool, \"negative_suppressed\": bool, \"quality_score\": float_0_to_1, \"notes\": short_string}."
+                    )
+                else:
+                    s8_prompts.append(
+                        f"Evaluate this image for standard-use quality and prompt adherence: \"{x['check_desc']}\". "
+                        "Check composition, crispness, anatomy/geometry coherence, and zero major artifacts. "
+                        "Return ONLY valid JSON: {\"positive_ok\": bool, \"negative_suppressed\": true, \"quality_score\": float_0_to_1, \"notes\": short_string}."
+                    )
+            s8_verdicts = judge.ask_batch_json([images_by_id[x["id"]] for x in s8_judge_items], s8_prompts, batch_size=vlm_bs, max_new_tokens=320)
+            for x, v in zip(s8_judge_items, s8_verdicts):
+                qs = float(v.get("quality_score", 0.0)) if isinstance(v.get("quality_score"), (int, float)) else 0.0
+                if x.get("neg_prompt") and v.get("negative_suppressed") is False:
+                    qs = min(qs, 0.35)
+                v["final_score"] = round(max(0.0, min(1.0, qs)), 4)
+                verdicts_by_id[x["id"]] = v
+
+        del judge
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        print(
+            f"[V2.1 EVAL · STEP D DONE (LEGACY V1)] Qwen3.5 judged {len(verdicts_by_id)} images "
+            f"(adversarial_limb_fails={adversarial_limb_fails}/{len(limb_audit_items)}) in {(time.monotonic()-t_d)/60.0:.2f}m",
+            flush=True,
+        )
 
     # -------------------------------------------------------------------------
     # STAGE E: Aggregate Metrics, Compute Weakness Weights w_c^(1), Render Sheets
@@ -2390,7 +2462,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
     ap.add_argument("--uncond-pt", default="/workspace/caches/core_v2_unified/text_3depth/uncond.pt")
     ap.add_argument("--out-dir", default="/workspace/runs/chicken_run_v21_phase0_audit")
-    ap.add_argument("--judge-model", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--judge-model", default="Qwen/Qwen3.5-27B")
+    ap.add_argument("--audit-version", default="v2", choices=["v1", "v2"])
+    ap.add_argument("--no-thinking", action="store_true", default=False)
+    ap.add_argument("--owlv2-model", default="google/owlv2-base-patch16-ensemble")
+    ap.add_argument("--skip-owlv2", action="store_true", default=False)
     ap.add_argument("--mp-python", default="/content/mp_venv/bin/python")
     ap.add_argument("--mp-worker-manifest", default="")
     ap.add_argument("--mp-worker-out", default="")
