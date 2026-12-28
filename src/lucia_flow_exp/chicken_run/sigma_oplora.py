@@ -209,10 +209,11 @@ class SigmaBandedOPLoRALinear(nn.Module):
         A = self.lora_A[bname]
         if self.preprojected or self.k_protected <= 0:
             return B, A
-        Uk = self.U_k
-        Vk = self.V_k
-        B_proj = B - Uk @ (Uk.transpose(0, 1) @ B)
-        A_proj = A - (A @ Vk) @ Vk.transpose(0, 1)
+        with torch.amp.autocast(device_type=B.device.type, enabled=False):
+            Uk = self.U_k
+            Vk = self.V_k
+            B_proj = B - Uk @ (Uk.transpose(0, 1) @ B)
+            A_proj = A - (A @ Vk) @ Vk.transpose(0, 1)
         return B_proj, A_proj
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -225,39 +226,59 @@ class SigmaBandedOPLoRALinear(nn.Module):
                 "SigmaBandedOPLoRALinear requires SigmaBandContext.w_bands to be set from timestep `t` "
                 "(automatically handled by the attached DiT pre-hook)."
             )
-        # Reshape w_bands [B, 3] -> [B, 1, ..., 1, 3] matching x
+        B_x = int(x.shape[0])
         B_w = int(w_bands.shape[0])
-        if B_w != int(x.shape[0]):
+        if B_w != B_x:
             if B_w == 1:
-                w_bands = w_bands.expand(int(x.shape[0]), -1)
+                w_bands = w_bands.expand(B_x, -1)
             else:
-                raise ValueError(f"SigmaBandContext batch size {B_w} != input batch size {int(x.shape[0])}")
-        w_view = w_bands.to(device=x.device, dtype=x.dtype).view(int(x.shape[0]), *([1] * (x.ndim - 2)), 3)
+                raise ValueError(f"SigmaBandContext batch size {B_w} != input batch size {B_x}")
 
-        x_f = x.float() if not self.preprojected else x
-        delta_acc: Optional[torch.Tensor] = None
+        act_dtype = y.dtype
+        w_b_dev = w_bands.to(device=x.device, dtype=act_dtype)
+        active_A: List[torch.Tensor] = []
+        active_B: List[torch.Tensor] = []
+        w_cols: List[torch.Tensor] = []
         for b, bname in enumerate(BAND_NAMES):
             if bname not in self.lora_A:
                 continue
             b_mult = float(self.ctx.band_scales[b]) * float(self.layer_scale)
             if b_mult == 0.0:
                 continue
-            wb = w_view[..., b : b + 1]
-            # Fast skip if entire batch has exact zero weight in this band
-            if not torch.is_grad_enabled() and float(wb.abs().max().item()) == 0.0:
+            r_b = int(self.band_ranks[b])
+            if r_b <= 0:
                 continue
-            B_proj, A_proj = self.projected_band_factors(bname)
+            wb_col = w_b_dev[:, b : b + 1]
+            # Fast inference skip if entire batch has exact zero weight in this band
+            if not torch.is_grad_enabled() and float(wb_col.abs().max().item()) == 0.0:
+                continue
             eff_s = float(self.band_scales[b]) * b_mult
-            if not self.preprojected:
-                # Compute in fp32 for exact orthogonality (matching OPLoRALinear)
-                d_b = F.linear(F.linear(x_f, A_proj), B_proj) * eff_s
-                d_b = d_b.to(dtype=y.dtype) * wb
-            else:
-                d_b = F.linear(F.linear(x, A_proj.to(dtype=x.dtype)), B_proj.to(dtype=x.dtype)) * eff_s
-                d_b = d_b.to(dtype=y.dtype) * wb
-            delta_acc = d_b if delta_acc is None else (delta_acc + d_b)
+            active_A.append(self.lora_A[bname])
+            active_B.append(self.lora_B[bname] if eff_s == 1.0 else (self.lora_B[bname] * eff_s))
+            w_cols.append(wb_col.expand(B_x, r_b))
 
-        return y if delta_acc is None else (y + delta_acc)
+        if not active_A:
+            return y
+
+        # Fused exact FP32 double-sided SVD projection across all active bands (column/row independent -> exact zero cross-band grad bleed)
+        A_cat = active_A[0] if len(active_A) == 1 else torch.cat(active_A, dim=0)
+        B_cat = active_B[0] if len(active_B) == 1 else torch.cat(active_B, dim=1)
+        if (not self.preprojected) and self.k_protected > 0:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                Uk = self.U_k
+                Vk = self.V_k
+                B_proj = B_cat - Uk @ (Uk.transpose(0, 1) @ B_cat)
+                A_proj = A_cat - (A_cat @ Vk) @ Vk.transpose(0, 1)
+        else:
+            B_proj, A_proj = B_cat, A_cat
+
+        # Single fused native/BF16 Tensor-Core down-proj -> tiny [B, ..., r_tot] band gating -> up-proj (ZERO x.float() copy!)
+        x_in = x if x.dtype == act_dtype else x.to(dtype=act_dtype)
+        h = F.linear(x_in, A_proj if A_proj.dtype == act_dtype else A_proj.to(dtype=act_dtype))
+        w_rep = w_cols[0] if len(w_cols) == 1 else torch.cat(w_cols, dim=1)
+        w_view = w_rep.view(B_x, *([1] * (x.ndim - 2)), int(w_rep.shape[1]))
+        delta = F.linear(h * w_view, B_proj if B_proj.dtype == act_dtype else B_proj.to(dtype=act_dtype))
+        return y + delta
 
 
 def _install_dit_timestep_hook(dit: nn.Module, ctx: SigmaBandContext) -> List[Any]:

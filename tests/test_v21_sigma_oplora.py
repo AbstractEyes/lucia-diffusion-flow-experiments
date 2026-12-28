@@ -250,3 +250,43 @@ def test_apply_any_oplora_adapters_and_param_groups(tmp_path: Path) -> None:
     for h in h_sig + info["sigma_handles"]:
         h.remove()
 
+
+def test_sigma_oplora_fused_forward_exact_algebraic_parity_and_bf16_autocast() -> None:
+    from lucia_flow_exp.chicken_run.sigma_oplora import BAND_NAMES, SigmaBandContext
+
+    torch.manual_seed(42)
+    base = nn.Linear(48, 32, bias=True)
+    ctx = SigmaBandContext(band_edges=(0.35, 0.75), xfade=0.06)
+    layer = SigmaBandedOPLoRALinear(
+        base, ctx, band_ranks=(8, 6, 4), band_alphas=(8.0, 6.0, 4.0), energy_threshold=0.55, init_seed=123
+    )
+    with torch.no_grad():
+        for bname in BAND_NAMES:
+            nn.init.normal_(layer.lora_B[bname], std=0.15)
+    ctx.band_scales = (1.1, 0.85, 1.3)
+
+    x = torch.randn(4, 7, 48)
+    t = torch.tensor([0.10, 0.35, 0.55, 0.88])
+    ctx.set_from_t(t)
+    y_fused = layer(x)
+
+    # Explicit reference per-band loop
+    w = ctx.w_bands.view(4, 1, 3)
+    y_ref = base(x)
+    for b, bname in enumerate(BAND_NAMES):
+        Bp, Ap = layer.projected_band_factors(bname)
+        eff_s = layer.band_scales[b] * ctx.band_scales[b] * layer.layer_scale
+        y_ref = y_ref + torch.nn.functional.linear(torch.nn.functional.linear(x, Ap), Bp) * eff_s * w[..., b : b + 1]
+    assert torch.allclose(y_fused, y_ref, atol=1e-5, rtol=1e-5)
+
+    # Verify BF16 autocast executes cleanly in bf16 with finite grads and exact band isolation on pure-low t
+    ctx.set_from_t(torch.full((4,), 0.10))
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        y_bf16 = layer(x)
+    assert y_bf16.dtype == torch.bfloat16
+    y_bf16.float().pow(2).mean().backward()
+    assert float(layer.lora_B["low"].grad.abs().max().item()) > 1e-4
+    assert float(layer.lora_B["mid"].grad.abs().max().item()) == 0.0
+    assert float(layer.lora_B["high"].grad.abs().max().item()) == 0.0
+
+
