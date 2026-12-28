@@ -1699,10 +1699,10 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
 
     if audit_ver == "v2":
         from lucia_flow_exp.chicken_run.audit_v2 import (
-            AuditV2VLMJudge,
             OWLv2StructuralDetector,
             build_audit_v2_prompt,
             build_multiview_images,
+            create_audit_v2_judge,
             score_v2_verdict,
         )
 
@@ -1790,9 +1790,13 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             v2_prompts.append(build_audit_v2_prompt(it, vlabels, det_info=det_by_id.get(tid)))
 
         use_thinking = not getattr(args, "no_thinking", False)
-        v2_bs = 2 if ("27B" in args.judge_model or "32B" in args.judge_model or "35B" in args.judge_model) else vlm_bs
-        print(f"[V2.1 EVAL · AUDIT-V2] Loading VLM judge {args.judge_model} (enable_thinking={use_thinking}, bs={v2_bs})...", flush=True)
-        v2_judge = AuditV2VLMJudge(model_id=args.judge_model, device=device, enable_thinking=use_thinking)
+        judge_backend = getattr(args, "judge_backend", "auto")
+        print(f"[V2.1 EVAL · AUDIT-V2] Loading VLM judge {args.judge_model} (backend={judge_backend}, enable_thinking={use_thinking})...", flush=True)
+        v2_judge = create_audit_v2_judge(model_id=args.judge_model, backend=judge_backend, enable_thinking=use_thinking)
+        if getattr(v2_judge, "backend_name", "hf") == "vllm":
+            v2_bs = max(1, len(v2_img_groups))
+        else:
+            v2_bs = 4 if ("27B" in args.judge_model or "32B" in args.judge_model or "35B" in args.judge_model) else vlm_bs
         v2_raw = v2_judge.ask_batch_multiview_json(v2_img_groups, v2_prompts, batch_size=v2_bs)
         del v2_judge
         gc.collect()
@@ -2462,7 +2466,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--latent-stats-json", default="/workspace/caches/latent_stats_apache.json")
     ap.add_argument("--uncond-pt", default="/workspace/caches/core_v2_unified/text_3depth/uncond.pt")
     ap.add_argument("--out-dir", default="/workspace/runs/chicken_run_v21_phase0_audit")
-    ap.add_argument("--judge-model", default="Qwen/Qwen3.5-27B")
+    ap.add_argument("--judge-model", default="Qwen/Qwen3.5-27B-FP8")
+    ap.add_argument("--judge-backend", default="auto", choices=["auto", "vllm", "hf"])
     ap.add_argument("--audit-version", default="v2", choices=["v1", "v2"])
     ap.add_argument("--no-thinking", action="store_true", default=False)
     ap.add_argument("--owlv2-model", default="google/owlv2-base-patch16-ensemble")

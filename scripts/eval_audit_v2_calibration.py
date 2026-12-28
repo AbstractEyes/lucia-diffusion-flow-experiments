@@ -36,10 +36,12 @@ for _p in (str(_ROOT_DIR / "src"), str(_SCRIPTS_DIR)):
 import eval_v2_trait_weakness_battery as ev1
 from lucia_flow_exp.chicken_run.audit_v2 import (
     AuditV2VLMJudge,
+    AuditV2VLLMJudge,
     HARD_FP_STRESS_PROMPTS,
     OWLv2StructuralDetector,
     build_audit_v2_prompt,
     build_multiview_images,
+    create_audit_v2_judge,
     evaluate_against_human_benchmark,
     score_v2_verdict,
 )
@@ -528,10 +530,26 @@ def run_calibration(args: argparse.Namespace) -> int:
 
     # Stage 2 & 3: Score fresh tiles model-by-model (saving incremental per_model/<mid>.json checkpoints!)
     fresh_verdicts_by_pm: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    used_backend = args.judge_backend
     if fresh_tiles:
         t_vlm = time.monotonic()
-        print(f"[AUDIT-V2 CAL · STAGE 2] Loading VLM judge {args.judge_model} (enable_thinking={not args.no_thinking}, bs={args.batch_size})...", flush=True)
-        judge = AuditV2VLMJudge(model_id=args.judge_model, enable_thinking=(not args.no_thinking))
+        print(
+            f"[AUDIT-V2 CAL · STAGE 2] Loading VLM judge {args.judge_model} "
+            f"(backend={args.judge_backend}, enable_thinking={not args.no_thinking}, bs={args.batch_size})...",
+            flush=True,
+        )
+        judge = create_audit_v2_judge(
+            model_id=args.judge_model,
+            backend=args.judge_backend,
+            enable_thinking=(not args.no_thinking),
+            tensor_parallel_size=int(args.vllm_tp),
+            max_model_len=int(args.vllm_max_model_len),
+            max_num_seqs=int(args.vllm_max_num_seqs),
+            gpu_memory_utilization=float(args.vllm_gpu_util),
+            use_mtp=bool(args.vllm_mtp),
+        )
+        used_backend = getattr(judge, "backend_name", args.judge_backend)
+        is_vllm = used_backend == "vllm"
         bs = int(args.batch_size)
         done_global = 0
         total_fresh = len(fresh_tiles)
@@ -542,6 +560,7 @@ def run_calibration(args: argparse.Namespace) -> int:
                 models_in_fresh.append(t["model_id"])
 
         for mid in models_in_fresh:
+            t_mid = time.monotonic()
             m_tiles = [t for t in fresh_tiles if t["model_id"] == mid]
             image_groups: List[List[Image.Image]] = []
             prompts: List[str] = []
@@ -574,13 +593,15 @@ def run_calibration(args: argparse.Namespace) -> int:
                 prompts.append(pr)
                 valid_m.append(t)
 
+            # On vLLM, submit ALL tiles of the model in ONE continuous-batching pass so GPU stays saturated!
+            step_bs = len(valid_m) if is_vllm else bs
             m_per_tile: List[Dict[str, Any]] = []
-            for i0 in range(0, len(valid_m), bs):
-                i1 = min(len(valid_m), i0 + bs)
+            for i0 in range(0, len(valid_m), max(1, step_bs)):
+                i1 = min(len(valid_m), i0 + max(1, step_bs))
                 chunk_v = judge.ask_batch_multiview_json(
                     image_groups[i0:i1],
                     prompts[i0:i1],
-                    batch_size=bs,
+                    batch_size=max(1, step_bs),
                     max_new_tokens=int(args.max_new_tokens),
                 )
                 for t, rv in zip(valid_m[i0:i1], chunk_v):
@@ -611,16 +632,22 @@ def run_calibration(args: argparse.Namespace) -> int:
                         "v2_raw_verdict": scored,
                     })
                 done_global += (i1 - i0)
-                if done_global % max(bs, 24) == 0 or done_global == total_fresh or i1 == len(valid_m):
+                if is_vllm or done_global % max(bs, 24) == 0 or done_global == total_fresh or i1 == len(valid_m):
                     el = time.monotonic() - t_vlm
+                    m_el = time.monotonic() - t_mid
                     rate = el / max(1, done_global)
                     rem = (total_fresh - done_global) * rate / 60.0
-                    print(f"  [VLM {mid}] {done_global:3d}/{total_fresh} | {rate:.2f}s/tile | ETA={rem:.1f}m", flush=True)
+                    print(
+                        f"  [VLM:{used_backend} {mid}] {done_global:3d}/{total_fresh} | "
+                        f"model={m_el:.1f}s ({m_el/max(1,len(valid_m)):.2f}s/tile) | avg={rate:.2f}s/tile | ETA={rem:.1f}m",
+                        flush=True,
+                    )
 
             # Persist per-model checkpoint immediately!
             (pm_dir / f"{mid}.json").write_text(json.dumps({
                 "model_id": mid,
                 "judge_model": args.judge_model,
+                "judge_backend": used_backend,
                 "enable_thinking": not args.no_thinking,
                 "per_tile": m_per_tile,
             }, indent=2), encoding="utf-8")
@@ -681,6 +708,7 @@ def run_calibration(args: argparse.Namespace) -> int:
     report = {
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "judge_model": args.judge_model,
+        "judge_backend": used_backend,
         "enable_thinking": not args.no_thinking,
         "owlv2_model": None if args.skip_owlv2 else args.owlv2_model,
         "subset": args.subset,
@@ -698,6 +726,7 @@ def run_calibration(args: argparse.Namespace) -> int:
     print("\n================ AUDIT V1 vs AUDIT V2 CALIBRATION VERDICT ================", flush=True)
     print(json.dumps({
         "judge_model": args.judge_model,
+        "judge_backend": used_backend,
         "enable_thinking": not args.no_thinking,
         "wall_minutes": report["wall_minutes"],
         "n_total_tiles": len(per_tile_out),
@@ -720,7 +749,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--models", default="r3,arm0,arm1,arm2,arm3,arm4,arm5")
     ap.add_argument("--only-v1-fp", action="store_true")
     ap.add_argument("--max-tiles", type=int, default=0)
-    ap.add_argument("--judge-model", default="Qwen/Qwen3.5-27B")
+    ap.add_argument("--judge-model", default="Qwen/Qwen3.5-27B-FP8")
+    ap.add_argument("--judge-backend", default="auto", choices=["auto", "vllm", "hf"])
+    ap.add_argument("--vllm-tp", type=int, default=1)
+    ap.add_argument("--vllm-max-model-len", type=int, default=8192)
+    ap.add_argument("--vllm-max-num-seqs", type=int, default=64)
+    ap.add_argument("--vllm-gpu-util", type=float, default=0.88)
+    ap.add_argument("--vllm-mtp", action="store_true", default=False)
     ap.add_argument("--no-thinking", action="store_true")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--max-new-tokens", type=int, default=720)

@@ -203,3 +203,72 @@ def test_multiview_crops_and_evidence_first_prompt_order() -> None:
     kept = nms_boxes([{"box": [0, 0, 100, 100], "score": 0.9}, {"box": [5, 5, 98, 98], "score": 0.7}, {"box": [200, 200, 300, 300], "score": 0.8}], iou_thresh=0.4)
     assert len(kept) == 2
     assert len(HARD_FP_STRESS_PROMPTS) >= 25
+
+
+def test_vllm_judge_continuous_batch_and_forced_think_close() -> None:
+    from lucia_flow_exp.chicken_run.audit_v2 import AuditV2VLLMJudge
+
+    class _FakeProc:
+        def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False, enable_thinking=True):
+            n_img = sum(1 for c in msgs[0]["content"] if c["type"] == "image")
+            txt = [c["text"] for c in msgs[0]["content"] if c["type"] == "text"][0]
+            tail = "<think>\n" if enable_thinking else ""
+            return f"<{n_img}IMG> {txt[:40]} {tail}"
+
+    class _OutItem:
+        def __init__(self, text: str) -> None:
+            self.outputs = [type("O", (), {"text": text})()]
+
+    class _FakeLLM:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def generate(self, reqs, sampling_params=None, use_tqdm=False):
+            self.calls.append((reqs, sampling_params))
+            call_idx = len(self.calls)
+            if call_idx == 1:
+                # Tile 0 finishes cleanly; Tile 1 hits think cap mid-thought; Tile 2 hits think cap and will fail Phase 2
+                return [
+                    _OutItem('clean hand</think>\n{"anatomy_score": 0.95, "prompt_adherence_score": 0.95}'),
+                    _OutItem("Checking Image 2 upper body: extra 3rd arm clearly visible near elbow"),
+                    _OutItem("Still thinking endlessly..."),
+                ]
+            if call_idx == 2:
+                # Phase 2 forced `</think>\n{` continuations for tiles 1 and 2
+                return [
+                    _OutItem('"anatomy_score": 0.15, "extra_limb_detected": true}'),
+                    _OutItem("garbage non-json"),
+                ]
+            # Phase 3 batched direct JSON fallback for tile 2
+            return [_OutItem('{"anatomy_score": 0.40, "prompt_adherence_score": 0.50}')]
+
+    fake_llm = _FakeLLM()
+    judge = AuditV2VLLMJudge(
+        model_id="Qwen/Qwen3.5-27B-FP8",
+        enable_thinking=True,
+        llm_override=fake_llm,
+        processor_override=_FakeProc(),
+    )
+    im1 = Image.new("RGB", (64, 64), (10, 20, 30))
+    im2 = Image.new("RGB", (64, 64), (40, 50, 60))
+    im3 = Image.new("RGB", (64, 64), (70, 80, 90))
+    outs = judge.ask_batch_multiview_json(
+        [[im1], [im1, im2], [im1, im2, im3]],
+        ["p0", "p1", "p2"],
+        batch_size=3,
+    )
+    assert len(outs) == 3
+    assert outs[0]["anatomy_score"] == 0.95 and not outs[0].get("_forced_think_close")
+    assert outs[1]["anatomy_score"] == 0.15 and outs[1].get("_forced_think_close") is True
+    assert "3rd arm" in outs[1].get("_thought", "")
+    assert outs[2]["anatomy_score"] == 0.40 and outs[2].get("_retry_direct_json") is True
+    # Check multi_modal_data single-image vs multi-image list packing
+    c1_reqs = fake_llm.calls[0][0]
+    assert isinstance(c1_reqs[0]["multi_modal_data"]["image"], Image.Image)
+    assert isinstance(c1_reqs[1]["multi_modal_data"]["image"], list) and len(c1_reqs[1]["multi_modal_data"]["image"]) == 2
+    assert isinstance(c1_reqs[2]["multi_modal_data"]["image"], list) and len(c1_reqs[2]["multi_modal_data"]["image"]) == 3
+    # Phase 2 prompt must close </think>\n{ without duplicating <think>
+    c2_reqs = fake_llm.calls[1][0]
+    assert c2_reqs[0]["prompt"].endswith("\n</think>\n{")
+    assert c2_reqs[0]["prompt"].count("<think>") == 1
+
