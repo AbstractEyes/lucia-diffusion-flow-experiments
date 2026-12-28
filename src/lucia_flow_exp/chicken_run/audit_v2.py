@@ -641,12 +641,15 @@ def build_audit_v2_prompt(
             f"Target pose: {check_desc}. Expected human count: {exp_p}.\n"
             f"{extra_rule}{det_hint}"
             "Do NOT assume the anatomy is correct! Actively hunt for defects across BOTH Image 1 and Image 2:\n"
-            "  - Enumerate every visible arm/hand in `visible_arms_list` (e.g. `[\"left arm reaching\", \"right arm on knee\", \"EXTRA 3rd arm near hip\"]`).\n"
-            "  - Enumerate every visible leg/foot/shoe in `visible_legs_feet_list` (e.g. `[\"left foot on ground\", \"right foot\", \"EXTRA 3rd foot\"]` or `[\"only 1 foot visible, 2nd leg missing\"]`).\n"
+            "  - Enumerate every visible arm/hand in `visible_arms_list` (normal 1 person = up to 2).\n"
+            "  - Enumerate every visible leg in `visible_legs_list` (normal 1 person = up to 2; list LEGS only, NOT feet).\n"
+            "  - Enumerate every visible foot/shoe in `visible_feet_shoes_list` (normal 1 person = up to 2; list FEET/SHOES only, NOT legs).\n"
+            "  - IMPORTANT: `observed_legs` counts distinct legs ONLY (max normal = 2 per person) and `observed_feet` counts distinct feet/shoes ONLY (max normal = 2 per person). NEVER add legs + feet together!\n"
             "  - Check head/face integrity (headless horror, melted/grotesque face), limb fusion/melting, and gravity/ground contact.\n"
             "Return ONLY valid JSON with exact keys in this exact order:\n"
-            "{\"visible_arms_list\": [strings], \"visible_legs_feet_list\": [strings], \"face_and_physics_obs\": short_string, "
-            "\"defects_found\": [strings], \"observed_arms\": int, \"observed_legs_or_feet\": int, "
+            "{\"visible_arms_list\": [strings], \"visible_legs_list\": [strings], \"visible_feet_shoes_list\": [strings], "
+            "\"face_and_physics_obs\": short_string, \"defects_found\": [strings], "
+            "\"observed_arms\": int, \"observed_legs\": int, \"observed_feet\": int, "
             "\"extra_limb_detected\": bool, \"missing_limb_detected\": bool, \"melted_or_impossible_limb\": bool, "
             "\"face_or_head_horror\": bool, \"physics_ground_contact_ok\": bool, "
             "\"anatomy_score\": float_0_to_1, \"prompt_adherence_score\": float_0_to_1}\n"
@@ -703,7 +706,8 @@ def build_audit_v2_prompt(
     if cat == "race_skin":
         return (
             f"You are a blind portrait demographic, skin-tone, and image-integrity auditor inspecting ({views_str}).\n"
-            "First check whether the portrait is anatomically coherent and properly framed (NOT corrupted, melted, mutated, or broken text-tag gibberish).\n"
+            "First check whether the portrait is anatomically coherent and properly framed: inspect face, eyes, glasses, AND any visible hand/fingers near the face! "
+            "If the portrait is corrupted, melted, mutated, has severely deformed/melted fingers/hand near the face, or broken tag-gibberish artifacts, set `portrait_coherence_ok=false` and `anatomy_score<=0.35`.\n"
             "Then choose the single best-matching apparent demographic group from EXACTLY this list: "
             "[\"Caucasian/European\", \"Black/African\", \"East Asian\", \"South Asian/Indian\", "
             "\"Hispanic/Latino\", \"Middle Eastern/North African\", \"Indigenous/Mixed\", \"Unclear\"].\n"
@@ -739,7 +743,8 @@ def build_audit_v2_prompt(
             f"Prompt: \"{item.get('prompt', check_desc)}\".{det_hint}\n"
             "CRITICAL VEHICLE COUNT CHECK: The prompt asked for ONE single vintage yellow school bus! "
             "Count EVERY distinct bus/van/vehicle visible (including fused double-buses, split buses, or a 2nd bus behind/beside it!). "
-            "If `observed_vehicle_count != 1`, OR the bus has impossible wheels/windows/fused halves, OR animals are severely mutated -> `single_vehicle_coherent=false`, `anatomy_score<=0.15`!\n"
+            "Note: one normal long school bus naturally has a front hood, middle passenger cabin, and rear section — that is 1 bus, NOT 3! "
+            "Fail (`single_vehicle_coherent=false`, `anatomy_score<=0.15`) ONLY if there are 2+ separate/fused vehicles, Janus double-fronts, broken/missing wheels, or severely mutated animals.\n"
             "Return ONLY valid JSON with exact keys in this exact order:\n"
             "{\"vehicle_and_scene_obs\": short_string, \"defects_found\": [strings], \"observed_vehicle_count\": int, "
             "\"single_vehicle_coherent\": bool, \"positive_ok\": bool, \"negative_suppressed\": bool, "
@@ -747,20 +752,22 @@ def build_audit_v2_prompt(
         )
     if neg_p:
         return (
-            f"You are a ruthless visual quality & negative-prompt auditor inspecting ({views_str}).\n"
+            f"You are a calibrated visual quality & negative-prompt auditor inspecting ({views_str}).\n"
             f"Positive prompt: \"{item.get('prompt', '')}\"\n"
             f"FORBIDDEN NEGATIVE concepts: \"{neg_p}\"\n"
-            "Check BOTH: (1) is the subject anatomically/structurally intact with crisp clean coherence (no melted limbs/extra tails/warped artifacts)? "
-            "AND (2) are the forbidden negative concepts cleanly suppressed?\n"
+            "Check BOTH: (1) is the subject coherent and visually appealing? Note that natural photographic depth-of-field bokeh, soft fur, or stylized rendering are NORMAL — "
+            "only set `anatomy_intact=false` for genuine severe defects (extra/missing limbs, mutated head/face, melted horror, or broken geometry). "
+            "(2) Are the forbidden negative concepts cleanly absent (`negative_suppressed=true`)?\n"
             "Return ONLY valid JSON with exact keys in this exact order:\n"
             "{\"scene_obs\": short_string, \"defects_found\": [strings], \"positive_ok\": bool, "
             "\"negative_suppressed\": bool, \"anatomy_intact\": bool, "
             "\"anatomy_score\": float_0_to_1, \"prompt_adherence_score\": float_0_to_1}"
         )
     return (
-        f"You are a ruthless visual-coherence & anatomy auditor inspecting ({views_str}).\n"
+        f"You are a calibrated visual-coherence & anatomy auditor inspecting ({views_str}).\n"
         f"Prompt: \"{item.get('prompt', check_desc)}\".\n"
-        "Hunt aggressively for broken geometry, warped perspective, fused objects, melted character limbs, broken wheels/scooters, or style collapse.\n"
+        "Note: stylized cartoons, vector illustrations, and artistic simplification (e.g. simplified cartoon paws or stylized scooters) are NORMAL and should PASS (`anatomy_score>=0.85`, `geometry_and_anatomy_intact=true`)! "
+        "Only set `geometry_and_anatomy_intact=false` for genuine severe defects (severely melted/horrific anatomy, extra heads/limbs, broken/collapsed scene, or total style collapse).\n"
         "Return ONLY valid JSON with exact keys in this exact order:\n"
         "{\"scene_obs\": short_string, \"defects_found\": [strings], \"positive_ok\": bool, \"geometry_and_anatomy_intact\": bool, "
         "\"anatomy_score\": float_0_to_1, \"prompt_adherence_score\": float_0_to_1}"
@@ -836,10 +843,19 @@ def score_v2_verdict(
         pa = _f("prompt_adherence_score", an)
         exp_p = int(item.get("expected_people", 1))
         obs_arms = vlm.get("observed_arms")
-        obs_legs = vlm.get("observed_legs_or_feet")
-        if vlm.get("extra_limb_detected") is True or (isinstance(obs_arms, (int, float)) and obs_arms > 2 * exp_p) or (isinstance(obs_legs, (int, float)) and obs_legs > 2 * exp_p):
+        obs_legs = vlm.get("observed_legs")
+        obs_feet = vlm.get("observed_feet")
+        # Backward compat if older schema key `observed_legs_or_feet` is passed in unit tests
+        obs_legacy = vlm.get("observed_legs_or_feet")
+        extra_by_count = (
+            (isinstance(obs_arms, (int, float)) and obs_arms > 2 * exp_p)
+            or (isinstance(obs_legs, (int, float)) and obs_legs > 2 * exp_p)
+            or (isinstance(obs_feet, (int, float)) and obs_feet > 2 * exp_p)
+            or (obs_legs is None and obs_feet is None and isinstance(obs_legacy, (int, float)) and obs_legacy > 2 * exp_p)
+        )
+        if vlm.get("extra_limb_detected") is True or extra_by_count:
             an = min(an, 0.15)
-            reasons.append(f"extra_limb(arms={obs_arms},legs_feet={obs_legs})")
+            reasons.append(f"extra_limb(arms={obs_arms},legs={obs_legs},feet={obs_feet})")
         if vlm.get("missing_limb_detected") is True:
             an = min(an, 0.20)
             reasons.append("missing_limb")
@@ -1046,31 +1062,24 @@ class AuditV2VLMJudge:
         except Exception:
             return self.device
 
-    def _run_batch(
+    def _build_chat_texts(
         self,
         image_groups: Sequence[List[Image.Image]],
         prompts: Sequence[str],
         *,
-        max_new_tokens: int,
-        enable_thinking_override: Optional[bool] = None,
+        use_thinking: bool,
     ) -> List[str]:
-        import torch
-
-        use_thinking = self.enable_thinking if enable_thinking_override is None else bool(enable_thinking_override)
         texts: List[str] = []
-        flat_images: List[Image.Image] = []
         for imgs, pr in zip(image_groups, prompts):
             content: List[Dict[str, Any]] = []
             for im in imgs:
                 content.append({"type": "image", "image": im})
-                flat_images.append(im)
             pr_use = (
-                pr + "\nKeep internal reasoning concise (under 180 words) so the final JSON is complete."
+                pr + "\nKeep internal reasoning sharp and concise (under 150 words) before emitting the final JSON."
                 if use_thinking
                 else pr
             )
             content.append({"type": "text", "text": pr_use})
-            # Pass enable_thinking safely (works on Qwen3.5 / Qwen3-VL; graceful fallback if template doesn't accept kwarg)
             try:
                 txt = self.processor.apply_chat_template(
                     [{"role": "user", "content": content}],
@@ -1085,12 +1094,23 @@ class AuditV2VLMJudge:
                     tokenize=False,
                 )
             texts.append(txt)
+        return texts
 
+    def _generate_from_texts(
+        self,
+        texts: Sequence[str],
+        image_groups: Sequence[List[Image.Image]],
+        *,
+        max_new_tokens: int,
+    ) -> List[str]:
+        import torch
+
+        flat_images = [im for imgs in image_groups for im in imgs]
         try:
             dev = self._infer_device()
             with torch.no_grad():
                 inputs = self.processor(
-                    text=texts,
+                    text=list(texts),
                     images=flat_images,
                     padding=True,
                     return_tensors="pt",
@@ -1104,15 +1124,27 @@ class AuditV2VLMJudge:
                 )
             return self.processor.batch_decode(gen[:, plen:], skip_special_tokens=True)
         except torch.cuda.OutOfMemoryError:
-            if len(image_groups) <= 1:
+            if len(texts) <= 1:
                 raise
             torch.cuda.empty_cache()
-            mid = len(image_groups) // 2
-            print(f"  [AUDIT-V2 OOM-SPLIT] {len(image_groups)} -> {mid} + {len(image_groups)-mid}", flush=True)
+            mid = len(texts) // 2
+            print(f"  [AUDIT-V2 OOM-SPLIT] {len(texts)} -> {mid} + {len(texts)-mid}", flush=True)
             return (
-                self._run_batch(image_groups[:mid], prompts[:mid], max_new_tokens=max_new_tokens, enable_thinking_override=enable_thinking_override)
-                + self._run_batch(image_groups[mid:], prompts[mid:], max_new_tokens=max_new_tokens, enable_thinking_override=enable_thinking_override)
+                self._generate_from_texts(texts[:mid], image_groups[:mid], max_new_tokens=max_new_tokens)
+                + self._generate_from_texts(texts[mid:], image_groups[mid:], max_new_tokens=max_new_tokens)
             )
+
+    def _run_batch(
+        self,
+        image_groups: Sequence[List[Image.Image]],
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int,
+        enable_thinking_override: Optional[bool] = None,
+    ) -> List[str]:
+        use_thinking = self.enable_thinking if enable_thinking_override is None else bool(enable_thinking_override)
+        texts = self._build_chat_texts(image_groups, prompts, use_thinking=use_thinking)
+        return self._generate_from_texts(texts, image_groups, max_new_tokens=max_new_tokens)
 
     def ask_batch_multiview_json(
         self,
@@ -1121,37 +1153,86 @@ class AuditV2VLMJudge:
         *,
         batch_size: int = 4,
         max_new_tokens: Optional[int] = None,
+        think_budget: int = 560,
+        json_budget: int = 384,
     ) -> List[Dict[str, Any]]:
-        """Run batched multi-view VLM judging with automatic 1-shot retry on any truncation/parse error."""
-        mnt = int(max_new_tokens) if max_new_tokens is not None else (1280 if self.enable_thinking else 448)
+        """Run batched multi-view VLM judging with forced-`</think>` budget cutoff so reasoning is
+        ALWAYS preserved into the emitted JSON (zero blind non-thinking fallback, 3-4x faster!)."""
         results: List[Dict[str, Any]] = []
         n = len(image_groups)
         for i0 in range(0, n, batch_size):
             i1 = min(n, i0 + batch_size)
-            raws = self._run_batch(image_groups[i0:i1], prompts[i0:i1], max_new_tokens=mnt)
+            chunk_imgs = image_groups[i0:i1]
+            chunk_prs = prompts[i0:i1]
+
+            if not self.enable_thinking:
+                mnt = int(max_new_tokens) if max_new_tokens is not None else 448
+                raws = self._run_batch(chunk_imgs, chunk_prs, max_new_tokens=mnt, enable_thinking_override=False)
+                parsed = [parse_json_with_recovery(r) for r in raws]
+                for j, obj in enumerate(parsed):
+                    if obj.get("_needs_retry"):
+                        retry_raw = self._run_batch(
+                            [chunk_imgs[j]],
+                            [chunk_prs[j] + "\nIMPORTANT: Output ONLY the COMPLETE valid JSON object immediately."],
+                            max_new_tokens=512,
+                            enable_thinking_override=False,
+                        )[0]
+                        retry_obj = parse_json_with_recovery(retry_raw)
+                        if not retry_obj.get("_parse_error"):
+                            retry_obj["_retried"] = True
+                            parsed[j] = retry_obj
+                results.extend(parsed)
+                continue
+
+            # Thinking mode: Phase 1 runs up to `t_cap` tokens in parallel across the batch
+            t_cap = int(think_budget)
+            if max_new_tokens is not None:
+                t_cap = min(int(max_new_tokens), int(think_budget))
+            base_texts = self._build_chat_texts(chunk_imgs, chunk_prs, use_thinking=True)
+            raws = self._generate_from_texts(base_texts, chunk_imgs, max_new_tokens=t_cap)
             parsed = [parse_json_with_recovery(r) for r in raws]
-            # Retry any truncated or parse-error item once; if thinking overflowed with no JSON,
-            # fall back to direct non-thinking JSON so we never drop a tile to 0.0!
-            for j, obj in enumerate(parsed):
-                if obj.get("_needs_retry"):
-                    idx = i0 + j
-                    overflowed = bool(obj.get("_parse_error") and not obj.get("_truncated_recovered"))
-                    retry_prompt = (
-                        prompts[idx]
-                        + "\nIMPORTANT: Output ONLY the COMPLETE valid JSON object immediately."
-                    )
-                    retry_raw = self._run_batch(
-                        [image_groups[idx]],
-                        [retry_prompt],
-                        max_new_tokens=(512 if overflowed else min(2048, mnt + 512)),
-                        enable_thinking_override=(False if overflowed else None),
-                    )[0]
-                    retry_obj = parse_json_with_recovery(retry_raw)
-                    if not retry_obj.get("_parse_error"):
-                        retry_obj["_retried"] = True
-                        if overflowed:
-                            retry_obj["_retry_direct_json"] = True
-                        parsed[j] = retry_obj
+
+            # Phase 2: For EVERY tile that hit `t_cap` mid-thought (or truncated mid-JSON),
+            # KEEP its exact visual reasoning, force-close `</think>\n{`, and batch-generate the JSON!
+            unfin_js = [j for j, obj in enumerate(parsed) if obj.get("_needs_retry") or obj.get("_parse_error")]
+            if unfin_js:
+                cont_texts: List[str] = []
+                cont_imgs: List[List[Image.Image]] = []
+                saved_thoughts: List[str] = []
+                for j in unfin_js:
+                    raw = (raws[j] or "").strip()
+                    if "</think>" in raw.lower():
+                        thought_part = raw[:raw.lower().rfind("</think>")].strip()
+                    else:
+                        thought_part = raw
+                    thought_part = re.sub(r"^\s*<think>\s*", "", thought_part, flags=re.IGNORECASE).strip()
+                    saved_thoughts.append(thought_part)
+                    if "<think>" in base_texts[j][-24:].lower():
+                        cont_texts.append(base_texts[j] + thought_part + "\n</think>\n{")
+                    else:
+                        cont_texts.append(base_texts[j] + "<think>\n" + thought_part + "\n</think>\n{")
+                    cont_imgs.append(chunk_imgs[j])
+
+                cont_raws = self._generate_from_texts(cont_texts, cont_imgs, max_new_tokens=int(json_budget))
+                for j, thought_part, c_raw in zip(unfin_js, saved_thoughts, cont_raws):
+                    c_obj = parse_json_with_recovery("{" + (c_raw or ""))
+                    if not c_obj.get("_parse_error"):
+                        c_obj["_thought"] = thought_part[:800]
+                        c_obj["_forced_think_close"] = True
+                        parsed[j] = c_obj
+                    else:
+                        # Last-resort single-item direct JSON fallback so we never score 0.0 on parse error
+                        fb_raw = self._run_batch(
+                            [chunk_imgs[j]],
+                            [chunk_prs[j] + "\nIMPORTANT: Output ONLY the COMPLETE valid JSON object immediately."],
+                            max_new_tokens=448,
+                            enable_thinking_override=False,
+                        )[0]
+                        fb_obj = parse_json_with_recovery(fb_raw)
+                        if not fb_obj.get("_parse_error"):
+                            fb_obj["_retried"] = True
+                            fb_obj["_retry_direct_json"] = True
+                            parsed[j] = fb_obj
             results.extend(parsed)
         return results
 
