@@ -80,21 +80,23 @@ def _is_sidecar_param(name: str) -> bool:
 
 
 def _patchify_4d(x: torch.Tensor, patch_size: int = 2) -> Tuple[torch.Tensor, int, int]:
+    """Canonical UnifiedFlowDiT C007 patchify: (B, C, H, W) -> (B, gh*gw, C*p*p) in (C, p, p) order."""
     B, C, H, W = x.shape
     gh, gw = H // patch_size, W // patch_size
     tok = (
-        x.view(B, C, gh, patch_size, gw, patch_size)
-        .permute(0, 2, 4, 3, 5, 1)
-        .reshape(B, gh * gw, patch_size * patch_size * C)
+        x.reshape(B, C, gh, patch_size, gw, patch_size)
+        .permute(0, 2, 4, 1, 3, 5)
+        .reshape(B, gh * gw, C * patch_size * patch_size)
     )
     return tok, gh, gw
 
 
 def _unpatchify_tok(tok: torch.Tensor, gh: int, gw: int, channels: int = 32, patch_size: int = 2) -> torch.Tensor:
+    """Canonical UnifiedFlowDiT C007 unpatchify: (B, gh*gw, C*p*p) -> (B, C, gh*p, gw*p)."""
     B = tok.shape[0]
     return (
-        tok.view(B, gh, gw, patch_size, patch_size, channels)
-        .permute(0, 5, 1, 3, 2, 4)
+        tok.reshape(B, gh, gw, channels, patch_size, patch_size)
+        .permute(0, 3, 1, 4, 2, 5)
         .reshape(B, channels, gh * patch_size, gw * patch_size)
     )
 
@@ -443,6 +445,7 @@ def main() -> int:
     ap.add_argument("--hf-upload-repo", default="AbstractPhil/lucia-diffusion-chicken-run-v2")
     ap.add_argument("--upload-hf", action="store_true", default=True)
     ap.add_argument("--no-upload-hf", dest="upload_hf", action="store_false")
+    ap.add_argument("--fast-stacked-quant-only", action="store_true", default=False)
     args = ap.parse_args()
 
     t_start = time.monotonic()
@@ -745,43 +748,88 @@ def main() -> int:
         flush=True,
     )
 
-    del dit, probe_batches, ema_shadow, val_txt, val_vis, val_data
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    # 7B. Full Core v2 256-Holdout Gate (quant + all 7 1024px sheets R1-R5, S1-S2) on STACKED (Sidecar + Sigma OP-LoRA)!
+    # 7B. Core v2 256-Holdout Gate on STACKED (SceneDoc Sidecar + Sigma OP-LoRA Proto v1)!
     stacked_eval_dir = out_dir / "eval_core_v2_stacked_sigma_plus_scenedoc"
     stacked_eval_dir.mkdir(parents=True, exist_ok=True)
     has_sigma = bool(args.sigma_oplora_adapter and Path(args.sigma_oplora_adapter).is_file())
     eval_label = "STACKED (SceneDoc Sidecar + Sigma OP-LoRA Proto v1)" if has_sigma else "SceneDoc Sidecar ONLY"
-    print(f"\n=== [EVAL B/2] Full Core v2 256-Holdout Gate + 7 Sheets: {eval_label} ===", flush=True)
+    quant_stacked: Optional[Dict[str, Any]] = None
 
-    orig_load = td.load_resume_weights
+    if args.fast_stacked_quant_only:
+        if has_sigma:
+            print(f"\n=== [EVAL B/2 FAST] Core v2 256-Holdout Quant (in-place): {eval_label} ===", flush=True)
+            from lucia_flow_exp.chicken_run.sigma_oplora import apply_any_oplora_adapters
+            a_info = apply_any_oplora_adapters(
+                dit,
+                [(str(args.sigma_oplora_adapter), 1.0)],
+                hf_token=hf_tok or None,
+                expected_parent_sha256=parent_sha,
+                sigma_band_scales=(1.0, 1.0, 1.0),
+            )
+            print(f"  [STACKED-INPLACE] Composed Sigma OP-LoRA: {a_info}", flush=True)
+            dit.eval()
+            quant_stacked = c3.evaluate_paired_val_mse_for_model(
+                dit, val_data, unc_e, unc_m, has_reasoning_toggle=True, device=device, batch_size=4,
+            )
+            (stacked_eval_dir / "quant_256_stacked_sigma_plus_scenedoc.json").write_text(
+                json.dumps(quant_stacked, indent=2), encoding="utf-8"
+            )
+            print(
+                f"  [QUANT STACKED] 3D_OFF_deep={quant_stacked['matched_geometry_3d_off']['mean_mse_exact']['deep']:.6f} "
+                f"3D_ON_deep={quant_stacked['matched_geometry_3d_on']['mean_mse_exact']['deep']:.6f} "
+                f"mono_off={quant_stacked['matched_geometry_3d_off']['strict_monotonic_chain']} "
+                f"cf1={quant_stacked['cf1_shuffled_depth_label']['paired_deep_lbl_vs_quick_lbl']['mean_delta_exact']:.2e}",
+                flush=True,
+            )
+        del dit, probe_batches, ema_shadow, val_txt, val_vis, val_data
+        gc.collect()
+        torch.cuda.empty_cache()
+    else:
+        del dit, probe_batches, ema_shadow, val_txt, val_vis, val_data
+        gc.collect()
+        torch.cuda.empty_cache()
+        print(f"\n=== [EVAL B/2] Full Core v2 256-Holdout Gate + 7 Sheets: {eval_label} ===", flush=True)
 
-    def _load_parent_plus_sidecar(m_obj, ckpt_s, hf_token=None, **kw):
-        res = orig_load(m_obj, ckpt_s, hf_token=hf_token, **kw)
-        info_sc = apply_scenedoc_sidecar_in_place(m_obj, sidecar_nvme, expected_parent_sha256=parent_sha)
-        print(f"  [STACKED-COMPOSE] Applied SceneDoc NorMuon Sidecar ({info_sc['loaded_tensors']} tensors) onto parent!", flush=True)
-        return res
+        orig_load = td.load_resume_weights
 
-    td.load_resume_weights = _load_parent_plus_sidecar
-    try:
-        v2t.evaluate_v2_stage_gate(
-            ckpt_path=parent_p,
-            cache_root=cache_root,
-            mean_32=mean_32,
-            std_32=std_32,
-            stage="1024",
-            arch=args.arch,
-            flow_shift=float(args.flow_shift),
-            out_dir=stacked_eval_dir,
-            device=device,
-            hf_token=hf_tok,
-            oplora_adapters=([(str(args.sigma_oplora_adapter), 1.0)] if has_sigma else ()),
-            sigma_band_scales=(1.0, 1.0, 1.0),
-        )
-    finally:
-        td.load_resume_weights = orig_load
+        def _load_parent_plus_sidecar(m_obj, ckpt_s, hf_token=None, **kw):
+            res = orig_load(m_obj, ckpt_s, hf_token=hf_token, **kw)
+            info_sc = apply_scenedoc_sidecar_in_place(m_obj, sidecar_nvme, expected_parent_sha256=parent_sha)
+            print(f"  [STACKED-COMPOSE] Applied SceneDoc NorMuon Sidecar ({info_sc['loaded_tensors']} tensors) onto parent!", flush=True)
+            return res
+
+        td.load_resume_weights = _load_parent_plus_sidecar
+        try:
+            res_gate = v2t.evaluate_v2_stage_gate(
+                ckpt_path=parent_p,
+                cache_root=cache_root,
+                mean_32=mean_32,
+                std_32=std_32,
+                stage="1024",
+                arch=args.arch,
+                flow_shift=float(args.flow_shift),
+                out_dir=stacked_eval_dir,
+                device=device,
+                hf_token=hf_tok,
+                oplora_adapters=([(str(args.sigma_oplora_adapter), 1.0)] if has_sigma else ()),
+                sigma_band_scales=(1.0, 1.0, 1.0),
+            )
+            if isinstance(res_gate, dict) and "quant" in res_gate:
+                quant_stacked = res_gate["quant"]
+        finally:
+            td.load_resume_weights = orig_load
+
+    def _q_sum(qd: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not qd:
+            return None
+        return {
+            "3d_off_mse": qd["matched_geometry_3d_off"]["mean_mse_exact"],
+            "3d_on_mse": qd["matched_geometry_3d_on"]["mean_mse_exact"],
+            "strict_mono_off": qd["matched_geometry_3d_off"]["strict_monotonic_chain"],
+            "strict_mono_on": qd["matched_geometry_3d_on"]["strict_monotonic_chain"],
+            "cf1_deep_vs_quick": qd["cf1_shuffled_depth_label"]["paired_deep_lbl_vs_quick_lbl"]["mean_delta_exact"],
+            "cf3_obs_vs_abs": qd["cf3_optics_observed_absent_muted"]["paired_observed_vs_absent"]["mean_delta_exact"],
+        }
 
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -802,33 +850,31 @@ def main() -> int:
         "spectra_after": spec_after,
         "counterfactual_before": cf_before,
         "counterfactual_after": cf_after,
-        "quant_256_sidecar_only_summary": {
-            "3d_off_mse": quant_sidecar_only["matched_geometry_3d_off"]["mean_mse_exact"],
-            "3d_on_mse": quant_sidecar_only["matched_geometry_3d_on"]["mean_mse_exact"],
-            "strict_mono_off": quant_sidecar_only["matched_geometry_3d_off"]["strict_monotonic_chain"],
-            "strict_mono_on": quant_sidecar_only["matched_geometry_3d_on"]["strict_monotonic_chain"],
-            "cf1_deep_vs_quick": quant_sidecar_only["cf1_shuffled_depth_label"]["paired_deep_lbl_vs_quick_lbl"]["mean_delta_exact"],
-            "cf3_obs_vs_abs": quant_sidecar_only["cf3_optics_observed_absent_muted"]["paired_observed_vs_absent"]["mean_delta_exact"],
-        },
+        "quant_256_sidecar_only_summary": _q_sum(quant_sidecar_only),
+        "quant_256_stacked_summary": _q_sum(quant_stacked),
     }
     rep_p = out_dir / "scenedoc_normuon_revival_report.json"
     rep_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n[REPORT SAVED] {rep_p}", flush=True)
 
+    sc_deep_mse = float(quant_sidecar_only["matched_geometry_3d_off"]["mean_mse_exact"]["deep"])
     if hf_tok and args.upload_hf:
-        try:
-            from huggingface_hub import HfApi
-            api = HfApi(token=hf_tok)
-            api.upload_file(
-                path_or_fileobj=str(sidecar_nvme),
-                path_in_repo="loras/v21_scenedoc_normuon_sidecar_v1/v21_scenedoc_normuon_sidecar_v1.safetensors",
-                repo_id=str(args.hf_upload_repo),
-                repo_type="model",
-                commit_message="Add standalone Frozen-Trunk SceneDoc NorMuon Revival sidecar (geofractal_scenedoc_sidecar_v1)",
-            )
-            print(f"[HF] Uploaded standalone SceneDoc NorMuon sidecar -> {args.hf_upload_repo}/loras/v21_scenedoc_normuon_sidecar_v1/", flush=True)
-        except Exception as exc:
-            print(f"[HF WARN] {exc}", flush=True)
+        if sc_deep_mse <= 0.66255:
+            try:
+                from huggingface_hub import HfApi
+                api = HfApi(token=hf_tok)
+                api.upload_file(
+                    path_or_fileobj=str(sidecar_nvme),
+                    path_in_repo="loras/v21_scenedoc_normuon_sidecar_v1/v21_scenedoc_normuon_sidecar_v1.safetensors",
+                    repo_id=str(args.hf_upload_repo),
+                    repo_type="model",
+                    commit_message="Add standalone Frozen-Trunk SceneDoc NorMuon Revival sidecar (geofractal_scenedoc_sidecar_v1)",
+                )
+                print(f"[HF] Uploaded standalone SceneDoc NorMuon sidecar -> {args.hf_upload_repo}/loras/v21_scenedoc_normuon_sidecar_v1/", flush=True)
+            except Exception as exc:
+                print(f"[HF WARN] {exc}", flush=True)
+        else:
+            print(f"[HF GATE BLOCKED] Sidecar 3D_OFF_deep={sc_deep_mse:.6f} > 0.66255; skipping HF upload (saved on /workspace only).", flush=True)
 
     print(f"[SCENEDOC NORMUON REVIVAL COMPLETE] total={((time.monotonic()-t_start)/60.0):.1f}m", flush=True)
     return 0
