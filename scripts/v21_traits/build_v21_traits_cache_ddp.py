@@ -921,8 +921,21 @@ def run_phase_text(args: argparse.Namespace) -> int:
         }
 
     t0 = time.monotonic()
+    quar_cache: Dict[str, set[str]] = {}
     for si, sp in enumerate(pending):
         sid = int(sp["shard_id"])
+        split_name = str(sp["split_name"])
+        if split_name not in quar_cache:
+            qset: set[str] = set()
+            pq_parent = Path(sp["parquet_path"]).parent if sp.get("parquet_path") else None
+            if pq_parent is not None:
+                qp = pq_parent / "_quarantine_sample_ids.json"
+                if qp.is_file():
+                    qobj = json.loads(qp.read_text(encoding="utf-8"))
+                    qset = {str(x).strip() for x in (qobj.get("sample_ids") or ()) if str(x).strip()}
+            quar_cache[split_name] = qset
+        q_sids = quar_cache[split_name]
+
         rows = pq.read_table(meta_dir / f"s{sid:04d}_seg_cap.parquet").to_pylist()
         tags_c, tags_o = _enc_ragged([str(r["short_tags"]) for r in rows])
         plain_c, plain_o = _enc_ragged([str(r["plain_caption"]) for r in rows])
@@ -931,13 +944,16 @@ def run_phase_text(args: argparse.Namespace) -> int:
         sq = _enc_scenedocs([str(r["scenedoc_quick"]) for r in rows], "simple")
         sm = _enc_scenedocs([str(r["scenedoc_medium"]) for r in rows], "medium")
         sd = _enc_scenedocs([str(r["scenedoc_deep"]) for r in rows], "deep")
+        row_sids = [str(r.get("sample_id") or "") for r in rows]
+        base_ws = [0.0 if (rsid and rsid in q_sids) else float(r["base_weight"]) for r, rsid in zip(rows, row_sids)]
 
         _atomic_torch_save({
             "shard_id": torch.tensor(sid, dtype=torch.int32),
-            "split_name": str(sp["split_name"]),
-            "base_weight": torch.tensor([float(r["base_weight"]) for r in rows], dtype=torch.float32),
-            "trie_leaves": [str(r["trie_leaf"] or r["gap_bucket"] or sp["split_name"]) for r in rows],
-            "trie_pillars": [str(r["trie_pillar"] or sp["split_name"]) for r in rows],
+            "split_name": split_name,
+            "sample_ids": row_sids,
+            "base_weight": torch.tensor(base_ws, dtype=torch.float32),
+            "trie_leaves": [str(r["trie_leaf"] or r["gap_bucket"] or split_name) for r in rows],
+            "trie_pillars": [str(r["trie_pillar"] or split_name) for r in rows],
             "complexity_tier": torch.tensor([int(r["complexity_tier"]) for r in rows], dtype=torch.uint8),
             "maskable_fraction": torch.tensor([float(r["maskable_fraction"]) for r in rows], dtype=torch.float32),
             "tags_cond": tags_c, "tags_offsets": tags_o,

@@ -391,3 +391,121 @@ def test_standalone_oplora_adapter_matches_merged_and_multi_lora_stack(tmp_path:
         ("hf://AbstractPhil/repo/loras/c.safetensors", 1.0),
     ]
 
+
+def test_v21_trait_store_and_apply_quarantine_end_to_end(tmp_path: Path) -> None:
+    """End-to-end test: apply_v21_quarantine zeroes base_weight + writes manifests, and V21TraitWindowedStore skips quarantined rows."""
+    import io
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+    from scripts.v21_traits.apply_v21_quarantine import apply_quarantine, parse_row_target
+    from lucia_flow_exp.chicken_run.v21_trait_store import _load_v21_quarantine
+
+    ds_root = tmp_path / "datasets"
+    cache_root = tmp_path / "cache"
+    split_dir = ds_root / "v21_synth_hands_apache"
+    split_dir.mkdir(parents=True)
+    (cache_root / "meta").mkdir(parents=True)
+    (cache_root / "text_v21").mkdir(parents=True)
+
+    # Create tiny synthetic WebP image
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (180, 120, 90)).save(buf, format="WEBP")
+    webp_bytes = buf.getvalue()
+
+    pq_p = split_dir / "shard_00006.parquet"
+    rows = [
+        {
+            "sample_id": "hand_bad_0000",
+            "dhash64": "abcd1234",
+            "domain": "anime",
+            "trie_leaf": "foreshortened_reach",
+            "trie_pillar": "hands",
+            "helper_caption": "six finger anime reach",
+            "qc_json": json.dumps({"hand_crop_box": [8, 8, 56, 56]}),
+            "image_webp": webp_bytes,
+        },
+        {
+            "sample_id": "hand_good_0001",
+            "dhash64": "ef567890",
+            "domain": "photo",
+            "trie_leaf": "open_palm",
+            "trie_pillar": "hands",
+            "helper_caption": "clean five finger palm",
+            "qc_json": json.dumps({"hand_crop_box": [4, 4, 60, 60]}),
+            "image_webp": webp_bytes,
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), pq_p)
+    pq.write_table(
+        pa.Table.from_pylist([{"sample_id": r["sample_id"]} for r in rows]),
+        cache_root / "meta" / "s0017_seg_cap.parquet",
+    )
+    (cache_root / "shard_specs.json").write_text(
+        json.dumps([{"shard_id": 17, "split_name": "v21_synth_hands_apache", "parquet_path": str(pq_p), "n_rows": 2}]),
+        encoding="utf-8",
+    )
+    torch.save(
+        {
+            "shard_id": torch.tensor(17, dtype=torch.int32),
+            "split_name": "v21_synth_hands_apache",
+            "base_weight": torch.tensor([2.2, 2.2], dtype=torch.float32),
+            "trie_leaves": ["foreshortened_reach", "open_palm"],
+        },
+        cache_root / "text_v21" / "s0017.pt",
+    )
+
+    verify_dir = tmp_path / "verify"
+    t_parsed = parse_row_target("v21_synth_hands_apache/shard_00006.parquet:0")
+    receipt = apply_quarantine(
+        dataset_root=ds_root,
+        cache_root=cache_root,
+        targets=[t_parsed],
+        reason="human_audit_extra_finger_polydactyly",
+        verify_dir=verify_dir,
+    )
+    assert receipt["resolved_count"] == 1
+    assert receipt["records"][0]["sample_id"] == "hand_bad_0000"
+    assert receipt["records"][0]["cache_shard_id"] == 17
+    assert receipt["records"][0]["cache_meta_sample_id_match"] is True
+    assert Path(receipt["records"][0]["verify_crop_path"]).is_file()
+    assert Path(receipt["records"][0]["verify_full_path"]).is_file()
+
+    # Check text_v21/s0017.pt base_weight zeroed on row 0 and preserved on row 1
+    txt_after = torch.load(cache_root / "text_v21" / "s0017.pt", map_location="cpu", weights_only=False)
+    assert float(txt_after["base_weight"][0].item()) == 0.0
+    assert abs(float(txt_after["base_weight"][1].item()) - 2.2) < 1e-6
+
+    # Check split manifest & cache quarantine manifest + V21TraitWindowedStore enforcement
+    q_rows, q_sids = _load_v21_quarantine(cache_root / "quarantine_rows.json")
+    assert q_rows == {17: {0}}
+    assert q_sids == {"hand_bad_0000"}
+
+    store = object.__new__(V21TraitWindowedStore)
+    store.rank = 0
+    store.split_weight_mults = {"v21_synth_hands_apache": 1.0}
+    store.leaf_weight_mults = {}
+    store._quarantined_shard_rows = q_rows
+    store._quarantined_sample_ids = q_sids
+    store._lock = __import__("threading").Lock()
+    store._tel_active_draws = 0
+    store._tel_donor_draws = 0
+    store._tel_sub_draws = 0
+    store._tel_req_buckets = collections.Counter()
+    store._tel_deliv_buckets = collections.Counter()
+    store._tel_split_draws = collections.Counter()
+    store._tel_leaf_draws = collections.Counter()
+
+    # Even if an un-zeroed shard still had base_weight=2.2 on row 0, quarantine_rows.json forces weight=0.0!
+    sh = _make_fake_v21_shard(17, "v21_synth_hands_apache", [("1024x1024", "foreshortened_reach", 2.2), ("1024x1024", "open_palm", 2.2)])
+    sh.sample_ids = ["hand_bad_0000", "hand_good_0001"]
+    store._active = collections.deque([sh])
+    store._pinned_donors = {}
+    store._rebuild_active_tables()
+    assert len(store._bucket_entries["1024x1024"]) == 1
+    assert store._bucket_entries["1024x1024"][0][1] == 1
+    assert store.realized_telemetry()["quarantined_shard_rows"] == 1
+    assert store.realized_telemetry()["quarantined_sample_ids"] == 1
+
+

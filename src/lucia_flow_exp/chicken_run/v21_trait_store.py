@@ -48,7 +48,7 @@ from lucia_flow_exp.imprint_3d.metrics_3d import coarsen_undertone_to_soft_blob
 
 
 class _LoadedV21Shard:
-    __slots__ = ("shard_id", "split_name", "vis", "geo", "txt", "weights", "leaves", "lat_row_pos")
+    __slots__ = ("shard_id", "split_name", "vis", "geo", "txt", "weights", "leaves", "sample_ids", "lat_row_pos")
 
     def __init__(self, shard_id: int, split_name: str, vis: Dict[str, Any], geo: Dict[str, Any], txt: Dict[str, Any]) -> None:
         self.shard_id = int(shard_id)
@@ -58,6 +58,7 @@ class _LoadedV21Shard:
         self.txt = txt
         self.weights: np.ndarray = np.asarray(txt["base_weight"].tolist(), dtype=np.float64)
         self.leaves: List[str] = [str(x) for x in txt.get("trie_leaves", [])]
+        self.sample_ids: List[str] = [str(x) for x in txt.get("sample_ids", [])]
         self.lat_row_pos: Dict[int, Tuple[str, int]] = {}
         for bname, pos_t in vis["row_indices_by_bucket"].items():
             for pos_i, loc_r in enumerate(pos_t.tolist()):
@@ -73,6 +74,23 @@ def _load_one_v21_shard(cache_root: Path, shard_id: int, split_name: str) -> _Lo
     geo = safe_torch_load_from_fuse(geo_p, weights_only=True, persist_nvme_subdir="v21_traits")
     txt = safe_torch_load_from_fuse(txt_p, weights_only=False, persist_nvme_subdir="v21_traits")
     return _LoadedV21Shard(shard_id, split_name, vis, geo, txt)
+
+
+def _load_v21_quarantine(path: Optional[Path]) -> Tuple[Dict[int, set[int]], set[str]]:
+    """Load optional per-row / per-sample_id quarantine manifest (`quarantine_rows.json`)."""
+    shard_rows: Dict[int, set[int]] = {}
+    sample_ids: set[str] = set()
+    if path is None or not Path(path).is_file():
+        return shard_rows, sample_ids
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    for k, rows in (data.get("excluded_shard_rows") or {}).items():
+        sid = int(k)
+        shard_rows[sid] = {int(r) for r in (rows or ())}
+    for s in (data.get("excluded_sample_ids") or ()):
+        ss = str(s).strip()
+        if ss:
+            sample_ids.add(ss)
+    return shard_rows, sample_ids
 
 
 class V21TraitWindowedStore:
@@ -94,6 +112,7 @@ class V21TraitWindowedStore:
         leaf_weight_mults: Optional[Mapping[str, float]] = None,
         bg_teacher_weight: float = 0.10,
         roi_power: float = 1.0,
+        quarantine_rows_path: Optional[Path] = None,
     ) -> None:
         self.cache_root = Path(cache_root)
         self.rank = int(rank)
@@ -104,6 +123,15 @@ class V21TraitWindowedStore:
         self.leaf_weight_mults = {str(k): float(v) for k, v in (leaf_weight_mults or {}).items()}
         self.bg_teacher_weight = float(bg_teacher_weight)
         self.roi_power = max(0.5, float(roi_power))
+        q_path = Path(quarantine_rows_path) if quarantine_rows_path is not None else (self.cache_root / "quarantine_rows.json")
+        self._quarantined_shard_rows, self._quarantined_sample_ids = _load_v21_quarantine(q_path)
+        if self.rank == 0 and (self._quarantined_shard_rows or self._quarantined_sample_ids):
+            n_qr = sum(len(v) for v in self._quarantined_shard_rows.values())
+            print(
+                f"  [TRAIT-QUARANTINE] Active from {q_path}: "
+                f"{n_qr} shard-row exclusions, {len(self._quarantined_sample_ids)} sample_id exclusions",
+                flush=True,
+            )
 
         unc = safe_torch_load_from_fuse(uncond_pt, weights_only=True, persist_nvme_subdir="shared_meta")
         self.uncond_emb: torch.Tensor = unc["uncond_emb"].to(dtype=torch.bfloat16)
@@ -192,6 +220,12 @@ class V21TraitWindowedStore:
         self._rebuild_active_tables()
 
     def _row_effective_weight(self, bdl: _LoadedV21Shard, loc_r: int) -> float:
+        q_rows = getattr(self, "_quarantined_shard_rows", None)
+        if q_rows and loc_r in q_rows.get(bdl.shard_id, ()):
+            return 0.0
+        q_sids = getattr(self, "_quarantined_sample_ids", None)
+        if q_sids and loc_r < len(bdl.sample_ids) and bdl.sample_ids[loc_r] in q_sids:
+            return 0.0
         sp_mult = float(self.split_weight_mults.get(bdl.split_name, 1.0))
         if sp_mult <= 0.0:
             return 0.0
@@ -306,6 +340,8 @@ class V21TraitWindowedStore:
     def realized_telemetry(self) -> Dict[str, Any]:
         with self._lock:
             tot = self._tel_active_draws + self._tel_donor_draws + self._tel_sub_draws
+            q_rows = getattr(self, "_quarantined_shard_rows", None) or {}
+            q_sids = getattr(self, "_quarantined_sample_ids", None) or set()
             return {
                 "rank": self.rank,
                 "total_row_draws": tot,
@@ -318,6 +354,8 @@ class V21TraitWindowedStore:
                 "delivered_buckets": dict(self._tel_deliv_buckets),
                 "split_draws": dict(self._tel_split_draws.most_common()),
                 "leaf_draws": dict(self._tel_leaf_draws.most_common()),
+                "quarantined_shard_rows": sum(len(v) for v in q_rows.values()),
+                "quarantined_sample_ids": len(q_sids),
             }
 
     def start_async_rotation(self) -> None:
