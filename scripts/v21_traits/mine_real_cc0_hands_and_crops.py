@@ -1005,14 +1005,22 @@ def mine_megalith_v2_verified(
 # --------------------------------------------------------------------------- Mode 5: Wikimedia Commons Niche Sniper (STRICT CC0 ONLY)
 
 WIKIMEDIA_NICHE_SEARCHES: Sequence[Tuple[str, str]] = (
-    ("wheelchair", "wheelchair person OR athlete CC0"),
-    ("prosthetic", "prosthetic leg OR prosthetic arm person CC0"),
-    ("sign_language", "sign language hands person CC0"),
-    ("hands_instruments", "playing guitar OR piano OR violin hands close-up CC0"),
-    ("hands_crafts", "pottery hands OR woodworking hands OR sewing hands CC0"),
-    ("dynamic_pose", "yoga pose OR gymnastics OR parkour OR rock climbing person CC0"),
-    ("tattoos_skin", "tattoo portrait OR freckles portrait OR vitiligo person CC0"),
-    ("multi_person", "two people talking OR shaking hands OR hugging CC0"),
+    ("wheelchair", "incategory:CC-Zero wheelchair"),
+    ("prosthetic", "incategory:CC-Zero prosthetic"),
+    ("sign_language", "incategory:CC-Zero sign language"),
+    ("guitar", "incategory:CC-Zero guitar"),
+    ("piano", "incategory:CC-Zero piano"),
+    ("violin", "incategory:CC-Zero violin"),
+    ("pottery", "incategory:CC-Zero pottery"),
+    ("hands", "incategory:CC-Zero hands"),
+    ("fingers", "incategory:CC-Zero fingers"),
+    ("yoga", "incategory:CC-Zero yoga"),
+    ("gymnastics", "incategory:CC-Zero gymnastics"),
+    ("climbing", "incategory:CC-Zero climbing"),
+    ("running", "incategory:CC-Zero runner"),
+    ("dance", "incategory:CC-Zero dancer"),
+    ("tattoo", "incategory:CC-Zero tattoo"),
+    ("handshake", "incategory:CC-Zero handshake"),
 )
 
 
@@ -1032,7 +1040,7 @@ def mine_wikimedia_niche_cc0(
         return wr.finalize("v21", {"resumed_complete": True})
 
     headers = {"User-Agent": "LuciaDiffusionCC0ResearchBot/1.0 (https://huggingface.co/AbstractPhil; Apache-2.0)"}
-    per_topic_cap = max(100, (rem_quota // len(WIKIMEDIA_NICHE_SEARCHES)) + 100)
+    per_topic_cap = max(150, (rem_quota // len(WIKIMEDIA_NICHE_SEARCHES)) + 150)
     by_topic = collections.Counter()
     rejected = collections.Counter()
 
@@ -1046,7 +1054,7 @@ def mine_wikimedia_niche_cc0(
                 "format": "json",
                 "generator": "search",
                 "gsrnamespace": "6",
-                "gsrsearch": f'filetype:bitmap "{query}"',
+                "gsrsearch": f"filetype:bitmap {query}",
                 "gsrlimit": "50",
                 "gsroffset": str(gsroffset),
                 "prop": "imageinfo",
