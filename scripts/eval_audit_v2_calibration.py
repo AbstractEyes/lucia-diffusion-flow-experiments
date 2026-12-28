@@ -47,32 +47,33 @@ from lucia_flow_exp.chicken_run.audit_v2 import (
 
 DEFAULT_MODEL_DIRS: Dict[str, List[str]] = {
     "r3": [
+        "/workspace/runs/chicken_run_v21_r3/eval_v21_traits",
         "/workspace/runs/chicken_run_v21_phase3_r3_eval",
         "/workspace/runs/chicken_run_v21_phase3_r3/eval_v21_traits",
     ],
     "arm0": [
+        "/workspace/runs/crucible_svd_oplora_20261227/svd_optim/crucible_arm0_ctrl_ns5_bf16/eval_v21_traits",
         "/workspace/runs/crucible_svd_oplora_20261227/crucible_arm0_ctrl_ns5_bf16/eval_v21_traits",
-        "/workspace/runs/crucible_arm0_ctrl_ns5_bf16/eval_v21_traits",
     ],
     "arm1": [
+        "/workspace/runs/crucible_svd_oplora_20261227/svd_optim/crucible_arm1_svd_ns7_s8_fp16/eval_v21_traits",
         "/workspace/runs/crucible_svd_oplora_20261227/crucible_arm1_svd_ns7_s8_fp16/eval_v21_traits",
-        "/workspace/runs/crucible_arm1_svd_ns7_s8_fp16/eval_v21_traits",
     ],
     "arm2": [
+        "/workspace/runs/crucible_svd_oplora_20261227/svd_optim/crucible_arm2_svd_pe7_notch035_s8_fp16/eval_v21_traits",
         "/workspace/runs/crucible_svd_oplora_20261227/crucible_arm2_svd_pe7_notch035_s8_fp16/eval_v21_traits",
-        "/workspace/runs/crucible_arm2_svd_pe7_notch035_s8_fp16/eval_v21_traits",
     ],
     "arm3": [
+        "/workspace/runs/crucible_svd_oplora_20261227/oplora/crucible_arm3_oplora_e35_r64/eval_v21_traits",
         "/workspace/runs/crucible_svd_oplora_20261227/crucible_arm3_oplora_e35_r64/eval_v21_traits",
-        "/workspace/runs/crucible_arm3_oplora_e35_r64/eval_v21_traits",
     ],
     "arm4": [
+        "/workspace/runs/crucible_svd_oplora_20261227/oplora/crucible_arm4_oplora_e55_r64/eval_v21_traits",
         "/workspace/runs/crucible_svd_oplora_20261227/crucible_arm4_oplora_e55_r64/eval_v21_traits",
-        "/workspace/runs/crucible_arm4_oplora_e55_r64/eval_v21_traits",
     ],
     "arm5": [
+        "/workspace/runs/crucible_svd_oplora_20261227/oplora/crucible_arm5_oplora_e75_r64/eval_v21_traits",
         "/workspace/runs/crucible_svd_oplora_20261227/crucible_arm5_oplora_e75_r64/eval_v21_traits",
-        "/workspace/runs/crucible_arm5_oplora_e75_r64/eval_v21_traits",
     ],
 }
 
