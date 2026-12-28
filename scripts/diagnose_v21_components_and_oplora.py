@@ -1906,7 +1906,7 @@ def run_phase_b_oplora_audit(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--phase", choices=("all", "primary", "oplora"), default="all")
+    ap.add_argument("--phase", choices=("all", "primary", "oplora", "visuals"), default="all")
     ap.add_argument("--ckpt", required=True, help="Path to primary v2.1-r3 safetensors checkpoint.")
     ap.add_argument("--expected-sha256", default="35aadd82ff472e5ddcb0c7340a56ae0869c254f6c8a2adfbdbc807d1a39a37ee")
     ap.add_argument("--polished-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
@@ -1960,16 +1960,19 @@ def main() -> int:
         "v21_synth_niche_ocr_apache",
         "v21_synth_race_mst_light_apache",
     )
-    task_batches = _load_fixed_trait_batches(
-        Path(args.trait_cache_dir), Path(args.uncond_pt),
-        splits=trait_splits, batch_size=int(args.batch_size), n_batches=1, device=device,
-    )
-    task_batches["core_v2_holdout"] = _load_core_v2_holdout_batches(
-        Path(args.replay_cache_dir), batch_size=int(args.batch_size), n_batches=2, device=device,
-    )
-    core_train_batches = _load_core_v2_train_batches(
-        Path(args.replay_cache_dir), batch_size=int(args.batch_size), n_batches=1, device=device,
-    )
+    task_batches: Dict[str, List[Dict[str, Any]]] = {}
+    core_train_batches: List[Dict[str, Any]] = []
+    if args.phase != "visuals":
+        task_batches = _load_fixed_trait_batches(
+            Path(args.trait_cache_dir), Path(args.uncond_pt),
+            splits=trait_splits, batch_size=int(args.batch_size), n_batches=1, device=device,
+        )
+        task_batches["core_v2_holdout"] = _load_core_v2_holdout_batches(
+            Path(args.replay_cache_dir), batch_size=int(args.batch_size), n_batches=2, device=device,
+        )
+        core_train_batches = _load_core_v2_train_batches(
+            Path(args.replay_cache_dir), batch_size=int(args.batch_size), n_batches=1, device=device,
+        )
 
     phase_a_grad_vecs = None
     phase_a_report: Dict[str, Any] = {}
@@ -2192,7 +2195,7 @@ def main() -> int:
             return (so.scene_tokens, so.scene_mask, so.scene_global)
 
         # Sheet A4: Primary Model Interventions
-        if args.phase in ("all", "primary"):
+        if args.phase in ("all", "primary", "visuals"):
             a4_modes = ["bare_text", "scenedoc_deep", "scenedoc_high_mid_only", "blind_3d_self_feedback", "cond_bridge_off"]
             a4_rows: List[Tuple[str, List[Image.Image]]] = []
             for x in vis_items:
@@ -2215,7 +2218,9 @@ def main() -> int:
             )
 
         # Sheet B4: Differentiated OP-LoRA Pathways (including live sigma-band t<0.40 toggle!)
-        if args.phase in ("all", "oplora") and "arm5" in adapter_paths:
+        if args.phase in ("all", "oplora", "visuals") and "arm5" in adapter_paths:
+            if not phase_b_report and (out_dir / "phase_b_oplora_collisions.json").is_file():
+                phase_b_report = json.loads((out_dir / "phase_b_oplora_collisions.json").read_text(encoding="utf-8"))
             sd5, meta5 = load_oplora_adapter(adapter_paths["arm5"], device="cpu")
             layers5 = _parse_adapter_layers(sd5)
             mgr = OPLoRAStackManager(dit)
