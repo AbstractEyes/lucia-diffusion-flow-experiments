@@ -142,6 +142,10 @@ def test_structural_gates_catch_petbus_wheelchair_prosthetic_lowangle_and_backot
     sc_bus = score_v2_verdict(petbus_item, vlm_soft, det_info=det_2bus)
     assert sc_bus["final_score"] <= 0.25
 
+    # 1b. PetBus zero-excuse bus_geometry_clean gate
+    sc_bus2 = score_v2_verdict(petbus_item, {**vlm_soft, "bus_geometry_clean": False})
+    assert sc_bus2["final_score"] <= 0.30
+
     # 2. Wheelchair missing/warped wheel gate
     wc_item = {"id": "s5_08_wheelchair", "category": "niche", "subcategory": "wheelchair"}
     sc_wc = score_v2_verdict(
@@ -158,7 +162,7 @@ def test_structural_gates_catch_petbus_wheelchair_prosthetic_lowangle_and_backot
     )
     assert sc_la["final_score"] <= 0.20
 
-    # 4. Back OTS extra 3rd foot via OWLv2 OR VLM, plus clean 2 legs + 2 feet must PASS!
+    # 4. Back OTS extra 3rd foot via OWLv2 OR VLM, MediaPipe 3rd hand on pose, plus clean 2 legs + 2 feet must PASS!
     bo_item = {"id": "s5_22_back_ots", "category": "pose", "subcategory": "back_view_ots", "expected_people": 1}
     clean_pose_vlm = {
         "visible_arms_list": ["L", "R"], "visible_legs_list": ["L leg", "R leg"], "visible_feet_shoes_list": ["L shoe", "R shoe"],
@@ -169,6 +173,7 @@ def test_structural_gates_catch_petbus_wheelchair_prosthetic_lowangle_and_backot
     }
     assert score_v2_verdict(bo_item, clean_pose_vlm)["final_score"] >= 0.90
     assert score_v2_verdict(bo_item, {**clean_pose_vlm, "observed_feet": 3})["final_score"] <= 0.15
+    assert score_v2_verdict(bo_item, clean_pose_vlm, mp_geo={"mp_hands": {"mp_available": True, "hands_detected": 3}})["final_score"] <= 0.20
     det_3feet = {"foot_count": 3, "feet": [{"score": 0.55}, {"score": 0.48}, {"score": 0.41}]}
     sc_bo = score_v2_verdict(bo_item, clean_pose_vlm, det_info=det_3feet)
     assert sc_bo["final_score"] <= 0.25
@@ -184,13 +189,15 @@ def test_multiview_crops_and_evidence_first_prompt_order() -> None:
     assert len(imgs) == 2 and imgs[1].size == (512, 512)
     pr = build_audit_v2_prompt(h_item, lbls)
     assert pr.index('"arm_attachment_obs"') < pr.index('"anatomy_score"')
+    assert '"thumb_shape_and_position_natural"' in pr
 
-    # Pose gets [full, lower-body zoom] and lists arms/legs/feet BEFORE extra_limb_detected & score
+    # Complex pose (crouching/overhead/kneeling/reclining/crosslegged/contrapposto) gets 3 views [Full, Upper, Lower]
     p_item = {"id": "s5_26_crouching", "category": "pose", "subcategory": "crouching", "check_desc": "crouching"}
     p_imgs, p_lbls = build_multiview_images(im, p_item)
-    assert len(p_imgs) == 2 and p_imgs[1].size == (512, 512)
+    assert len(p_imgs) == 3 and p_imgs[1].size == (512, 512) and p_imgs[2].size == (512, 512)
     p_pr = build_audit_v2_prompt(p_item, p_lbls)
     assert p_pr.index('"visible_legs_list"') < p_pr.index('"visible_feet_shoes_list"') < p_pr.index('"extra_limb_detected"') < p_pr.index('"anatomy_score"')
+    assert "Image 3" in p_pr
 
     # NMS deduplicates overlapping boxes properly
     kept = nms_boxes([{"box": [0, 0, 100, 100], "score": 0.9}, {"box": [5, 5, 98, 98], "score": 0.7}, {"box": [200, 200, 300, 300], "score": 0.8}], iou_thresh=0.4)

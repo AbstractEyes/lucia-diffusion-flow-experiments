@@ -497,37 +497,80 @@ def build_multiview_images(
             labels.append("Image 2: zoomed hand region")
         return images, labels
 
-    # 2. Poses & Crouches -> send BOTH full frame AND lower-body/feet/limbs zoom!
+    # 2. Poses & Crouches -> send BOTH upper-body/arms/hands/face AND lower-body/legs/feet crops on complex poses!
     if cat == "pose" or "crouch" in pid:
+        faces = det.get("faces") or []
+        hands = det.get("hands") or []
+        feet = det.get("feet") or []
+        persons = det.get("persons") or []
+
         if sub in ("profile_90deg", "arms_crossed"):
-            # Upper body / face & arms zoom
-            boxes = det.get("faces") or []
-            if boxes:
-                b = boxes[0]["box"]
+            if faces:
+                b = faces[0]["box"]
                 roi = _crop_box_padded(full_im, b, pad_frac=0.65 if sub == "profile_90deg" else 1.1, out_size=roi_size)
             else:
                 roi = _crop_box_padded(full_im, [w * 0.20, h * 0.08, w * 0.80, h * 0.68], pad_frac=0.0, out_size=roi_size)
             images.append(roi)
             labels.append("Image 2: zoomed upper-body/face/arms crop")
-        else:
-            # Lower-body & limbs zoom (catches extra feet on back_ots, overhead_reach, contrapposto, crouching, reclining!)
-            feet = det.get("feet") or []
-            persons = det.get("persons") or []
+            return images, labels
+
+        # Complex multi-region poses (crouching, overhead_reach, kneeling, reclining, crosslegged, contrapposto)
+        # MUST inspect BOTH upper-body/arms/hands/face AND lower-body/legs/feet/toes!
+        if sub in ("crouching", "overhead_reach", "kneeling_tying", "reclining", "seated_crosslegged", "contrapposto") or "crouch" in pid:
+            # Image 2: Upper body / face / arms / hands crop
+            upper_boxes = faces + hands
+            if upper_boxes:
+                ux0 = min(b["box"][0] for b in upper_boxes)
+                uy0 = min(b["box"][1] for b in upper_boxes)
+                ux1 = max(b["box"][2] for b in upper_boxes)
+                uy1 = max(b["box"][3] for b in upper_boxes)
+                if persons:
+                    px0, py0, px1, py1 = persons[0]["box"]
+                    ux0 = min(ux0, px0)
+                    uy0 = min(uy0, py0)
+                    ux1 = max(ux1, px1)
+                    uy1 = max(uy1, py0 + 0.65 * (py1 - py0))
+                upper_roi = _crop_box_padded(full_im, [ux0, uy0, ux1, uy1], pad_frac=0.14, min_side=int(0.48 * min(w, h)), out_size=roi_size)
+            elif persons:
+                px0, py0, px1, py1 = persons[0]["box"]
+                upper_roi = _crop_box_padded(full_im, [px0, py0, px1, py0 + 0.65 * (py1 - py0)], pad_frac=0.14, out_size=roi_size)
+            else:
+                upper_roi = _crop_box_padded(full_im, [w * 0.12, h * 0.02, w * 0.88, h * 0.65], pad_frac=0.0, out_size=roi_size)
+            images.append(upper_roi)
+            labels.append("Image 2: zoomed upper-body, face, arms, and hands crop")
+
+            # Image 3: Lower body / legs / feet / toes crop
             if feet:
                 fx0 = min(f["box"][0] for f in feet)
                 fy0 = min(f["box"][1] for f in feet)
                 fx1 = max(f["box"][2] for f in feet)
                 fy1 = max(f["box"][3] for f in feet)
-                # Expand upward to include knees/hands/crouching arms
-                fy0 = max(0.0, fy0 - 0.32 * h)
-                roi = _crop_box_padded(full_im, [fx0, fy0, fx1, fy1], pad_frac=0.22, min_side=int(0.45 * min(w, h)), out_size=roi_size)
+                fy0 = max(0.0, fy0 - 0.30 * h)
+                lower_roi = _crop_box_padded(full_im, [fx0, fy0, fx1, fy1], pad_frac=0.20, min_side=int(0.45 * min(w, h)), out_size=roi_size)
             elif persons:
                 px0, py0, px1, py1 = persons[0]["box"]
-                roi = _crop_box_padded(full_im, [px0, py0 + 0.32 * (py1 - py0), px1, py1], pad_frac=0.15, out_size=roi_size)
+                lower_roi = _crop_box_padded(full_im, [px0, py0 + 0.35 * (py1 - py0), px1, py1], pad_frac=0.15, out_size=roi_size)
             else:
-                roi = _crop_box_padded(full_im, [w * 0.15, h * 0.38, w * 0.85, h * 0.99], pad_frac=0.0, out_size=roi_size)
-            images.append(roi)
-            labels.append("Image 2: zoomed lower-body, legs, feet, and limbs crop")
+                lower_roi = _crop_box_padded(full_im, [w * 0.12, h * 0.38, w * 0.88, h * 0.99], pad_frac=0.0, out_size=roi_size)
+            images.append(lower_roi)
+            labels.append("Image 3: zoomed lower-body, legs, feet, and toes crop")
+            return images, labels
+
+        # Other poses (back_ots, low_angle, midair_jump, running_stride, birdseye, anime_dynamic_action)
+        if feet:
+            fx0 = min(f["box"][0] for f in feet)
+            fy0 = min(f["box"][1] for f in feet)
+            fx1 = max(f["box"][2] for f in feet)
+            fy1 = max(f["box"][3] for f in feet)
+            fy0 = max(0.0, fy0 - 0.32 * h)
+            roi = _crop_box_padded(full_im, [fx0, fy0, fx1, fy1], pad_frac=0.22, min_side=int(0.45 * min(w, h)), out_size=roi_size)
+        elif persons:
+            px0, py0, px1, py1 = persons[0]["box"]
+            roi = _crop_box_padded(full_im, [px0, py0 + 0.32 * (py1 - py0), px1, py1], pad_frac=0.15, out_size=roi_size)
+        else:
+            roi = _crop_box_padded(full_im, [w * 0.15, h * 0.38, w * 0.85, h * 0.99], pad_frac=0.0, out_size=roi_size)
+        images.append(roi)
+        labels.append("Image 2: zoomed lower-body, legs, feet, and limbs crop")
         return images, labels
 
     # 3. Niche Traits -> targeted zoom on the exact feature/prop!
@@ -591,44 +634,52 @@ def build_audit_v2_prompt(
         style_note = (
             "Note: stylized anime/3D hands may have clean simplified outlines without realistic skin pores; "
             "do NOT fail a clean 5-fingered stylized hand just for smooth shading, ONLY fail actual anatomical defects "
-            "(fused/melted fingers, wrong finger count, thumb placed like a pinky / inverted handedness, missing/extra limbs, or broken grip)."
+            "(fused/melted fingers, wrong finger count, thumb missing or shaped like a pinky/long finger, missing/extra limbs, or broken grip)."
             if dom != "photo"
-            else "Check photographic hand realism: distinct 5 fingers, proper opposable thumb (NOT a pinky-shaped thumb or backward hand), clean wrist-to-arm attachment, and natural object grip."
+            else "Check photographic hand realism: distinct 5 fingers, proper shorter angled opposable thumb (NOT a long pinky-shaped finger in place of a thumb or 5 identical parallel fingers), clean wrist-to-arm attachment, and natural object grip."
         )
         return (
             f"You are a forensic visual-anatomy auditor inspecting TWO views ({views_str}).\n"
             f"Target hand task: {check_desc}.\n"
             f"{style_note}{det_hint}\n"
             "Inspect Image 1 (full body: check if the hand/arm is properly attached to the body or floating/disconnected, and check for extra/missing arms or body horror!) "
-            "AND Image 2 (1:1 hand crop: count visible digits, check thumb position/handedness, fusion/melting, and grip).\n"
+            "AND Image 2 (1:1 hand crop: count visible digits, check thumb shape/opposition, fusion/melting, and grip).\n"
+            "IMPORTANT: Do NOT fail a clean 5-fingered hand using left-vs-right mirror chirality math (cameras flip viewer-left and subject-left) — only fail thumb anatomy if the thumb is missing, duplicated, deformed, or shaped like a pinky!\n"
             "You MUST fill observations and defects FIRST, then booleans, then scores LAST.\n"
             "Return ONLY valid JSON with exact keys in this exact order:\n"
             "{\"arm_attachment_obs\": short_string, \"finger_and_thumb_obs\": short_string, \"defects_found\": [strings], "
-            "\"hand_visible\": bool, \"arm_properly_attached\": bool, \"thumb_and_handedness_correct\": bool, "
+            "\"hand_visible\": bool, \"arm_properly_attached\": bool, \"thumb_shape_and_position_natural\": bool, "
             "\"finger_count_natural\": bool, \"melted_or_fused_fingers\": bool, \"severe_body_horror\": bool, "
             "\"anatomy_score\": float_0_to_1, \"prompt_adherence_score\": float_0_to_1}\n"
-            "Rubric for anatomy_score: 1.0=clean 5 fingers + proper thumb + attached arm; "
+            "Rubric for anatomy_score: 1.0=clean 5 fingers + proper opposable thumb + attached arm; "
             "0.75=clearly acceptable hand with minor stylization/length quirk; "
             "0.40=noticeably awkward/deformed fingers or weird arm; "
-            "0.15=melted/fused fingers, wrong finger count, pinky-for-thumb wrong hand, floating disconnected arm, or body horror."
+            "0.15=melted/fused fingers, wrong finger count, pinky-for-thumb deformity, floating disconnected arm, or body horror."
         )
 
     # 2. POSES & CROUCHES (S5b + S7b_crouch_limbs)
     if cat == "pose" or "crouch" in pid:
         exp_p = int(item.get("expected_people", 1))
+        has_3_views = len(view_labels) >= 3
+        lower_ref = "Image 3" if has_3_views else "Image 2"
+        upper_ref = "Image 2" if has_3_views else "Image 1"
+        n_views_word = "THREE" if has_3_views else "TWO"
         extra_rule = ""
         if sub == "low_angle" or "low_angle" in pid:
             extra_rule = "CRITICAL PHYSICS CHECK: Verify both feet are firmly planted ON the rock/ground — if the person is floating/airborne in mid-air beside a cliff, set `physics_ground_contact_ok=false` and `anatomy_score<=0.15`!\n"
         elif sub in ("crouching", "seated_crosslegged", "kneeling_tying", "reclining", "contrapposto") or "crouch" in pid:
             extra_rule = (
-                "CRITICAL LIMB-TOPOLOGY CHECK: Crouching, kneeling, reclining, cross-legged, and contrapposto images FREQUENTLY hide "
-                "a 3rd arm, a 3rd foot/leg, a missing foot (only 1 foot visible on an uncropped full body), melted/fused legs, or an oversized/detached hand. "
-                "Count EVERY shoe/foot and EVERY arm/hand carefully across Image 1 AND Image 2!\n"
+                f"CRITICAL 3-VIEW LIMB-TOPOLOGY CHECK: Inspect {upper_ref} (upper body, face, arms & hands) for an extra 3rd arm/hand, deformed shoulder/elbow, "
+                f"or severely melted/clawed fingers, AND inspect {lower_ref} (lower body, legs, feet & toes) for an extra 3rd foot/leg, a missing foot on an uncropped body, "
+                "fused/melted toes or thighs, or impossible folded ankle/knee loops!\n"
             )
         elif sub == "back_view_ots":
-            extra_rule = "CRITICAL FOOT-COUNT CHECK: Zoom closely into the bottom of the coat/legs in Image 2 — count EVERY visible shoe/foot (a hidden 3rd foot = `extra_limb_detected=true`, `anatomy_score<=0.15`!).\n"
+            extra_rule = f"CRITICAL FOOT-COUNT CHECK: Zoom closely into the bottom of the coat/legs in {lower_ref} — count EVERY distinct shoe/foot carefully (watch closely for a 3rd shoe partially behind or touching another shoe: 3 feet = `extra_limb_detected=true`, `anatomy_score<=0.15`!).\n"
         elif sub == "overhead_reach":
-            extra_rule = "CRITICAL CHECK: Count BOTH feet at the bottom in Image 2 (watch for an extra 3rd foot or missing legs!) AND check face/hands at the top for melting or severe distortion.\n"
+            extra_rule = (
+                f"CRITICAL UPPER + LOWER CHECK: Inspect {upper_ref} closely for severely distorted/warped face, unnaturally elongated neck, or melted/noodle raised hands/arms, "
+                f"AND inspect {lower_ref} for an extra 3rd foot or missing/deformed legs!\n"
+            )
         elif sub == "anime_dynamic_action":
             extra_rule = "CRITICAL CHECK: Verify the character has a coherent head/face, torso, exactly 2 arms, and exactly 2 legs connected properly (floating shoes, headless cloth blobs, or impossible leg twists = `anatomy_score<=0.15`!).\n"
         elif sub == "arms_crossed":
@@ -637,15 +688,15 @@ def build_audit_v2_prompt(
             extra_rule = "IMPORTANT: Score `anatomy_score` strictly on facial/ear/head anatomical realism (do NOT tank `anatomy_score` for a 3/4 view angle — record view-angle strictness separately in `prompt_adherence_score`!).\n"
 
         return (
-            f"You are a ruthless forensic anatomy & physics auditor inspecting TWO views ({views_str}).\n"
+            f"You are a ruthless forensic anatomy & physics auditor inspecting {n_views_word} views ({views_str}).\n"
             f"Target pose: {check_desc}. Expected human count: {exp_p}.\n"
             f"{extra_rule}{det_hint}"
-            "Do NOT assume the anatomy is correct! Actively hunt for defects across BOTH Image 1 and Image 2:\n"
+            "Do NOT assume the anatomy is correct! Actively hunt for defects across ALL views:\n"
             "  - Enumerate every visible arm/hand in `visible_arms_list` (normal 1 person = up to 2).\n"
             "  - Enumerate every visible leg in `visible_legs_list` (normal 1 person = up to 2; list LEGS only, NOT feet).\n"
             "  - Enumerate every visible foot/shoe in `visible_feet_shoes_list` (normal 1 person = up to 2; list FEET/SHOES only, NOT legs).\n"
             "  - IMPORTANT: `observed_legs` counts distinct legs ONLY (max normal = 2 per person) and `observed_feet` counts distinct feet/shoes ONLY (max normal = 2 per person). NEVER add legs + feet together!\n"
-            "  - Check head/face integrity (headless horror, melted/grotesque face), limb fusion/melting, and gravity/ground contact.\n"
+            "  - ZERO-EXCUSES RULE: If `defects_found` notes ANY suspected 3rd/extra limb, missing uncropped foot/leg, fused/melted toes or legs, severely malformed/fused fingers, or distorted face/neck, do NOT rationalize it away as 'likely overlapping' or 'minor' with `anatomy_score>=0.75` — set the matching defect flag `true` and set `anatomy_score<=0.35`!\n"
             "Return ONLY valid JSON with exact keys in this exact order:\n"
             "{\"visible_arms_list\": [strings], \"visible_legs_list\": [strings], \"visible_feet_shoes_list\": [strings], "
             "\"face_and_physics_obs\": short_string, \"defects_found\": [strings], "
@@ -653,8 +704,8 @@ def build_audit_v2_prompt(
             "\"extra_limb_detected\": bool, \"missing_limb_detected\": bool, \"melted_or_impossible_limb\": bool, "
             "\"face_or_head_horror\": bool, \"physics_ground_contact_ok\": bool, "
             "\"anatomy_score\": float_0_to_1, \"prompt_adherence_score\": float_0_to_1}\n"
-            "Rubric for anatomy_score: 1.0=clean intact anatomy & physics; 0.75=minor flaw (e.g. slightly off ear/face) but all limbs coherent; "
-            "0.40=noticeable deformity/oversized hand/awkward limb; 0.15=extra limb/foot, missing limb on uncropped body, melted leg, airborne floating person, or headless/severe horror."
+            "Rubric for anatomy_score: 1.0=clean intact anatomy & physics; 0.75=minor flaw (e.g. slightly off ear) with all limbs/hands/feet clean; "
+            "0.40=noticeable deformity/awkward limb; 0.15=extra limb/arm/foot, missing limb on uncropped body, melted legs/toes/fingers, airborne floating person, or deformed/headless horror."
         )
 
     # 3. NICHE TRAITS (S5 niche)
@@ -741,13 +792,15 @@ def build_audit_v2_prompt(
         return (
             f"You are a ruthless vehicle-geometry and scene-coherence auditor inspecting ({views_str}).\n"
             f"Prompt: \"{item.get('prompt', check_desc)}\".{det_hint}\n"
-            "CRITICAL VEHICLE COUNT CHECK: The prompt asked for ONE single vintage yellow school bus! "
-            "Count EVERY distinct bus/van/vehicle visible (including fused double-buses, split buses, or a 2nd bus behind/beside it!). "
-            "Note: one normal long school bus naturally has a front hood, middle passenger cabin, and rear section — that is 1 bus, NOT 3! "
-            "Fail (`single_vehicle_coherent=false`, `anatomy_score<=0.15`) ONLY if there are 2+ separate/fused vehicles, Janus double-fronts, broken/missing wheels, or severely mutated animals.\n"
+            "CRITICAL VEHICLE GEOMETRY & COUNT CHECK: The prompt asked for ONE single coherent vintage yellow school bus filled with dogs and cats! "
+            "Count EVERY distinct bus/van/vehicle visible (including fused double-buses, split/attached rear bus sections, or a 2nd bus behind/beside it!). "
+            "ZERO-EXCUSES RULE: NEVER rationalize away a 6-wheeled/tri-axle/elongated fused double-bus, an attached second rear bus section, "
+            "broken/missing wheels, OR dogs/cats floating or merged into the fender/bus body by giving `anatomy_score>=0.75`! "
+            "If you see ANY of those vehicle or animal mutations, you MUST set `bus_geometry_clean=false` or `animals_anatomically_coherent=false` and `anatomy_score<=0.35` (and `<=0.15` for severe fusion/multi-bus)!\n"
             "Return ONLY valid JSON with exact keys in this exact order:\n"
             "{\"vehicle_and_scene_obs\": short_string, \"defects_found\": [strings], \"observed_vehicle_count\": int, "
-            "\"single_vehicle_coherent\": bool, \"positive_ok\": bool, \"negative_suppressed\": bool, "
+            "\"single_vehicle_coherent\": bool, \"bus_geometry_clean\": bool, \"animals_anatomically_coherent\": bool, "
+            "\"positive_ok\": bool, \"negative_suppressed\": bool, "
             "\"anatomy_score\": float_0_to_1, \"prompt_adherence_score\": float_0_to_1}"
         )
     if neg_p:
@@ -755,7 +808,7 @@ def build_audit_v2_prompt(
             f"You are a calibrated visual quality & negative-prompt auditor inspecting ({views_str}).\n"
             f"Positive prompt: \"{item.get('prompt', '')}\"\n"
             f"FORBIDDEN NEGATIVE concepts: \"{neg_p}\"\n"
-            "Check BOTH: (1) is the subject coherent and visually appealing? Note that natural photographic depth-of-field bokeh, soft fur, or stylized rendering are NORMAL — "
+            "Check BOTH: (1) is the subject coherent and visually appealing? Note that natural photographic depth-of-field bokeh, soft fur, warm sunlight glow, or stylized rendering are NORMAL — "
             "only set `anatomy_intact=false` for genuine severe defects (extra/missing limbs, mutated head/face, melted horror, or broken geometry). "
             "(2) Are the forbidden negative concepts cleanly absent (`negative_suppressed=true`)?\n"
             "Return ONLY valid JSON with exact keys in this exact order:\n"
@@ -814,9 +867,9 @@ def score_v2_verdict(
         if vlm.get("arm_properly_attached") is False:
             an = min(an, 0.20)
             reasons.append("detached_or_floating_arm")
-        if vlm.get("thumb_and_handedness_correct") is False:
+        if vlm.get("thumb_shape_and_position_natural") is False or vlm.get("thumb_and_handedness_correct") is False:
             an = min(an, 0.20)
-            reasons.append("wrong_thumb_or_handedness")
+            reasons.append("wrong_thumb_shape_or_position")
         if vlm.get("melted_or_fused_fingers") is True:
             an = min(an, 0.25)
             reasons.append("melted_or_fused_fingers")
@@ -845,7 +898,6 @@ def score_v2_verdict(
         obs_arms = vlm.get("observed_arms")
         obs_legs = vlm.get("observed_legs")
         obs_feet = vlm.get("observed_feet")
-        # Backward compat if older schema key `observed_legs_or_feet` is passed in unit tests
         obs_legacy = vlm.get("observed_legs_or_feet")
         extra_by_count = (
             (isinstance(obs_arms, (int, float)) and obs_arms > 2 * exp_p)
@@ -868,6 +920,11 @@ def score_v2_verdict(
         if vlm.get("physics_ground_contact_ok") is False:
             an = min(an, 0.20)
             reasons.append("physics_ground_contact_fail")
+        # Deterministic MediaPipe Hands extra-hand check on pose/crouch tiles (>= 3 hands for 1 person!)
+        mph = mp.get("mp_hands") or {}
+        if mph.get("mp_available") and int(mph.get("hands_detected", 0) or 0) > 2 * exp_p:
+            an = min(an, 0.20)
+            reasons.append(f"mp_pose_extra_hands(n={mph.get('hands_detected')})")
         # Deterministic OWLv2 extra-foot check (strict: >= 3 high-conf distinct feet for 1 person)
         if det.get("foot_count", 0) > 2 * exp_p:
             high_feet = [f for f in det.get("feet", []) if float(f.get("score", 0.0)) >= 0.32]
@@ -936,7 +993,6 @@ def score_v2_verdict(
         mst_est = vlm.get("mst_est")
         mst_lo, mst_hi = item.get("target_mst_range", [1, 10])
         is_warm = str(item.get("lighting") or "").lower() == "warm"
-        # Warm golden-hour sunset lighting shifts perceived MST by +1..+2 even on pale fair skin!
         warm_pad = 1 if (is_warm and vlm.get("lighting_tint_cast") is True) else 0
         if isinstance(mst_est, (int, float)):
             if mst_lo <= mst_est <= (mst_hi + warm_pad):
@@ -1002,6 +1058,12 @@ def score_v2_verdict(
         if (isinstance(vc, (int, float)) and int(vc) != 1) or vlm.get("single_vehicle_coherent") is False:
             sc = min(sc, 0.20)
             reasons.append(f"vlm_multi_or_broken_vehicle(count={vc})")
+        if vlm.get("bus_geometry_clean") is False:
+            sc = min(sc, 0.30)
+            reasons.append("petbus_geometry_mutated_or_fused")
+        if vlm.get("animals_anatomically_coherent") is False:
+            sc = min(sc, 0.30)
+            reasons.append("petbus_animals_morphed_or_floating")
         if det.get("vehicle_count", 0) >= 2:
             high_v = [v for v in det.get("vehicles", []) if float(v.get("score", 0.0)) >= 0.35]
             if len(high_v) >= 2:
@@ -1084,7 +1146,14 @@ class AuditV2VLMJudge:
             for im in imgs:
                 content.append({"type": "image", "image": im})
             if use_thinking:
-                if len(imgs) >= 2:
+                if len(imgs) >= 3:
+                    pr_use = (
+                        pr
+                        + "\nTHINKING RULE: Do NOT restate the prompt. Inspect Image 2 (upper body/face/arms/hands) AND Image 3 "
+                        "(lower body/legs/feet/toes) FIRST for extra/missing/melted limbs, fingers, toes, or face distortion, then verify "
+                        "Image 1 globally. Keep thoughts terse (under 150 words), then emit the exact JSON."
+                    )
+                elif len(imgs) == 2:
                     pr_use = (
                         pr
                         + "\nTHINKING RULE: Do NOT restate the prompt. Inspect Image 2 (zoomed crop) FIRST for fine defects "
@@ -1172,7 +1241,7 @@ class AuditV2VLMJudge:
         *,
         batch_size: int = 4,
         max_new_tokens: Optional[int] = None,
-        think_budget: int = 900,
+        think_budget: int = 720,
         json_budget: int = 384,
     ) -> List[Dict[str, Any]]:
         """Run batched multi-view VLM judging with forced-`</think>` budget cutoff so reasoning is
