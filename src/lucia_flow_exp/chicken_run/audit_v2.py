@@ -1045,16 +1045,25 @@ class AuditV2VLMJudge:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.tokenizer.padding_side = "left"
-        self.model = AutoModelForImageTextToText.from_pretrained(
-            model_id,
-            dtype=self.dtype,
-            device_map=("auto" if self.device.type == "cuda" else None),
-        )
-        if self.device.type != "cuda":
-            self.model = self.model.to(self.device)
+        if self.device.type == "cuda":
+            dev_idx = self.device.index if getattr(self.device, "index", None) is not None else 0
+            self.model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                dtype=self.dtype,
+                device_map={"": dev_idx},
+            )
+        else:
+            self.model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                dtype=self.dtype,
+            ).to(self.device)
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
+        if self.device.type == "cuda":
+            p0 = next(self.model.parameters())
+            alloc_gb = torch.cuda.memory_allocated() / 1e9
+            print(f"  [AUDIT-V2 VLM LOADED] {model_id} | dtype={p0.dtype} | dev={p0.device} | vram_alloc={alloc_gb:.1f}GB", flush=True)
 
     def _infer_device(self) -> Any:
         try:
@@ -1074,11 +1083,21 @@ class AuditV2VLMJudge:
             content: List[Dict[str, Any]] = []
             for im in imgs:
                 content.append({"type": "image", "image": im})
-            pr_use = (
-                pr + "\nKeep internal reasoning sharp and concise (under 150 words) before emitting the final JSON."
-                if use_thinking
-                else pr
-            )
+            if use_thinking:
+                if len(imgs) >= 2:
+                    pr_use = (
+                        pr
+                        + "\nTHINKING RULE: Do NOT restate the prompt. Inspect Image 2 (zoomed crop) FIRST for fine defects "
+                        "(extra/missing/melted fingers, feet, limbs, wheels, prosthetics, scars), then check Image 1 for global "
+                        "attachment/physics/extra limbs. Keep thoughts terse (under 150 words), then emit the exact JSON."
+                    )
+                else:
+                    pr_use = (
+                        pr
+                        + "\nTHINKING RULE: Do NOT restate the prompt. Directly inspect counts, geometry, and defects in under 150 words, then emit the exact JSON."
+                    )
+            else:
+                pr_use = pr
             content.append({"type": "text", "text": pr_use})
             try:
                 txt = self.processor.apply_chat_template(
@@ -1153,7 +1172,7 @@ class AuditV2VLMJudge:
         *,
         batch_size: int = 4,
         max_new_tokens: Optional[int] = None,
-        think_budget: int = 560,
+        think_budget: int = 900,
         json_budget: int = 384,
     ) -> List[Dict[str, Any]]:
         """Run batched multi-view VLM judging with forced-`</think>` budget cutoff so reasoning is
