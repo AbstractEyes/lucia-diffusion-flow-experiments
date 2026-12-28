@@ -465,8 +465,8 @@ def main() -> int:
     nvme_dir.mkdir(parents=True, exist_ok=True)
 
     stats_d = json.loads(Path(args.latent_stats_json).read_text(encoding="utf-8"))
-    mean_32 = torch.tensor(stats_d["mean"], dtype=torch.float32)
-    std_32 = torch.tensor(stats_d["std"], dtype=torch.float32)
+    mean_32 = torch.tensor(stats_d.get("mean_32") or stats_d["mean"], dtype=torch.float32)
+    std_32 = torch.tensor(stats_d.get("std_32") or stats_d["std"], dtype=torch.float32)
 
     # 1. Load UnifiedFlowDiT from verified v2.1-r3 parent
     hf_tok = os.environ.get("HF_TOKEN", "").strip()
