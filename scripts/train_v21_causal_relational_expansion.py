@@ -777,7 +777,17 @@ def _run_synthetic_cpu_smoke(args: argparse.Namespace) -> int:
             dit.set_causal_expansion_scale("crme_smoke", 0.0)
             sc_enc = dit.scene_encoder(b["sec_embs"], b["sec_roles"], b["sec_facets"], b["sec_provs"], b["sec_valid"], reasoning_level=b["reasoning_level"], facet_only_mask=b["facet_only"])
             dit._capture_post_blocks_h = True
-            v_ref = dit(x_tok, t, gh, gw, cond=b["cond"], cond_valid_mask=b["cmask"], scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global, scene_scale=1.0)[0]
+            v_ref = dit(
+                x_tok, t, gh, gw,
+                cond=b["cond"], cond_valid_mask=b["cmask"],
+                scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask,
+                scene_global=sc_enc.scene_global, scene_scale=1.0,
+                imprint3d_undertone=None,
+                imprint3d_looseness=torch.zeros((2,), device=device),
+                imprint3d_active_mask=torch.zeros((2,), device=device),
+                imprint3d_token_cluster_map=None,
+                scene_blob_coop_scale=1.0,
+            )[0]
             h_ora = dit._last_post_blocks_h.detach()
             dit._capture_post_blocks_h = False
             dit.set_causal_expansion_scale("crme_smoke", 1.0)
@@ -1117,8 +1127,9 @@ def main(args: argparse.Namespace) -> int:
                                 scene_scale=sc_scale,
                                 imprint3d_undertone=u_gt,
                                 imprint3d_looseness=torch.zeros((B,), device=device, dtype=torch.float32),
-                                imprint3d_active=v3d_f,
+                                imprint3d_active_mask=v3d_f,
                                 imprint3d_token_cluster_map=cm_in,
+                                scene_blob_coop_scale=1.0,
                             )[0].detach()
                             h_oracle_L23 = dit._last_post_blocks_h.detach() if dit._last_post_blocks_h is not None else None
                         finally:
