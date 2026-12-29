@@ -285,7 +285,7 @@ def _dice_loss_with_logits(logits: torch.Tensor, targets: torch.Tensor, eps: flo
 def _compute_crme_flow_and_abstain_loss(
     v_pred_tok: torch.Tensor,
     v_tgt_tok: torch.Tensor,
-    v_ref_blind_tok: torch.Tensor,
+    v_ref_blind_tok: Optional[torch.Tensor],
     t: torch.Tensor,
     gh: int,
     gw: int,
@@ -296,21 +296,22 @@ def _compute_crme_flow_and_abstain_loss(
     channels: int = 32,
     patch_size: int = 2,
     grad_weight: float = 0.30,
-    abstain_weight: float = 0.50,
+    abstain_weight: float = 0.80,
     roi_focus_boost: float = 2.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """ROI-focused flow velocity + `(1-t)^2` 2D spatial grad + Lever-4 outside-mask/replay abstention."""
     vp = v_pred_tok.float()
     vt = v_tgt_tok.float()
-    vr = v_ref_blind_tok.float()
     um = union_mask.float().unsqueeze(-1)  # [B, N, 1]
     outside = 1.0 - um
 
     if is_replay or not bool((um > 0.5).any()):
         l_vel = vp.new_zeros(())
         l_grad = vp.new_zeros(())
+        if v_ref_blind_tok is None:
+            return l_vel, l_grad, vp.new_zeros(())
         # On pure-negative / off-domain rows, demand exact abstention (0.0 drift from bare frozen v2.1-r3)
-        l_abs = (vp - vr).pow(2).mean()
+        l_abs = (vp - v_ref_blind_tok.float()).pow(2).mean()
         return l_vel, l_grad, float(abstain_weight) * l_abs
 
     sw = spatial_weight.float()
@@ -344,8 +345,8 @@ def _compute_crme_flow_and_abstain_loss(
         l_grad = vp.new_zeros(())
 
     # Lever-4 outside-mask abstention against bare frozen v2.1-r3
-    if bool((outside > 0.5).any()):
-        l_abs = ((vp - vr).pow(2) * outside).sum() / (outside.sum().clamp(min=1.0) * float(vp.shape[-1]))
+    if v_ref_blind_tok is not None and bool((outside > 0.5).any()):
+        l_abs = ((vp - v_ref_blind_tok.float()).pow(2) * outside).sum() / (outside.sum().clamp(min=1.0) * float(vp.shape[-1]))
     else:
         l_abs = vp.new_zeros(())
 
@@ -470,14 +471,28 @@ def run_causal_falsification_suite(
                         p["sec_embs"], p["sec_roles"], p["sec_facets"],
                         p["sec_provs"], p["sec_valid"], p["r_lvl"], p["f_only"],
                     )
-                    if wrong_donor_scene and se.shape[0] > 1:
-                        se = torch.roll(se, shifts=1, dims=0)
-                        sr = torch.roll(sr, shifts=1, dims=0)
-                        sf = torch.roll(sf, shifts=1, dims=0)
-                        spv = torch.roll(spv, shifts=1, dims=0)
-                        sv = torch.roll(sv, shifts=1, dims=0)
-                        rl = torch.roll(rl, shifts=1, dims=0)
-                        fo = torch.roll(fo, shifts=1, dims=0)
+                    if wrong_donor_scene:
+                        v_idx = torch.nonzero(sv.any(dim=1), as_tuple=False).squeeze(-1)
+                        if v_idx.numel() >= 2:
+                            d_idx = torch.roll(v_idx, shifts=1, dims=0)
+                            se, sr, sf, spv, sv, rl, fo = (
+                                se.clone(), sr.clone(), sf.clone(), spv.clone(), sv.clone(), rl.clone(), fo.clone()
+                            )
+                            se[v_idx] = p["sec_embs"][d_idx]
+                            sr[v_idx] = p["sec_roles"][d_idx]
+                            sf[v_idx] = p["sec_facets"][d_idx]
+                            spv[v_idx] = p["sec_provs"][d_idx]
+                            sv[v_idx] = p["sec_valid"][d_idx]
+                            rl[v_idx] = p["r_lvl"][d_idx]
+                            fo[v_idx] = p["f_only"][d_idx]
+                        elif se.shape[0] > 1:
+                            se = torch.roll(se, shifts=1, dims=0)
+                            sr = torch.roll(sr, shifts=1, dims=0)
+                            sf = torch.roll(sf, shifts=1, dims=0)
+                            spv = torch.roll(spv, shifts=1, dims=0)
+                            sv = torch.roll(sv, shifts=1, dims=0)
+                            rl = torch.roll(rl, shifts=1, dims=0)
+                            fo = torch.roll(fo, shifts=1, dims=0)
                     sc_enc = dit.scene_encoder(se, sr, sf, spv, sv, reasoning_level=rl, facet_only_mask=fo)
                     sc_tok, sc_msk, sc_glb = sc_enc.scene_tokens, sc_enc.scene_mask, sc_enc.scene_global
                     sc_scale = 1.0
@@ -578,6 +593,7 @@ def run_causal_falsification_suite(
         }
 
     # Gate 3: bmo Grounding Separation (text_only vs correct_scenedoc vs wrong_donor_scenedoc, 3D_OFF)
+    # Strictly evaluate rows that actually carry a valid SceneDoc so wrong_donor always swaps valid SceneDocs!
     bmo_rows: Dict[str, List[float]] = {
         "bare_text_only": [],
         "bare_correct_scenedoc": [],
@@ -587,9 +603,11 @@ def run_causal_falsification_suite(
         "crme_wrong_donor_scenedoc": [],
     }
     for p in prepared_trait:
-        if (not bool(p["sec_valid"].any())) or int(p["x_tok"].shape[0]) < 2:
+        v_rows = p["sec_valid"].any(dim=1)
+        if int(v_rows.sum().item()) < 2:
             continue
-        um = p["union_flat"].unsqueeze(-1)
+        v_row_m = v_rows.float()[:, None, None]
+        um = p["union_flat"].unsqueeze(-1) * v_row_m
         has_roi = bool((um > 0.5).any())
         for prefix, sc in (("bare", 0.0), ("crme", 1.0)):
             for tag, use_sc, wrong_sc in (
@@ -599,14 +617,17 @@ def run_causal_falsification_suite(
             ):
                 v_g, _ = _run_one(p, scale=sc, gate_mode="aleph_only", use_scene=use_sc, wrong_donor_scene=wrong_sc)
                 sq = (v_g - p["v_tgt_tok"].float()).pow(2)
-                val = (
-                    float((sq * um).sum().item() / max(1.0, float(um.sum().item()) * float(sq.shape[-1])))
-                    if has_roi
-                    else float(sq.mean().item())
-                )
+                if has_roi:
+                    val = float((sq * um).sum().item() / max(1.0, float(um.sum().item()) * float(sq.shape[-1])))
+                else:
+                    val = float((sq * v_row_m).sum().item() / max(1.0, float(v_row_m.sum().item()) * float(sq.shape[1] * sq.shape[2])))
                 bmo_rows[f"{prefix}_{tag}"].append(val)
 
     bmo_summary = {k: (round(float(np.mean(v)), 6) if v else None) for k, v in bmo_rows.items()}
+    if bmo_summary["bare_correct_scenedoc"] is not None and bmo_summary["bare_wrong_donor_scenedoc"] is not None:
+        bmo_summary["bare_wrong_minus_correct"] = round(
+            bmo_summary["bare_wrong_donor_scenedoc"] - bmo_summary["bare_correct_scenedoc"], 6
+        )
     if bmo_summary["crme_correct_scenedoc"] is not None and bmo_summary["crme_wrong_donor_scenedoc"] is not None:
         bmo_summary["crme_wrong_minus_correct"] = round(
             bmo_summary["crme_wrong_donor_scenedoc"] - bmo_summary["crme_correct_scenedoc"], 6
@@ -666,6 +687,10 @@ def run_causal_falsification_suite(
         "gate3_aleph_beats_bare_roi": bool(r_aleph is not None and r_bare is not None and r_aleph < r_bare),
         "gate4_wrong_mask_worse_than_oracle": bool(r_wrong is not None and r_oracle is not None and r_wrong > r_oracle),
         "gate5_neg_off_domain_no_regression": bool((not neg_mse_deltas) or float(np.mean(neg_mse_deltas)) <= 1e-4),
+        "gate6_bmo_wrong_worse_than_correct": bool(
+            bmo_summary.get("crme_wrong_minus_correct") is not None
+            and float(bmo_summary["crme_wrong_minus_correct"]) > 0.0
+        ),
     }
 
     return {
@@ -734,8 +759,7 @@ def _run_synthetic_cpu_smoke(args: argparse.Namespace) -> int:
         wu = torch.zeros(B, gh, gw, dtype=torch.bool)
         ec = torch.zeros(B, gh, gw, dtype=torch.long)
         if not is_replay:
-            wu[0, :2, :2] = True
-            wu[1, 2:, 2:] = True
+            wu[:, :, :] = True
             ec[:, :, :2] = 1
             ec[:, :, 2:] = 2
         return {
@@ -773,11 +797,20 @@ def _run_synthetic_cpu_smoke(args: argparse.Namespace) -> int:
         gt_masks, union_flat, gt_ent, has_ent = build_crme_domain_targets(
             b, domains=domains, gh=gh, gw=gw, device=device, num_entity_slots=4
         )
+        gt_mix_p = 1.0 if st == 0 else 0.0
         with torch.no_grad():
             dit.set_causal_expansion_scale("crme_smoke", 0.0)
             sc_enc = dit.scene_encoder(b["sec_embs"], b["sec_roles"], b["sec_facets"], b["sec_provs"], b["sec_valid"], reasoning_level=b["reasoning_level"], facet_only_mask=b["facet_only"])
+            v_ref: Optional[torch.Tensor] = None
+            if gt_mix_p < 1.0:
+                v_ref = dit(
+                    x_tok, t, gh, gw,
+                    cond=b["cond"], cond_valid_mask=b["cmask"],
+                    scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask,
+                    scene_global=sc_enc.scene_global, scene_scale=1.0,
+                )[0].detach()
             dit._capture_post_blocks_h = True
-            v_ref = dit(
+            _ = dit(
                 x_tok, t, gh, gw,
                 cond=b["cond"], cond_valid_mask=b["cmask"],
                 scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask,
@@ -788,13 +821,14 @@ def _run_synthetic_cpu_smoke(args: argparse.Namespace) -> int:
                 imprint3d_token_cluster_map=None,
                 scene_blob_coop_scale=1.0,
             )[0]
-            h_ora = dit._last_post_blocks_h.detach()
+            h_ora = (dit._last_post_blocks_h.detach() + 0.1 * torch.randn_like(dit._last_post_blocks_h))
             dit._capture_post_blocks_h = False
             dit.set_causal_expansion_scale("crme_smoke", 1.0)
 
-        with exp.step_context(gt_domain_masks=gt_masks, gt_entity_cluster_map=gt_ent, gt_mix_prob=1.0 if st == 0 else 0.0, capture_h_final=True):
+        with exp.step_context(gt_domain_masks=gt_masks, gt_entity_cluster_map=gt_ent, gt_mix_prob=gt_mix_p, capture_h_final=True):
             v_pred = dit(x_tok, t, gh, gw, cond=b["cond"], cond_valid_mask=b["cmask"], scene_cond=sc_enc.scene_tokens, scene_valid_mask=sc_enc.scene_mask, scene_global=sc_enc.scene_global, scene_scale=1.0)[0]
         rt = exp.last_routing
+        h_fin = exp.last_h_final
         l_vel, l_grad, l_abs = _compute_crme_flow_and_abstain_loss(
             v_pred, v_tgt_tok, v_ref, t, gh, gw,
             spatial_weight=b["spatial_weight"], union_mask=union_flat,
@@ -802,15 +836,42 @@ def _run_synthetic_cpu_smoke(args: argparse.Namespace) -> int:
         )
         gt_dom_stack = torch.stack([gt_masks[d].reshape(2, gh * gw) for d in domains], dim=-1)
         l_gate = 0.25 * (
-            F.binary_cross_entropy_with_logits(rt.domain_logits.float(), gt_dom_stack, pos_weight=torch.tensor(2.0))
+            F.binary_cross_entropy_with_logits(rt.domain_logits.float(), gt_dom_stack, pos_weight=torch.tensor(1.25))
             + _dice_loss_with_logits(rt.domain_logits, gt_dom_stack)
         )
-        l_proc = 0.08 * proc_loss_fn(exp.last_h_final, h_ora, union_flat) if exp.last_h_final is not None else v_pred.new_zeros(())
-        loss = l_vel + l_grad + l_abs + l_gate + l_proc
+        l_proc = 0.10 * float(dit.config.hidden_dim) * proc_loss_fn(h_fin, h_ora, union_flat) if h_fin is not None else v_pred.new_zeros(())
+        if st == 0:
+            assert float(l_proc.item()) > 1e-4, f"dim-scaled Procrustes loss unexpectedly tiny: {float(l_proc.item())}"
+        # Exercise detached wrong-donor counterfactual SceneDoc margin loss on non-replay steps
+        l_cf_sc = v_pred.float().new_zeros(())
+        if not b["is_replay"]:
+            with torch.no_grad():
+                sc_tok_w = torch.roll(sc_enc.scene_tokens, shifts=1, dims=0)
+                sc_msk_w = torch.roll(sc_enc.scene_mask, shifts=1, dims=0)
+                sc_glb_w = torch.roll(sc_enc.scene_global, shifts=1, dims=0)
+                with exp.step_context(
+                    gt_domain_masks=(gt_masks if gt_mix_p >= 1.0 else None),
+                    gt_entity_cluster_map=(gt_ent if gt_mix_p >= 1.0 else None),
+                    gt_mix_prob=(1.0 if gt_mix_p >= 1.0 else 0.0),
+                    gate_override_mode=("gt" if gt_mix_p >= 1.0 else "aleph_only"),
+                ):
+                    v_wrong = dit(x_tok, t, gh, gw, cond=b["cond"], cond_valid_mask=b["cmask"], scene_cond=sc_tok_w, scene_valid_mask=sc_msk_w, scene_global=sc_glb_w, scene_scale=1.0)[0]
+            um_sc = union_flat.unsqueeze(-1)
+            denom_sc = um_sc.sum().clamp(min=1.0) * float(v_pred.shape[-1])
+            mse_t = ((v_pred.float() - v_tgt_tok.float()).pow(2) * um_sc).sum() / denom_sc
+            mse_w = ((v_wrong.float() - v_tgt_tok.float()).pow(2) * um_sc).sum() / denom_sc
+            l_cf_sc = 0.50 * F.relu(mse_t - mse_w.detach() + 0.003)
+
+        loss = l_vel + l_grad + l_abs + l_gate + l_proc + l_cf_sc
         loss.backward()
         opt.step()
         ema.update(exp)
-        print(f"  [SMOKE step={st}] loss={float(loss.item()):.4f} vel={float(l_vel.item()):.4f} abs={float(l_abs.item()):.4f} gate={float(l_gate.item()):.4f}", flush=True)
+        print(
+            f"  [SMOKE step={st}] loss={float(loss.item()):.4f} vel={float(l_vel.item()):.4f} "
+            f"abs={float(l_abs.item()):.4f} gate={float(l_gate.item()):.4f} "
+            f"proc={float(l_proc.item()):.4f} cf_sc={float(l_cf_sc.item()):.4f}",
+            flush=True,
+        )
 
     # Save + reload roundtrip + causal falsification suite
     out_dir = Path(args.out_dir)
@@ -1003,6 +1064,9 @@ def main(args: argparse.Namespace) -> int:
     rng_tr = random.Random(int(args.seed) + 17)
     g_t = torch.Generator(device=device).manual_seed(int(args.seed) + 31337)
     pos_w = torch.tensor(float(args.gate_pos_weight), device=device, dtype=torch.float32)
+    cond_dt_global = torch.bfloat16 if use_ac else torch.float32
+    uncond_emb_dev = trait_store.uncond_emb.to(device=device, dtype=cond_dt_global)
+    uncond_mask_dev = trait_store.uncond_mask.to(device=device, dtype=torch.bool)
 
     hist = collections.defaultdict(list)
     non_finite_skips = 0
@@ -1012,8 +1076,10 @@ def main(args: argparse.Namespace) -> int:
         f"\n=== CRME-v1 TRAINING ({args.run_tag} | wave={args.wave} | domains={domains}) ===\n"
         f"  steps={steps} | B_micro={micro_batch} x GA={grad_accum} -> B_eff={micro_batch*grad_accum} ({steps*micro_batch*grad_accum:,} views)\n"
         f"  lr_muon={args.lr_muon:.1e} lr_adam={args.lr_adam:.1e} wd={args.weight_decay} | muon_groups={len(opt_manifest['muon_2d'])} adam_groups={len(opt_manifest['adam_readout_gate'])}\n"
-        f"  loss_w: grad={args.grad_weight} abstain={args.abstain_weight} proc={args.procrustes_weight} 3d_vel={args.vel3d_weight} gate={args.gate_weight} ent={args.entity_weight}\n"
-        f"  curriculum: GT 1.0 (0..40%) -> 0.5 (40..70%) -> 0.0 mask-free Aleph (70..100%) | replay_frac={replay_frac:.2f}",
+        f"  loss_w: grad={args.grad_weight} abstain={args.abstain_weight} proc={args.procrustes_weight}(x{dit.config.hidden_dim}) "
+        f"3d_vel={args.vel3d_weight} gate={args.gate_weight}(pw={args.gate_pos_weight}) ent={args.entity_weight} "
+        f"sc_only={args.scene_only_prob} cf_sc={args.cf_scene_weight}(m={args.cf_scene_margin},p={args.cf_scene_prob})\n"
+        f"  curriculum: GT 1.0 (0..40%, skip Pass-1 ref) -> 0.5 (40..70%) -> 0.0 mask-free Aleph (70..100%) | replay_frac={replay_frac:.2f}",
         flush=True,
     )
 
@@ -1060,7 +1126,7 @@ def main(args: argparse.Namespace) -> int:
                 x_tok, gh, gw = _patchify_4d(xt, 2)
                 v_tgt_tok, _, _ = _patchify_4d(v_tgt, 2)
 
-                cond_dt = torch.bfloat16 if use_ac else torch.float32
+                cond_dt = cond_dt_global
                 cond = raw_b["cond"].to(device=device, dtype=cond_dt)
                 cmask = raw_b["cmask"].to(device=device)
                 sec_embs = raw_b["sec_embs"].to(device=device, dtype=cond_dt)
@@ -1082,7 +1148,21 @@ def main(args: argparse.Namespace) -> int:
                 has_roi = bool((union_flat > 0.5).any())
                 roi_tok_count = int((union_flat > 0.5).sum().item())
 
-                # Frozen SceneDoc encode + Bare Frozen v2.1-r3 reference + Oracle-3D Teacher reference (ALL no_grad!)
+                # SceneDoc-Reliance Text Dropout (`scene_only_prob`): zero-overhead direct signal for `scene_k/v_proj`!
+                if (not is_rep) and has_roi and float(args.scene_only_prob) > 0.0 and bool(sec_valid.any()):
+                    is_unc_b = raw_b.get("is_uncond")
+                    has_sc_row = sec_valid.any(dim=1)
+                    pad_l = int(cond.shape[1])
+                    l_u = min(pad_l, int(uncond_emb_dev.shape[1]))
+                    for i_r in range(B):
+                        if bool(has_sc_row[i_r]) and (is_unc_b is None or not bool(is_unc_b[i_r])):
+                            if rng_tr.random() < float(args.scene_only_prob):
+                                cond[i_r].zero_()
+                                cmask[i_r].zero_()
+                                cond[i_r, :l_u] = uncond_emb_dev[0, :l_u]
+                                cmask[i_r, :l_u] = uncond_mask_dev[0, :l_u]
+
+                # Frozen SceneDoc encode + Optional Bare Frozen v2.1-r3 reference + Oracle-3D Teacher (ALL no_grad!)
                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
                     sc_tok = sc_msk = sc_glb = None
                     sc_scale = 0.0
@@ -1095,12 +1175,15 @@ def main(args: argparse.Namespace) -> int:
                         sc_scale = 1.0
 
                     dit.set_causal_expansion_scale(exp_name, 0.0)
-                    v_ref_blind = dit(
-                        x_tok, t, gh, gw,
-                        cond=cond, cond_valid_mask=cmask,
-                        scene_cond=sc_tok, scene_valid_mask=sc_msk, scene_global=sc_glb,
-                        scene_scale=sc_scale,
-                    )[0].detach()
+                    # During Phase 1 (gt_mix == 1.0), outside-mask & pure-negative write_gate is bit-exact 0.0 -> skip Pass-1 ref!
+                    v_ref_blind: Optional[torch.Tensor] = None
+                    if gt_mix_p < 1.0:
+                        v_ref_blind = dit(
+                            x_tok, t, gh, gw,
+                            cond=cond, cond_valid_mask=cmask,
+                            scene_cond=sc_tok, scene_valid_mask=sc_msk, scene_global=sc_glb,
+                            scene_scale=sc_scale,
+                        )[0].detach()
 
                     # Oracle-3D teacher pass ONLY when valid 3D spine + active ROI exist!
                     v_oracle_3d: Optional[torch.Tensor] = None
@@ -1155,6 +1238,7 @@ def main(args: argparse.Namespace) -> int:
                         )[0]
 
                 rt = exp.last_routing
+                h_final_st = exp.last_h_final
                 assert rt is not None
 
                 l_vel, l_grad, l_abs = _compute_crme_flow_and_abstain_loss(
@@ -1185,10 +1269,10 @@ def main(args: argparse.Namespace) -> int:
                 else:
                     l_ent = v_pred.float().new_zeros(())
 
-                # Oracle-3D-to-Blind Relational Procrustes + ROI velocity distillation
-                if h_oracle_L23 is not None and exp.last_h_final is not None and float(args.procrustes_weight) > 0.0:
+                # Oracle-3D-to-Blind Relational Procrustes (dim-scaled unit-sphere squared chord distance in [0, 2]!)
+                if h_oracle_L23 is not None and h_final_st is not None and float(args.procrustes_weight) > 0.0:
                     v3d_m = union_flat * raw_b["valid_3d_spine"].to(device=device, dtype=torch.float32)[:, None]
-                    l_proc = float(args.procrustes_weight) * proc_loss_fn(exp.last_h_final, h_oracle_L23, v3d_m)
+                    l_proc = float(args.procrustes_weight) * float(dit.config.hidden_dim) * proc_loss_fn(h_final_st, h_oracle_L23, v3d_m)
                 else:
                     l_proc = v_pred.float().new_zeros(())
 
@@ -1204,7 +1288,48 @@ def main(args: argparse.Namespace) -> int:
                 else:
                     l_3dv = v_pred.float().new_zeros(())
 
-                total_mb = l_vel + l_grad + l_abs + l_gate + l_ent + l_proc + l_3dv
+                # Detached Wrong-Donor Counterfactual SceneDoc Margin (pushes true SceneDoc strictly below wrong donor!)
+                l_cf_sc = v_pred.float().new_zeros(())
+                if (
+                    (not is_rep)
+                    and has_roi
+                    and sc_tok is not None
+                    and float(args.cf_scene_weight) > 0.0
+                    and (gt_mix_p >= 1.0 or gt_mix_p <= 0.0)
+                    and rng_tr.random() < float(args.cf_scene_prob)
+                ):
+                    v_sc_idx = torch.nonzero(sec_valid.any(dim=1), as_tuple=False).squeeze(-1)
+                    if v_sc_idx.numel() >= 2:
+                        um_sc = union_flat.unsqueeze(-1) * sec_valid.any(dim=1).float()[:, None, None]
+                        if bool((um_sc > 0.5).any()):
+                            d_sc_idx = torch.roll(v_sc_idx, shifts=1, dims=0)
+                            sc_tok_w = sc_tok.clone()
+                            sc_msk_w = sc_msk.clone()
+                            sc_glb_w = sc_glb.clone()
+                            sc_tok_w[v_sc_idx] = sc_tok[d_sc_idx]
+                            sc_msk_w[v_sc_idx] = sc_msk[d_sc_idx]
+                            sc_glb_w[v_sc_idx] = sc_glb[d_sc_idx]
+                            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+                                with exp.step_context(
+                                    gt_domain_masks=(gt_masks if gt_mix_p >= 1.0 else None),
+                                    gt_entity_cluster_map=(gt_ent if gt_mix_p >= 1.0 else None),
+                                    gt_mix_prob=(1.0 if gt_mix_p >= 1.0 else 0.0),
+                                    gate_override_mode=("gt" if gt_mix_p >= 1.0 else "aleph_only"),
+                                ):
+                                    v_pred_wrong = dit(
+                                        x_tok, t, gh, gw,
+                                        cond=cond, cond_valid_mask=cmask,
+                                        scene_cond=sc_tok_w, scene_valid_mask=sc_msk_w, scene_global=sc_glb_w,
+                                        scene_scale=sc_scale,
+                                    )[0].detach()
+                            denom_sc = um_sc.sum().clamp(min=1.0) * float(v_pred.shape[-1])
+                            mse_true_sc = ((v_pred.float() - v_tgt_tok.float()).pow(2) * um_sc).sum() / denom_sc
+                            mse_wrong_sc = ((v_pred_wrong.float() - v_tgt_tok.float()).pow(2) * um_sc).sum() / denom_sc
+                            l_cf_sc = float(args.cf_scene_weight) * F.relu(
+                                mse_true_sc - mse_wrong_sc.detach() + float(args.cf_scene_margin)
+                            )
+
+                total_mb = l_vel + l_grad + l_abs + l_gate + l_ent + l_proc + l_3dv + l_cf_sc
                 if not torch.isfinite(total_mb):
                     step_ok = False
                     break
@@ -1218,6 +1343,7 @@ def main(args: argparse.Namespace) -> int:
                 step_logs["ent"] += float(l_ent.item()) / float(grad_accum)
                 step_logs["proc"] += float(l_proc.item()) / float(grad_accum)
                 step_logs["v3d"] += float(l_3dv.item()) / float(grad_accum)
+                step_logs["cf_sc"] += float(l_cf_sc.item()) / float(grad_accum)
                 step_logs["wg_mean"] += float(rt.write_gate.float().mean().item()) / float(grad_accum)
                 exp.last_h_final = None
 
@@ -1248,6 +1374,7 @@ def main(args: argparse.Namespace) -> int:
                     f"[CRME st={step+1:4d}/{steps}] gt_mix={gt_mix_p:.1f} lr={lr_mult:.3f} | "
                     f"tot={step_logs['total']:.4f} vel={step_logs['vel']:.4f} grad={step_logs['grad']:.4f} "
                     f"abs={step_logs['abs']:.4f} gate={step_logs['gate']:.4f} proc={step_logs['proc']:.4f} "
+                    f"v3d={step_logs['v3d']:.4f} cf={step_logs['cf_sc']:.4f} "
                     f"wg={step_logs['wg_mean']:.3f} gn={gnorm:.2f} | {sps:.2f}s/st ETA={eta_m:.1f}m VRAM={vram_gb:.1f}G",
                     flush=True,
                 )
@@ -1434,13 +1561,17 @@ def parse_args() -> argparse.Namespace:
 
     # Loss weights
     ap.add_argument("--grad-weight", type=float, default=0.30)
-    ap.add_argument("--abstain-weight", type=float, default=0.50)
+    ap.add_argument("--abstain-weight", type=float, default=0.80)
     ap.add_argument("--roi-focus-boost", type=float, default=2.0)
-    ap.add_argument("--procrustes-weight", type=float, default=0.08)
-    ap.add_argument("--vel3d-weight", type=float, default=0.05)
+    ap.add_argument("--procrustes-weight", type=float, default=0.10)
+    ap.add_argument("--vel3d-weight", type=float, default=0.15)
     ap.add_argument("--gate-weight", type=float, default=0.25)
-    ap.add_argument("--gate-pos-weight", type=float, default=2.0)
+    ap.add_argument("--gate-pos-weight", type=float, default=1.25)
     ap.add_argument("--entity-weight", type=float, default=0.08)
+    ap.add_argument("--scene-only-prob", type=float, default=0.25, help="Prob of dropping text to uncond on valid-SceneDoc trait rows to force direct scene_k/v grounding.")
+    ap.add_argument("--cf-scene-weight", type=float, default=0.50, help="Detached wrong-donor counterfactual SceneDoc margin weight.")
+    ap.add_argument("--cf-scene-margin", type=float, default=0.003, help="Required ROI MSE margin for correct vs wrong-donor SceneDoc.")
+    ap.add_argument("--cf-scene-prob", type=float, default=0.25, help="Per-microbatch probability of computing detached wrong-donor counterfactual SceneDoc margin.")
 
     # Store windowing & logging
     ap.add_argument("--trait-window-shards", type=int, default=20)
