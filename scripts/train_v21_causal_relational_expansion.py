@@ -917,7 +917,6 @@ def main(args: argparse.Namespace) -> int:
         dim=int(dit.config.hidden_dim),
         block_dim=32,
         max_roi_tokens=256,
-        use_triton=(device.type == "cuda"),
     ).to(device)
 
     # 4. Data Stores (respecting quarantine_rows.json + leaf/split weights + 20% Core v2 pure-negatives)
@@ -1332,8 +1331,8 @@ def main(args: argparse.Namespace) -> int:
 
     if bool(args.run_core_gate):
         stats_js = json.loads(Path(args.latent_stats_json).read_text(encoding="utf-8"))
-        mean_32 = torch.tensor(stats_js["mean"], dtype=torch.float32)
-        std_32 = torch.tensor(stats_js["std"], dtype=torch.float32)
+        mean_32 = torch.tensor(stats_js.get("mean_32") or stats_js["mean"], dtype=torch.float32)
+        std_32 = torch.tensor(stats_js.get("std_32") or stats_js["std"], dtype=torch.float32)
         gate_out = out_dir / "core_v2_gate_standalone"
         gate_out.mkdir(parents=True, exist_ok=True)
         print(f"[CRME-v1 CORE-V2 GATE] Running standalone Core v2 256-Holdout Gate -> {gate_out}", flush=True)
