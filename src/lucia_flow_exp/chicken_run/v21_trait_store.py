@@ -453,6 +453,8 @@ class V21TraitWindowedStore:
         gh, gw = lat_h // 2, lat_w // 2
 
         lats_list, sw_list, ta_list = [], [], []
+        wu_list, ec_list = [], []
+        leaf_names, split_names = [], []
         u_ins, u_gts, cm_ins, cm_l2s = [], [], [], []
         looses, actives, valid_spine = [], [], []
         c_rows, s_rows = [], []
@@ -475,6 +477,10 @@ class V21TraitWindowedStore:
             ta_2d = torch.where(wu_2d, torch.zeros_like(sw_2d), torch.full_like(sw_2d, self.bg_teacher_weight))
             sw_list.append(sw_2d.reshape(gh * gw, 1))
             ta_list.append(ta_2d.reshape(gh * gw, 1))
+            wu_list.append(wu_2d)
+            ec_list.append(ec_2d)
+            leaf_names.append(bdl.leaves[loc_r] if loc_r < len(bdl.leaves) else "")
+            split_names.append(bdl.split_name)
 
             # 3D Spine + Entity Cluster Map routing for SceneBlobBridge
             g_bn = str(geo["bucket_names"][int(geo["row_bucket_idx"][loc_r].item())])
@@ -593,6 +599,10 @@ class V21TraitWindowedStore:
             "x0": torch.stack(lats_list, dim=0),
             "spatial_weight": torch.stack(sw_list, dim=0),
             "teacher_anchor_mask": torch.stack(ta_list, dim=0),
+            "weakness_union": torch.stack(wu_list, dim=0),
+            "entity_cluster": torch.stack(ec_list, dim=0),
+            "trie_leaves": leaf_names,
+            "split_names": split_names,
             "u_in": torch.stack(u_ins, dim=0),
             "u_gt": torch.stack(u_gts, dim=0),
             "cm_in": torch.stack(cm_ins, dim=0),

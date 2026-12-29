@@ -1570,6 +1570,25 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
                 _h.update(_ch)
         ckpt_sha = _h.hexdigest()
     applied_adapter_specs: List[Dict[str, Any]] = []
+    if str(getattr(args, "causal_expansion", "") or "").strip():
+        from geofractal.model.unified_flow_dit import load_causal_expansion_bundle
+        from lucia_flow_exp.chicken_run.svd_oplora import parse_oplora_adapter_specs
+        c_specs = parse_oplora_adapter_specs(str(args.causal_expansion))
+        for c_path, c_scale in c_specs:
+            c_exp = load_causal_expansion_bundle(
+                dit,
+                c_path,
+                scale=float(c_scale),
+                expected_parent_sha256=(ckpt_sha or ""),
+            )
+            applied_adapter_specs.append({
+                "kind": "causal_relational_expansion_v1",
+                "path": str(c_path),
+                "scale": float(c_scale),
+                "name": str(c_exp.config.name),
+                "domains": list(c_exp.config.domains),
+            })
+        print(f"  [V2.1 EVAL · STEP B] Attached {len(c_specs)} standalone CRME-v1 causal expansion(s) BEFORE OP-LoRA: {applied_adapter_specs}", flush=True)
     if str(getattr(args, "oplora_adapters", "") or "").strip():
         from lucia_flow_exp.chicken_run.svd_oplora import parse_oplora_adapter_specs
         from lucia_flow_exp.chicken_run.sigma_oplora import apply_any_oplora_adapters
@@ -1584,8 +1603,8 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             expected_parent_sha256=(ckpt_sha or None),
             sigma_band_scales=(s_bs[0], s_bs[1], s_bs[2]),
         )
-        applied_adapter_specs = list(a_info.get("specs", []))
-        print(f"  [V2.1 EVAL · STEP B] Composed {a_info['applied_adapters']} standalone OP-LoRA/Sigma adapter(s) in memory: {applied_adapter_specs}", flush=True)
+        applied_adapter_specs.extend(list(a_info.get("specs", [])))
+        print(f"  [V2.1 EVAL · STEP B] Composed {a_info['applied_adapters']} standalone OP-LoRA/Sigma adapter(s) in memory: {a_info.get('specs', [])}", flush=True)
     dit.eval()
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
 
@@ -2484,6 +2503,7 @@ def parse_args() -> argparse.Namespace:
         "--ckpt",
         default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors",
     )
+    ap.add_argument("--causal-expansion", default="", help="Comma-separated standalone CRME-v1 causal expansion bundle specs (`path[:scale],...`) attached BEFORE --oplora-adapters.")
     ap.add_argument("--oplora-adapters", default="", help="Comma-separated standalone OP-LoRA/Sigma-OPLoRA adapter specs (`path[:scale],...`) composed onto --ckpt in memory.")
     ap.add_argument("--sigma-band-scales", default="1.0,1.0,1.0", help="Per-band inference scales `(low,mid,high)` for attached `geofractal_sigma_oplora_v1` adapter.")
     ap.add_argument("--arch", default="706m")

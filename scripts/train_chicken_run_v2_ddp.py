@@ -348,6 +348,7 @@ def evaluate_v2_stage_gate(
     device: torch.device,
     arch: str = "706m",
     hf_token: str = "",
+    causal_expansions: Sequence[Tuple[str, float]] = (),
     oplora_adapters: Sequence[Tuple[str, float]] = (),
     sigma_band_scales: Tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> Dict[str, Any]:
@@ -369,15 +370,32 @@ def evaluate_v2_stage_gate(
     dit.scene_encoder.enable_reasoning_strength()
     dit.scene_encoder.to(device)
     td.load_resume_weights(dit, str(ckpt_path), hf_token=hf_token or None)
+    ckpt_sha = None
+    if (causal_expansions or oplora_adapters) and Path(ckpt_path).is_file():
+        h = hashlib.sha256()
+        with open(ckpt_path, "rb") as fh:
+            for ch in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+                h.update(ch)
+        ckpt_sha = h.hexdigest()
+    if causal_expansions:
+        from geofractal.model.unified_flow_dit import load_causal_expansion_bundle
+        c_loaded = []
+        for c_path, c_scale in causal_expansions:
+            c_exp = load_causal_expansion_bundle(
+                dit,
+                c_path,
+                scale=float(c_scale),
+                expected_parent_sha256=(ckpt_sha or ""),
+            )
+            c_loaded.append({
+                "path": str(c_path),
+                "scale": float(c_scale),
+                "name": str(c_exp.config.name),
+                "domains": list(c_exp.config.domains),
+            })
+        print(f"  [EVAL CORE-V2] Attached {len(c_loaded)} standalone CRME-v1 causal expansion(s) BEFORE OP-LoRA: {c_loaded}", flush=True)
     if oplora_adapters:
         from lucia_flow_exp.chicken_run.sigma_oplora import apply_any_oplora_adapters
-        ckpt_sha = None
-        if Path(ckpt_path).is_file():
-            h = hashlib.sha256()
-            with open(ckpt_path, "rb") as fh:
-                for ch in iter(lambda: fh.read(4 * 1024 * 1024), b""):
-                    h.update(ch)
-            ckpt_sha = h.hexdigest()
         a_info = apply_any_oplora_adapters(
             dit,
             list(oplora_adapters),
