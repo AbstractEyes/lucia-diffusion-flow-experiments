@@ -83,6 +83,10 @@ V21_DEFAULT_SPLIT_WEIGHTS: Dict[str, float] = {
     "v21_pd12m_cc0_hand_crops": 2.40,
     "v21_megalith_cc0_hand_crops": 2.40,
     "v21_megalith_cc0_traits_v2": 1.40,  # Visually verified 23/24 crisp borderless real CC0 human poses/hands
+    "v21_megalith_cc0_skeleton_poses": 2.00,  # 18-bucket MediaPipe Heavy-Pose verified CC0-1.0 arm x leg x camera angles
+    "v21_anime_clean_divA_solidbg": 1.85,  # Human-squashed clean Apache-2.0 Qwen-2512 solid pastel studio backdrop anime
+    "v21_anime_clean_divB_compbg": 2.15,  # Human-squashed clean Apache-2.0 + MIT BiRefNet_HR open-floor superimposed-BG anime
+    "v21_3d_controlled_qwen_gaps": 2.20,  # 3D-rig-guided Qwen-Image-Edit-2511 rare pose/angle weakspot fills
     "v21_pd12m_cc0_traits": 0.0,  # Quarantined after visual audit (~50% museum statues/paintings/buildings/upside-down)
     "v21_wikimedia_niche_sniper_cc0": 0.0,  # Hold at 0.0 until road-sign / burst-frame cleanup pass
     "v21_pxhere_cc0_traits": 0.0,  # Terminated low-yield (post-2018 uploads)
@@ -551,9 +555,20 @@ def run_phase_seg_cap(args: argparse.Namespace, *, only_substep: Optional[str] =
                             "target_h": int(bspec.height),
                             "helper_caption": str(tbl["helper_caption"][i].as_py() or "") if "helper_caption" in names else "",
                             "gap_bucket": str(tbl["gap_bucket"][i].as_py() or "") if "gap_bucket" in names else "",
-                            "trie_pillar": str(tbl["trie_pillar"][i].as_py() or "") if "trie_pillar" in names else "",
-                            "trie_leaf": str(tbl["trie_leaf"][i].as_py() or "") if "trie_leaf" in names else "",
-                            "domain": str(tbl["domain"][i].as_py() or "photo") if "domain" in names else "photo",
+                            "trie_pillar": (
+                                str(tbl["trie_pillar"][i].as_py() or "") if "trie_pillar" in names
+                                else (str(tbl["pillar"][i].as_py() or "") if "pillar" in names
+                                      else ("pose" if sp["split_name"] in ("v21_megalith_cc0_skeleton_poses", "v21_3d_controlled_qwen_gaps") else ""))
+                            ),
+                            "trie_leaf": (
+                                str(tbl["trie_leaf"][i].as_py() or "") if "trie_leaf" in names
+                                else (str(tbl["leaf"][i].as_py() or "") if "leaf" in names
+                                      else (str(tbl["gap_bucket"][i].as_py() or "") if "gap_bucket" in names else ""))
+                            ),
+                            "domain": (
+                                str(tbl["domain"][i].as_py() or "photo") if "domain" in names
+                                else ("anime" if "anime" in str(sp["split_name"]).lower() else "photo")
+                            ),
                             "demographic_key": str(tbl["demographic_key"][i].as_py() or "") if "demographic_key" in names else "",
                             "expected_ocr": str(tbl["expected_ocr"][i].as_py() or "") if "expected_ocr" in names else "",
                             "ocr_read": str(tbl["ocr_read"][i].as_py() or "") if "ocr_read" in names else "",
@@ -694,6 +709,12 @@ def run_phase_seg_cap(args: argparse.Namespace, *, only_substep: Optional[str] =
                         facts.append(f"hint='{mr['helper_caption'][:220]}'")
                     fact_s = "; ".join(facts)
                     dom = mr["domain"]
+                    split_n = str(sp.get("split_name") or "")
+                    bg_rule = ""
+                    if "divA_solidbg" in split_n:
+                        bg_rule = " Explicitly state the simple solid colored studio background (e.g. 'simple background, solid pastel backdrop') and never invent scenery."
+                    elif "divB_compbg" in split_n:
+                        bg_rule = " Explicitly describe the surrounding environment background as well as the character."
                     tag_style = "booru-style comma tags (e.g. 1girl, solo, ...)" if dom == "anime" else "concise visual comma tags"
                     user_txt = (
                         f"Inspect this {dom} image carefully (ground-truth cues: {fact_s}). "
@@ -701,7 +722,7 @@ def run_phase_seg_cap(args: argparse.Namespace, *, only_substep: Optional[str] =
                         f"(1) short_tags: 8-18 {tag_style} covering subject, skin tone, pose, hands, and lighting; "
                         "(2) plain_caption: 1-2 crisp natural English sentences (25-50 words) faithfully describing subject, exact skin tone, pose, hands, and any visible text; "
                         "(3) large_composite: 3-5 rich detailed sentences (75-135 words) explicitly describing spatial left/right entity layout, exact hand/limb positions, clothing/color bindings, intrinsic skin reflectance vs lighting, and fine visible traits. "
-                        "Never invent unseen details."
+                        f"Never invent unseen details.{bg_rule}"
                     )
                     reqs.append({"image": im, "user_text": user_txt})
 

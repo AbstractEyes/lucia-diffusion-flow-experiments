@@ -96,6 +96,25 @@ POSE_LEAVES = frozenset({
     "reclining",
     "back_view_ots",
     "low_angle_fullbody",
+    # 18-bucket skeleton-verified pose & camera-angle taxonomy (`v21_megalith_cc0_skeleton_poses` + `v21_3d_controlled_qwen_gaps`)
+    "arm_one_raised",
+    "arm_both_raised",
+    "arm_wide_horizontal",
+    "arm_forward_or_reaching",
+    "arm_behind_head_or_akimbo",
+    "arm_crossed_or_asymmetric",
+    "leg_crouch_squat",
+    "leg_kneeling_lunge",
+    "leg_seated_floor_or_cross",
+    "leg_seated_chair_action",
+    "leg_stride_run_wide",
+    "leg_reclining_lying",
+    "leg_bending_twisting",
+    "view_back_or_ots",
+    "view_profile_90",
+    "view_three_quarter_dynamic",
+    "view_high_angle_or_topdown",
+    "view_low_angle_fullbody",
 })
 MULTI_LEAVES = frozenset({
     "cross_pose_interaction",
@@ -113,9 +132,21 @@ NICHE_LEAVES = frozenset({
     "heterochromia",
     "sleeve_tattoo",
 })
+MACRO_HAND_CROP_SPLITS = frozenset({
+    "v21_real_hand_crops_from_vol_cc0",
+    "v21_megalith_cc0_hand_crops",
+    "v21_pd12m_cc0_hand_crops",
+})
 HAND_SPLITS = frozenset({
     "v21_real_hand_crops_from_vol_cc0",
+    "v21_megalith_cc0_hand_crops",
+    "v21_pd12m_cc0_hand_crops",
     "v21_synth_hands_apache",
+})
+POSE_SPLITS = frozenset({
+    "v21_megalith_cc0_skeleton_poses",
+    "v21_3d_controlled_qwen_gaps",
+    "v21_synth_fullbody_poses_apache",
 })
 
 
@@ -236,7 +267,7 @@ def build_crme_domain_targets(
         e_i = ec_l[i]
 
         # Macro hand crops where GroundingDINO didn't fire still depict close-up hands: use spatial_weight or central box
-        if sp == "v21_real_hand_crops_from_vol_cc0" and float(m_i.sum().item()) < 4.0:
+        if sp in MACRO_HAND_CROP_SPLITS and float(m_i.sum().item()) < 4.0:
             if sw_2d is not None and float((sw_2d[i] > 1.05).sum().item()) >= 4.0:
                 m_i = (sw_2d[i] > 1.05).float()
             else:
@@ -254,7 +285,7 @@ def build_crme_domain_targets(
 
         if "hands" in dom_set and (leaf in HANDS_LEAVES or sp in HAND_SPLITS):
             gt_masks["hands"][i] = m_i
-        if "pose_limbs" in dom_set and (leaf in POSE_LEAVES):
+        if "pose_limbs" in dom_set and (leaf in POSE_LEAVES or sp in POSE_SPLITS):
             gt_masks["pose_limbs"][i] = m_i
         if "multi_entity" in dom_set and (leaf in MULTI_LEAVES or has_multi_ent):
             m_me = m_i if float(m_i.sum().item()) >= 4.0 else (e_i > 0).float()

@@ -439,6 +439,9 @@ def main() -> int:
     ap.add_argument("--cf-margin", type=float, default=0.015)
     ap.add_argument("--w-grad", type=float, default=0.25)
     ap.add_argument("--w-x0", type=float, default=0.20)
+    ap.add_argument("--sigma-gate-t-lo", type=float, default=0.0, help="If >0 (e.g. 0.25), damp SceneDoc velocity/CF loss below t_lo and ramp up to 1.0 at t_hi")
+    ap.add_argument("--sigma-gate-t-hi", type=float, default=0.35, help="Upper ramp threshold for sigma-weighted SceneDoc supervision (default 0.35)")
+    ap.add_argument("--w-low-t-anchor", type=float, default=0.0, help="If >0 (e.g. 0.50), anchor LOW_t < t_lo predictions to bare frozen trunk (zero fine-texture interference)")
     ap.add_argument("--ema-decay", type=float, default=0.985)
     ap.add_argument("--grad-ckpt-every", type=int, default=2)
     ap.add_argument("--seed", type=int, default=20261229)
@@ -618,22 +621,45 @@ def main() -> int:
 
             err2_tok = (v_pred.float() - v_tgt_tok.float()).pow(2)
             per_sample_vel = err2_tok.mean(dim=(1, 2))
-            l_vel = per_sample_vel.mean()
+            if float(args.sigma_gate_t_lo) > 0.0:
+                t_lo = float(args.sigma_gate_t_lo)
+                t_hi = max(t_lo + 1e-3, float(args.sigma_gate_t_hi))
+                w_hi = ((t - t_lo) / (t_hi - t_lo)).clamp(0.0, 1.0)
+                w_lo = 1.0 - w_hi
+                l_vel = (per_sample_vel * (0.15 + 0.85 * w_hi)).mean()
+            else:
+                w_hi = torch.ones_like(t)
+                w_lo = torch.zeros_like(t)
+                l_vel = per_sample_vel.mean()
 
-            # x0 + spatial gradient fidelity terms
+            # x0 + spatial gradient fidelity terms (sigma-gated so LOW_t doesn't fight frozen trunk textures!)
             v_pred_4d = _unpatchify_tok(v_pred.float(), gh, gw, 32, 2)
             x0_pred = xt - t[:, None, None, None] * v_pred_4d
-            x0_w = (1.0 - t).clamp(0.05, 1.0).pow(2)
+            x0_w = (1.0 - t).clamp(0.05, 1.0).pow(2) * w_hi
             l_x0 = ((x0_pred - x0).pow(2).mean(dim=(1, 2, 3)) * x0_w).mean()
             gx_p = x0_pred[..., :, 1:] - x0_pred[..., :, :-1]
             gx_t = x0[..., :, 1:] - x0[..., :, :-1]
             gy_p = x0_pred[..., 1:, :] - x0_pred[..., :-1, :]
             gy_t = x0[..., 1:, :] - x0[..., :-1, :]
-            l_grad = 0.5 * ((gx_p - gx_t).abs().mean() + (gy_p - gy_t).abs().mean())
+            grad_ps = 0.5 * ((gx_p - gx_t).abs().mean(dim=(1, 2, 3)) + (gy_p - gy_t).abs().mean(dim=(1, 2, 3)))
+            l_grad = (grad_ps * w_hi).mean()
 
             l_total = l_vel + float(args.w_x0) * l_x0 + float(args.w_grad) * l_grad
 
-            # Counterfactual Shuffled-SceneDoc Margin Loss on ga==0 (forbids content-agnostic norm damping!)
+            # Optional LOW_t < t_lo zero-drift abstention anchor against bare frozen trunk (scene_scale=0.0)
+            if float(args.w_low_t_anchor) > 0.0 and float(w_lo.sum().item()) > 1e-4:
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    v_bare = dit(
+                        x_tok, t, gh, gw,
+                        cond=cond, cond_valid_mask=cmask,
+                        scene_cond=None, scene_valid_mask=None,
+                        scene_global=None, scene_scale=0.0,
+                    )
+                    v_bare = v_bare[0] if isinstance(v_bare, tuple) else v_bare
+                l_low_anc = ((v_pred.float() - v_bare.float()).pow(2).mean(dim=(1, 2)) * w_lo).mean()
+                l_total = l_total + float(args.w_low_t_anchor) * l_low_anc
+
+            # Counterfactual Shuffled-SceneDoc Margin Loss on ga==0 (sigma-gated to active layout/optics regime!)
             if ga == 0 and float(args.w_cf_margin) > 0.0 and sc_scale == 1.0 and int(x0.shape[0]) >= 2:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     v_shuf = dit(
@@ -646,7 +672,7 @@ def main() -> int:
                     )
                     v_shuf = v_shuf[0] if isinstance(v_shuf, tuple) else v_shuf
                 per_sample_shuf = (v_shuf.float() - v_tgt_tok.float()).pow(2).mean(dim=(1, 2))
-                l_cf = F.relu(per_sample_vel - per_sample_shuf + float(args.cf_margin)).mean()
+                l_cf = (F.relu(per_sample_vel - per_sample_shuf + float(args.cf_margin)) * w_hi).mean()
                 l_total = l_total + float(args.w_cf_margin) * l_cf
                 step_cf += float(l_cf.item())
                 step_cf_win += float((per_sample_vel < per_sample_shuf).float().mean().item())
