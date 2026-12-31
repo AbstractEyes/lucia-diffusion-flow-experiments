@@ -385,6 +385,82 @@ def _move_v21_batch_to_device(batch: Dict[str, Any], device: torch.device, *, re
     return out
 
 
+def _apply_scenedoc_sidecar_warmstart(
+    dit: Any,
+    sidecar_path: str,
+    *,
+    expected_parent_sha256: str = "",
+) -> Dict[str, Any]:
+    """Load a verified `geofractal_scenedoc_sidecar_v1` safetensors sidecar onto `dit` before OP-LoRA/finetune."""
+    from safetensors import safe_open
+    sp = Path(sidecar_path)
+    if not sp.is_file():
+        raise FileNotFoundError(f"--warmstart-scenedoc-sidecar not found: {sp}")
+    sc_sha = _sha256_file(sp)
+    sd_cur = dict(dit.named_parameters())
+    applied = 0
+    with safe_open(str(sp), framework="pt", device="cpu") as f:
+        meta = dict(f.metadata() or {})
+        declared_parent = str(meta.get("parent_ckpt_sha256") or "").strip().lower()
+        exp_parent = str(expected_parent_sha256 or "").strip().lower()
+        if exp_parent and declared_parent and declared_parent != exp_parent:
+            raise ValueError(
+                f"SceneDoc sidecar parent_ckpt_sha256 mismatch: {declared_parent[:16]} != {exp_parent[:16]}"
+            )
+        for raw_k in f.keys():
+            k = raw_k[len("model."):] if raw_k.startswith("model.") else raw_k
+            if k not in sd_cur:
+                raise KeyError(f"SceneDoc sidecar key {k!r} not found in UnifiedFlowDiT")
+            t_in = f.get_tensor(raw_k)
+            p = sd_cur[k]
+            if tuple(t_in.shape) != tuple(p.shape):
+                raise ValueError(f"SceneDoc sidecar shape mismatch on {k}: {tuple(t_in.shape)} vs {tuple(p.shape)}")
+            p.data.copy_(t_in.to(device=p.device, dtype=p.dtype))
+            applied += 1
+    return {"path": str(sp), "sha256": sc_sha, "applied_tensors": applied, "parent_ckpt_sha256": declared_parent}
+
+
+def _promote_scenedoc_readouts_to_muon(
+    dit: Any,
+    groups: List[Dict[str, Any]],
+    *,
+    lr: float,
+    muon_lr_ratio: float,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Promote 2D SceneDoc residual write-backs (`global_ada`, `xattn.out_proj`, `scene_fusers.out_proj`)
+    from Adam into NorMuon at `0.5 * lr * muon_lr_ratio` (`wd = 0.0`) to prevent SceneDoc spectral collapse."""
+    target_ids: set[int] = set()
+    target_params: List[torch.nn.Parameter] = []
+    for name, p in dit.named_parameters():
+        if not p.requires_grad or p.ndim != 2:
+            continue
+        low = name.lower()
+        is_sc_readout = (
+            (low.startswith("scene_conditioners.") and (low.endswith(".global_ada.weight") or low.endswith(".out_proj.weight")))
+            or ("scene_fusers." in low and low.endswith(".out_proj.weight"))
+        )
+        if is_sc_readout:
+            target_ids.add(id(p))
+            target_params.append(p)
+    if not target_params:
+        return groups, 0
+    new_groups: List[Dict[str, Any]] = []
+    for g in groups:
+        kept = [p for p in g["params"] if id(p) not in target_ids]
+        if kept:
+            ng = dict(g)
+            ng["params"] = kept
+            new_groups.append(ng)
+    new_groups.append({
+        "name": "scene_readout_muon",
+        "params": target_params,
+        "lr": 0.5 * float(lr) * float(muon_lr_ratio),
+        "weight_decay": 0.0,
+        "muon": True,
+    })
+    return new_groups, len(target_params)
+
+
 # --------------------------------------------------------------------------- Main Phase 2 / Phase 3 DDP Trainer
 
 def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, device: torch.device) -> int:
@@ -426,6 +502,20 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         if rank == 0:
             print(f"[V2.1 INIT] Student warm-start: {args.resume_ckpt} (sha256={resume_sha[:16] or 'remote'})", flush=True)
         td.load_resume_weights(dit, args.resume_ckpt, hf_token=hf_tok or None)
+
+        scenedoc_ws_info: Dict[str, Any] = {}
+        ws_sc_path = str(getattr(args, "warmstart_scenedoc_sidecar", "") or "").strip()
+        if ws_sc_path:
+            scenedoc_ws_info = _apply_scenedoc_sidecar_warmstart(
+                dit, ws_sc_path, expected_parent_sha256=resume_sha,
+            )
+            if rank == 0:
+                print(
+                    f"[V2.1 SCENEDOC-WS] Loaded verified SceneDoc NorMuon sidecar {ws_sc_path} "
+                    f"({scenedoc_ws_info['applied_tensors']} tensors, sha256={scenedoc_ws_info['sha256'][:16]})",
+                    flush=True,
+                )
+
         for p in dit.parameters():
             p.requires_grad_(True)
 
@@ -485,6 +575,8 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 energy_threshold=energy_cfg,
                 target_scope=str(args.oplora_scope),
                 init_seed=init_seed_opt,
+                fast_bf16_act=bool(getattr(args, "oplora_fast_bf16_act", True)),
+                polar_a=bool(getattr(args, "oplora_polar_a", False)),
             )
             if rank == 0:
                 print(
@@ -495,23 +587,31 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         if dist.is_initialized():
             for p in dit.parameters():
                 dist.broadcast(p.data, src=0)
+            # Also broadcast registered buffers (including OPLoRA U_k / V_k SVD projectors) so all ranks are bit-identical!
+            for b in dit.buffers():
+                if b.is_floating_point() or b.dtype in (torch.int64, torch.int32, torch.uint8, torch.bool):
+                    dist.broadcast(b.data, src=0)
             dist.barrier()
 
         # 2) Build Frozen BF16 Teacher Anchor (only when bg or replay teacher weight > 0!)
-        teacher_ckpt = args.teacher_ckpt or args.resume_ckpt
+        teacher_ckpt = str(args.teacher_ckpt or "").strip() or args.resume_ckpt
         teacher_dit = None
         if float(args.bg_teacher_weight) > 0.0 or float(args.replay_teacher_weight) > 0.0:
             teacher_dit = td.build_chicken_run_dit(args.arch, flow_shift=float(args.flow_shift), fast_sdpa=True, device=device)
             teacher_dit.scene_encoder.enable_reasoning_strength()
             teacher_dit.scene_encoder.to(device)
             td.load_resume_weights(teacher_dit, teacher_ckpt, hf_token=hf_tok or None)
+            if ws_sc_path and teacher_ckpt == args.resume_ckpt:
+                _apply_scenedoc_sidecar_warmstart(teacher_dit, ws_sc_path, expected_parent_sha256=resume_sha)
             teacher_dit.to(device=device, dtype=torch.bfloat16).eval()
             for p in teacher_dit.parameters():
                 p.requires_grad_(False)
             if rank == 0:
                 print(f"[V2.1 ANCHOR] Frozen BF16 teacher loaded from {teacher_ckpt} (bg={args.bg_teacher_weight}, replay={args.replay_teacher_weight})", flush=True)
 
-        # 3) Optimizer (SVD/Polar/NorMuon + Adam or pure OPLoRA/Sigma-OPLoRA Adam), grad sync, PostHocEMA
+        # 3) Optimizer (SVD/Polar/NorMuon + Adam, with audited OPLoRA+NorMuon-A, Polar-SNR beta-annealing & Triton-SAMuon-16)
+        oplora_use_normuon_a = bool(getattr(args, "oplora_use_normuon_a", False))
+        promoted_scenedoc_readouts = 0
         if use_sigma_oplora:
             b_lr_m = tuple(float(x) for x in str(args.sigma_oplora_band_lr_mults).split(","))
             if len(b_lr_m) != 3:
@@ -525,12 +625,16 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 weight_decay=float(args.weight_decay),
                 band_lr_mults=(b_lr_m[0], b_lr_m[1], b_lr_m[2]),
                 per_group_lr_mults=grp_lr_m,
+                use_normuon_a=oplora_use_normuon_a,
+                muon_lr_ratio=float(args.muon_lr_ratio),
             )
         elif use_oplora:
             groups = build_oplora_param_groups(
                 dit,
                 lr=float(args.lr),
                 weight_decay=float(args.weight_decay),
+                use_normuon_a=oplora_use_normuon_a,
+                muon_lr_ratio=float(args.muon_lr_ratio),
             )
         else:
             groups, _ = v2t.build_v2_param_groups(
@@ -540,22 +644,39 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 toggle_lr_mult=float(args.toggle_lr_mult),
                 weight_decay=float(args.weight_decay),
             )
+            if bool(getattr(args, "scenedoc_normuon_routing", True)):
+                groups, promoted_scenedoc_readouts = _promote_scenedoc_readouts_to_muon(
+                    dit, groups, lr=float(args.lr), muon_lr_ratio=float(args.muon_lr_ratio),
+                )
         all_params = [p for p in dit.parameters() if p.requires_grad]
         grad_sync: Any = (
             td.AsyncBucketedGradSync(all_params, dit.blocks, device=device, sync_dtype="fp32", blocks_per_bucket=4)
             if (str(args.grad_sync_mode) == "overlap" and dist.is_initialized() and not use_oplora)
             else td.FlatFp32GradSync(all_params, device=device, sync_dtype="fp32")
         )
+        b_ann_s = getattr(args, "muon_beta_anneal_start", None)
+        b_ann_e = getattr(args, "muon_beta_anneal_end", None)
         opt = DifferentialSVDMuonAdamOptimizer(
             groups,
             muon_backend=str(args.muon_backend),
             polar_lower_bound=float(args.polar_lower_bound),
             notch_c2=float(args.notch_c2),
             notch_c4=float(args.notch_c4),
+            normuon_beta2=float(getattr(args, "normuon_beta2", 0.95)),
+            beta_anneal_start=b_ann_s,
+            beta_anneal_end=b_ann_e,
+            beta_anneal_start_frac=float(getattr(args, "muon_beta_anneal_start_frac", 0.25)),
+            beta_anneal_end_frac=float(getattr(args, "muon_beta_anneal_end_frac", 0.95)),
+            total_steps=int(args.steps),
+            samuon=bool(getattr(args, "muon_samuon", False)),
+            samuon_gamma=float(getattr(args, "muon_samuon_gamma", 2.0)),
+            samuon_rank=int(getattr(args, "muon_samuon_rank", 16)),
+            samuon_warmup_steps=int(getattr(args, "muon_samuon_warmup_steps", 400)),
+            samuon_preserve_norm=True,
         )
         phema = PostHocEMA(dit, gammas=(8.0, 16.0)) if (rank == 0 and not args.no_phema) else None
 
-        # 4) Dual Windowed Stores: 70% v2.1 Traits + 30% Core v2 Preservation Replay
+        # 4) Dual Windowed Stores: v2.1 Traits + Core v2 Preservation Replay
         split_mults = v2t.parse_split_weight_mults(args.split_weight_mults)
         replay_split_mults = v2t.parse_split_weight_mults(args.replay_split_weight_mults)
         leaf_mults: Dict[str, float] = {}
@@ -578,6 +699,13 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             bg_teacher_weight=float(args.bg_teacher_weight),
             roi_power=float(args.roi_power),
         )
+        # Fail-closed DDP quarantine digest verification (per bmo 20261231T045555Z): all ranks must share identical exclusions!
+        if dist.is_initialized():
+            q_digests: List[str] = ["" for _ in range(world)]
+            dist.all_gather_object(q_digests, str(trait_store.quarantine_manifest_sha256))
+            if len(set(q_digests)) != 1:
+                raise RuntimeError(f"DDP quarantine_rows.json digest mismatch across ranks: {q_digests}")
+
         replay_store = CoreV2WindowedStore(
             Path(args.replay_cache_dir),
             stage="1024",
@@ -603,10 +731,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 f"\n=== CHICKEN-RUN-V2.1 DIRECT REGULARIZED MASKED FINETUNE ({run_tag} | {world} GPUs) ===\n"
                 f"  patch_mask_ratio=0.00 (100% 4,096-token native 1024px) | low_t_frac={args.low_t_frac:.2f} [0.005..{args.low_t_max:.2f}] | roi_power={args.roi_power:.2f}\n"
                 f"  micro_batch={micro_batch} x grad_accum={grad_accum} x world={world} -> B_eff={eff_batch} | steps={steps:,} ({steps*eff_batch:,} views)\n"
-                f"  optimizer: backend={args.muon_backend} (lb={args.polar_lower_bound}, c2={args.notch_c2}, c4={args.notch_c4}) | oplora_rank={args.oplora_rank} (e={args.oplora_energy_threshold}, scope={args.oplora_scope})\n"
-                f"  lr={args.lr:.1e} (muon {args.lr*args.muon_lr_ratio:.1e}, min_ratio={args.min_lr_ratio:.2f}) | x0_w={args.x0_weight} grad_w={args.grad_weight} | w_3d={args.w_3d}\n"
-                f"  teacher_anchor: bg={args.bg_teacher_weight} replay={args.replay_teacher_weight} | replay_frac={replay_frac:.2f} | sync_rotate={use_sync_rot}\n"
-                f"  trait_shards={trait_store.window_shards}/{len(trait_store.all_shard_ids)} | replay_shards={replay_store.window_shards}/{len(replay_store.all_shard_ids)}\n"
+                f"  optimizer: backend={args.muon_backend} (beta2={getattr(args,'normuon_beta2',0.95)}, anneal={b_ann_s}->{b_ann_e}, samuon={bool(getattr(args,'muon_samuon',False))}) | "
+                f"oplora_rank={args.oplora_rank} (e={args.oplora_energy_threshold}, scope={args.oplora_scope}, normuon_a={oplora_use_normuon_a}) | scenedoc_muon_promoted={promoted_scenedoc_readouts}\n"
+                f"  lr={args.lr:.1e} (muon {args.lr*args.muon_lr_ratio:.1e}, min_ratio={args.min_lr_ratio:.2f}) | x0_w={args.x0_weight} grad_w={args.grad_weight} | w_3d={args.w_3d} w_cf_scene={getattr(args,'w_cf_scene',0.0)}\n"
+                f"  teacher_anchor: bg={args.bg_teacher_weight} replay={args.replay_teacher_weight} ({Path(teacher_ckpt).name if teacher_dit is not None else 'disabled'}) | replay_frac={replay_frac:.2f} | sync_rotate={use_sync_rot}\n"
+                f"  trait_shards={trait_store.window_shards}/{len(trait_store.all_shard_ids)} (quarantine={trait_store.quarantine_manifest_sha256[:12] or 'none'}) | replay_shards={replay_store.window_shards}/{len(replay_store.all_shard_ids)}\n"
                 f"  leaf_mults_active={len(leaf_mults)} | split_mults={split_mults or 'default'} | replay_split_mults={replay_split_mults or 'default'}\n"
                 f"  nvme_ckpt_dir={args.nvme_ckpt_dir or 'disabled'} | upload_mid_ckpts={bool(args.upload_mid_ckpts)}",
                 flush=True,
@@ -614,12 +743,16 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
 
         dit.train()
         dit.set_gradient_checkpointing(True, every=max(1, int(args.grad_ckpt_every)))
-        if bool(args.compile) and not use_oplora:
+        compile_ok = bool(args.compile) and (
+            (not use_oplora)
+            or (bool(getattr(args, "compile_oplora", True)) and not use_sigma_oplora)
+        )
+        if compile_ok:
             n_cmp = td.compile_dit_modules(dit, dynamic=True, mode="default")
             if rank == 0:
-                print(f"  [COMPILE] Compiled {n_cmp} student DiT submodules (dynamic=True)", flush=True)
-        elif bool(args.compile) and use_oplora and rank == 0:
-            print("  [COMPILE] Skipped torch.compile on OPLoRA arm (preserves exact ieee_fp32_matmul subspace projection)", flush=True)
+                print(f"  [COMPILE] Compiled {n_cmp} student DiT submodules (dynamic=True, oplora={use_oplora})", flush=True)
+        elif bool(args.compile) and rank == 0:
+            print("  [COMPILE] Skipped torch.compile (sigma_oplora or --no-compile-oplora)", flush=True)
 
         # Rank-synchronized deterministic (is_replay, bucket_name) plan!
         plan: List[Tuple[bool, str]] = []
@@ -639,12 +772,19 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
         rotate_every = int(args.rotate_every)
         plan_cursor = 0
         hist_vel, hist_grad, hist_anc, hist_l3d = [], [], [], []
+        hist_cf, hist_cf_win_broad, hist_cf_win_elig = [], [], []
+        cf_eligible_rows_total = 0
+        cf_broad_rows_total = 0
         non_finite_skips = 0
         t0 = time.monotonic()
 
         try:
             rank_stagger = rank * max(1, rotate_every // max(1, world)) if rotate_every > 0 else 0
             half_rot = max(1, rotate_every // 2) if rotate_every > 0 else 0
+            w_cf_scene = float(getattr(args, "w_cf_scene", 0.0))
+            cf_scene_margin = float(getattr(args, "cf_scene_margin", 0.003))
+            cf_t_lo = float(getattr(args, "cf_scene_t_lo", 0.25))
+            cf_t_hi = max(cf_t_lo + 1e-3, float(getattr(args, "cf_scene_t_hi", 0.35)))
             for step in range(steps):
                 if rotate_every > 0 and step > 0:
                     if use_sync_rot:
@@ -669,6 +809,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 acc_grad = torch.zeros((), device=device)
                 acc_anc = torch.zeros((), device=device)
                 acc_l3d = torch.zeros((), device=device)
+                acc_cf = torch.zeros((), device=device)
+                step_cf_cnt = 0
+                step_cf_win_b = 0.0
+                step_cf_win_e = 0.0
+                step_cf_elig_cnt = 0
                 step_finite = torch.ones((), device=device)
                 last_bkt = ""
 
@@ -748,15 +893,54 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                         x0_weight=float(args.x0_weight),
                         grad_weight=float(args.grad_weight),
                     )
+                    l_cf_val = l_vel.new_zeros(())
+                    if ga == 0 and w_cf_scene > 0.0 and sc_scale == 1.0 and int(x0.shape[0]) >= 2:
+                        has_sc = batch["sec_valid"].any(dim=1)
+                        if int(has_sc.sum().item()) >= 2:
+                            # Roll SceneDoc conditioning across rows that actually carry SceneDoc!
+                            sc_idx = torch.nonzero(has_sc, as_tuple=False).squeeze(-1)
+                            roll_idx = torch.arange(int(x0.shape[0]), device=device)
+                            roll_idx[sc_idx] = torch.roll(sc_idx, shifts=1, dims=0)
+                            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+                                v_shuf_tok, _, _ = dit.forward_with_imprint3d(
+                                    x_tok, t, gh, gw,
+                                    cond=batch["cond"], cond_valid_mask=batch["cmask"],
+                                    scene_cond=sc_enc.scene_tokens[roll_idx],
+                                    scene_valid_mask=sc_enc.scene_mask[roll_idx],
+                                    scene_global=sc_enc.scene_global[roll_idx],
+                                    scene_scale=1.0,
+                                    imprint3d_undertone=batch["u_in"], imprint3d_looseness=batch["loose"],
+                                    imprint3d_active_mask=batch["active"], imprint3d_token_cluster_map=batch["cm_in"],
+                                    scene_blob_coop_scale=1.0, return_imprint3d_pred=False,
+                                    return_imprint3d_writes=False, token_indices=None,
+                                )
+                            ps_true = (v_pred_tok.float() - v_tgt_tok.float()).pow(2).mean(dim=(1, 2))
+                            ps_shuf = (v_shuf_tok.float() - v_tgt_tok.float()).pow(2).mean(dim=(1, 2))
+                            w_hi = ((t.float() - cf_t_lo) / (cf_t_hi - cf_t_lo)).clamp(0.0, 1.0)
+                            w_eff = w_hi * has_sc.float()
+                            denom_w = w_eff.sum().clamp_min(1.0)
+                            l_cf_val = (torch.relu(ps_true - ps_shuf + cf_scene_margin) * w_eff).sum() / denom_w
+                            wins = (ps_true < ps_shuf).float()
+                            n_sc_i = int(has_sc.sum().item())
+                            step_cf_win_b += float((wins * has_sc.float()).sum().item()) / float(max(1, n_sc_i))
+                            step_cf_cnt += 1
+                            cf_broad_rows_total += n_sc_i
+                            elig_mask = has_sc & (w_hi > 0.0)
+                            n_el_i = int(elig_mask.sum().item())
+                            if n_el_i > 0:
+                                step_cf_win_e += float((wins * elig_mask.float()).sum().item()) / float(n_el_i)
+                                step_cf_elig_cnt += 1
+                                cf_eligible_rows_total += n_el_i
+
                     if pred_3d is not None and has_any_valid_3d:
                         if bool(v_mask.all().item()):
                             l3_val = compute_subpredictor_3d_loss(pred_3d, batch["u_gt"])["loss_3d"]
                         else:
                             l3_val = compute_subpredictor_3d_loss({k: v[v_mask] for k, v in pred_3d.items()}, batch["u_gt"][v_mask])["loss_3d"]
-                        loss_micro = (l_flow + float(args.w_3d) * l3_val) / float(grad_accum)
+                        loss_micro = (l_flow + float(args.w_3d) * l3_val + w_cf_scene * l_cf_val) / float(grad_accum)
                     else:
                         l3_val = l_vel.new_zeros(())
-                        loss_micro = l_flow / float(grad_accum)
+                        loss_micro = (l_flow + w_cf_scene * l_cf_val) / float(grad_accum)
 
                     step_finite = step_finite * torch.isfinite(loss_micro).float()
                     if ga == grad_accum - 1 and isinstance(grad_sync, td.AsyncBucketedGradSync):
@@ -767,6 +951,7 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                     acc_grad = acc_grad + l_grad.detach() / float(grad_accum)
                     acc_anc = acc_anc + l_anc.detach() / float(grad_accum)
                     acc_l3d = acc_l3d + l3_val.detach() / float(grad_accum)
+                    acc_cf = acc_cf + l_cf_val.detach()
 
                 grad_sync.sync()
                 gnorm_t = torch.nn.utils.clip_grad_norm_(all_params, max_norm=1.0)
@@ -795,6 +980,11 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 hist_grad.append(float(acc_grad.item()))
                 hist_anc.append(float(acc_anc.item()))
                 hist_l3d.append(float(acc_l3d.item()))
+                if step_cf_cnt > 0:
+                    hist_cf.append(float(acc_cf.item()))
+                    hist_cf_win_broad.append(step_cf_win_b / step_cf_cnt)
+                if step_cf_elig_cnt > 0:
+                    hist_cf_win_elig.append(step_cf_win_e / step_cf_elig_cnt)
 
                 if rank == 0 and ((step + 1) % int(args.log_every) == 0 or (step + 1) == steps or step == 0):
                     el = max(time.monotonic() - t0, 1e-3)
@@ -810,11 +1000,13 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                             mem_tag = f" | cg={cg_gib:.0f}G vma={n_vma}"
                         except Exception:
                             mem_tag = ""
+                    cf_tag = f" cf={np.mean(hist_cf[-40:]):.4f}({np.mean(hist_cf_win_elig[-40:]):.0%})" if hist_cf_win_elig else ""
+                    beta_tag = f" b={opt.last_muon_beta:.3f}" if (b_ann_s is not None and b_ann_e is not None) else ""
                     print(
                         f"  [v2.1 {run_tag} | st {step+1:4d}/{steps} | {last_bkt:11s}] "
                         f"vel={np.mean(hist_vel[-40:]):.4f} grad={np.mean(hist_grad[-40:]):.4f} "
-                        f"anc={np.mean(hist_anc[-40:]):.4f} l3d={np.mean(hist_l3d[-40:]):.4f} | "
-                        f"gn={float(gnorm_t.item()):.2f} lr={lr_mult:.3f} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_m:.1f}m{mem_tag}",
+                        f"anc={np.mean(hist_anc[-40:]):.4f} l3d={np.mean(hist_l3d[-40:]):.4f}{cf_tag} | "
+                        f"gn={float(gnorm_t.item()):.2f} lr={lr_mult:.3f}{beta_tag} | {1.0/max(sps,1e-6):.2f}s/st VRAM={vram_gb:.1f}GB ETA={eta_m:.1f}m{mem_tag}",
                         flush=True,
                     )
 
@@ -969,8 +1161,27 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "run_tag": run_tag,
                 "resume_ckpt": args.resume_ckpt,
                 "parent_ckpt_sha256": resume_sha,
-                "teacher_ckpt": teacher_ckpt,
+                "scenedoc_warmstart": scenedoc_ws_info,
+                "quarantine_manifest_sha256": str(trait_tel.get("quarantine_manifest_sha256", "")),
+                "teacher_ckpt": teacher_ckpt if teacher_dit is not None else "",
                 "muon_backend": str(args.muon_backend),
+                "normuon_beta2": float(getattr(args, "normuon_beta2", 0.95)),
+                "muon_beta_anneal": {
+                    "start": b_ann_s,
+                    "end": b_ann_e,
+                    "start_frac": float(getattr(args, "muon_beta_anneal_start_frac", 0.25)),
+                    "end_frac": float(getattr(args, "muon_beta_anneal_end_frac", 0.95)),
+                    "final_beta": round(float(opt.last_muon_beta), 5),
+                },
+                "muon_samuon": {
+                    "enabled": bool(getattr(args, "muon_samuon", False)),
+                    "gamma": float(getattr(args, "muon_samuon_gamma", 2.0)),
+                    "rank": int(getattr(args, "muon_samuon_rank", 16)),
+                    "warmup_steps": int(getattr(args, "muon_samuon_warmup_steps", 400)),
+                    "preserve_norm": True,
+                },
+                "scenedoc_normuon_promoted_matrices": int(promoted_scenedoc_readouts),
+                "oplora_use_normuon_a": bool(oplora_use_normuon_a),
                 "polar_lower_bound": float(args.polar_lower_bound),
                 "notch_c2": float(args.notch_c2),
                 "notch_c4": float(args.notch_c4),
@@ -993,6 +1204,17 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
                 "low_t_max": float(args.low_t_max),
                 "bg_teacher_weight": float(args.bg_teacher_weight),
                 "replay_teacher_weight": float(args.replay_teacher_weight),
+                "cf_scene": {
+                    "weight": w_cf_scene,
+                    "margin": cf_scene_margin,
+                    "effective_t_lo": cf_t_lo,
+                    "effective_t_hi": cf_t_hi,
+                    "broad_rows": cf_broad_rows_total,
+                    "eligible_rows": cf_eligible_rows_total,
+                    "loss_end": round(float(np.mean(hist_cf[-40:])), 5) if hist_cf else None,
+                    "win_broad_end": round(float(np.mean(hist_cf_win_broad[-40:])), 4) if hist_cf_win_broad else None,
+                    "win_eligible_end": round(float(np.mean(hist_cf_win_elig[-40:])), 4) if hist_cf_win_elig else None,
+                },
                 "replay_frac": replay_frac,
                 "sync_rotate": use_sync_rot,
                 "split_weight_mults": split_mults,
@@ -1174,7 +1396,8 @@ def main() -> int:
     ap.add_argument("--arch", default="706m")
     ap.add_argument("--resume-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
     ap.add_argument("--expected-resume-sha256", default="")
-    ap.add_argument("--teacher-ckpt", default="/workspace/runs/chicken_run_v2_stage_1024px_polished/chicken_run_v2_706m_stage_1024px_polished_phema_g8.safetensors")
+    ap.add_argument("--warmstart-scenedoc-sidecar", default="", help="Optional verified geofractal_scenedoc_sidecar_v1 safetensors to load onto student before OP-LoRA/finetune.")
+    ap.add_argument("--teacher-ckpt", default="", help="Optional teacher anchor ckpt (defaults to --resume-ckpt when teacher anchor weights > 0; never stale v2-1024-polished!).")
     ap.add_argument("--eval-ckpt", default="")
     ap.add_argument("--eval-oplora-adapters", default="", help="Comma-separated standalone OP-LoRA/Sigma-OPLoRA adapter specs (`path[:scale],...`) for --mode eval.")
     ap.add_argument("--eval-sigma-band-scales", default="1.0,1.0,1.0", help="Per-band inference scales `(low,mid,high)` for Sigma OP-LoRA evaluation.")
@@ -1192,15 +1415,30 @@ def main() -> int:
     ap.add_argument("--upload-mid-ckpts", action="store_true", default=False)
     ap.add_argument("--skip-g16", action="store_true", default=False)
     ap.add_argument("--muon-backend", choices=VALID_MUON_BACKENDS, default="torch_ns5_bf16")
+    ap.add_argument("--normuon-beta2", type=float, default=0.95, help="NorMuon neuron-wise second-moment beta2 (0.95 when pairing with SAMuon, 0.99 for standalone >=300M).")
+    ap.add_argument("--muon-beta-anneal-start", type=float, default=None, help="Fast-to-Slow Polar-SNR start beta (e.g. 0.88) paired with pHEMA (SVD101 Law E).")
+    ap.add_argument("--muon-beta-anneal-end", type=float, default=None, help="Fast-to-Slow Polar-SNR end beta (e.g. 0.975) paired with pHEMA (SVD101 Law E).")
+    ap.add_argument("--muon-beta-anneal-start-frac", type=float, default=0.25)
+    ap.add_argument("--muon-beta-anneal-end-frac", type=float, default=0.95)
+    ap.add_argument("--muon-samuon", action="store_true", default=False, help="Enable Norm-Matched Triton-SAMuon-16 (pair with normuon_beta2=0.95, SVD088-091).")
+    ap.add_argument("--muon-samuon-gamma", type=float, default=2.0)
+    ap.add_argument("--muon-samuon-rank", type=int, default=16)
+    ap.add_argument("--muon-samuon-warmup-steps", type=int, default=400)
+    ap.add_argument("--scenedoc-normuon-routing", action="store_true", default=True, help="Promote 2D SceneDoc residual write-backs (global_ada, out_proj) to NorMuon during full-trunk finetuning.")
+    ap.add_argument("--no-scenedoc-normuon-routing", dest="scenedoc_normuon_routing", action="store_false")
     ap.add_argument("--polar-lower-bound", type=float, default=2e-4)
     ap.add_argument("--notch-c2", type=float, default=0.35)
     ap.add_argument("--notch-c4", type=float, default=0.0)
     ap.add_argument("--oplora-rank", type=int, default=0)
     ap.add_argument("--oplora-alpha", type=float, default=64.0)
     ap.add_argument("--oplora-energy-threshold", type=float, default=0.55)
-    ap.add_argument("--oplora-energy-map", default="", help="Optional JSON dict overriding energy_threshold per organ group (e.g. '{\"w2\":0.85,\"find_attn\":0.55,\"default\":0.55}').")
+    ap.add_argument("--oplora-energy-map", default="", help="Optional JSON dict overriding energy_threshold per organ group (e.g. '{\"early_blocks\":0.45,\"late_blocks\":0.60,\"default\":0.55}').")
     ap.add_argument("--oplora-init-seed", type=int, default=-1, help="Deterministic lora_A init seed (paired ablation fairness per bmo 20261227T142020Z; -1 disables).")
     ap.add_argument("--oplora-scope", choices=VALID_OPLORA_SCOPES, default="blocks_and_scene")
+    ap.add_argument("--oplora-use-normuon-a", action="store_true", default=False, help="Route OPLoRA lora_A through NorMuon NS_8 (wd=0.0) while keeping zero-born lora_B on Adam (wd=0.0) per v0.2.2 audit.")
+    ap.add_argument("--oplora-fast-bf16-act", action="store_true", default=True, help="Keep (P_L B, A P_R) in fp32 while running activation matmuls in native BF16 Tensor Cores.")
+    ap.add_argument("--no-oplora-fast-bf16-act", dest="oplora_fast_bf16_act", action="store_false")
+    ap.add_argument("--oplora-polar-a", action="store_true", default=False, help="Enable differentiable polar orthogonalization on A_proj (recommended only for rank<=32).")
     ap.add_argument("--sigma-oplora-ranks", default="", help="Enable Asymmetric 3-Band Sigma-Gated Double-Sided OP-LoRA with `r_low,r_mid,r_high` (e.g. `64,48,16` or `64,32,0`).")
     ap.add_argument("--sigma-oplora-edges", default="0.35,0.75", help="Band boundaries `e1,e2` on shift-warped flow timestep `t in [0,1]`.")
     ap.add_argument("--sigma-oplora-xfade", type=float, default=0.06, help="Cosine crossfade half-width between adjacent sigma bands.")
@@ -1231,6 +1469,10 @@ def main() -> int:
     ap.add_argument("--grad-weight", type=float, default=0.25)
     ap.add_argument("--bg-teacher-weight", type=float, default=0.10)
     ap.add_argument("--replay-teacher-weight", type=float, default=0.15)
+    ap.add_argument("--w-cf-scene", type=float, default=0.0, help="Optional sigma-gated SceneDoc counterfactual margin loss weight on ga==0.")
+    ap.add_argument("--cf-scene-margin", type=float, default=0.003)
+    ap.add_argument("--cf-scene-t-lo", type=float, default=0.25)
+    ap.add_argument("--cf-scene-t-hi", type=float, default=0.35)
     ap.add_argument("--replay-frac", type=float, default=0.30)
     ap.add_argument("--w-3d", type=float, default=0.03)
     ap.add_argument("--roi-power", type=float, default=1.0)
@@ -1240,6 +1482,8 @@ def main() -> int:
     ap.add_argument("--grad-sync-mode", choices=("overlap", "flat"), default="overlap")
     ap.add_argument("--compile", action="store_true", default=True)
     ap.add_argument("--no-compile", dest="compile", action="store_false")
+    ap.add_argument("--compile-oplora", action="store_true", default=True, help="Allow torch.compile on FastOPLoRALinear blocks (non-sigma).")
+    ap.add_argument("--no-compile-oplora", dest="compile_oplora", action="store_false")
     ap.add_argument("--no-phema", action="store_true")
     ap.add_argument("--trait-window-shards", type=int, default=48)
     ap.add_argument("--trait-rotate-count", type=int, default=6)

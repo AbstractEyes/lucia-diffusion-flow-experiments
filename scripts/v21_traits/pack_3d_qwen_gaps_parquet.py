@@ -137,11 +137,22 @@ def _write_parquet_shards(rows: List[Dict[str, Any]], dst_dir: Path, split_name:
         print(f"  [{split_name}] wrote {out_p.name} ({len(chunk)} rows, {out_p.stat().st_size/(1024*1024):.1f} MB)", flush=True)
         n_shards += 1
 
+    # Purge any obsolete trailing shard_XXXXX.parquet left over from a previously larger pack (per bmo 922cf41)
+    for old_p in sorted(dst_dir.glob("shard_*.parquet")):
+        try:
+            old_idx = int(old_p.stem.split("_")[-1])
+        except ValueError:
+            continue
+        if old_idx >= n_shards:
+            old_p.unlink(missing_ok=True)
+            print(f"  [{split_name}] removed stale trailing shard {old_p.name}", flush=True)
+
     meta = {
         "schema": "v21_3d_controlled_qwen_gaps_pack_v1",
         "split_name": split_name,
         "total_rows": len(rows),
         "n_shards": n_shards,
+        "split_flag_policy": "advisory_all_training_pack",
         "license": "Apache-2.0 (Qwen/Qwen-Image-Edit-2511 + Neta-Lumina v1.0 open BGs) + MIT (BiRefNet_HR)",
     }
     (dst_dir / "_DONE.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -186,6 +197,16 @@ def main() -> int:
     by_div = {"divA_solidbg": 0, "divB_compbg": 0, "studio_photo": 0}
     by_bucket: Dict[str, int] = {}
 
+    def _strip_studio_backdrop_clauses(prompt_txt: str) -> str:
+        """Strip obsolete uniform-studio backdrop phrases for Div B composited rows (per bmo d2c8ea0)."""
+        import re
+        clauses = [c.strip() for c in re.split(r"(?<=[.!?])\s+|,\s+(?=(?:plain|solid|uniform|studio|clean|neutral)\b)", str(prompt_txt or "")) if c.strip()]
+        kept = [
+            c for c in clauses
+            if not re.search(r"\b(solid|uniform|plain|neutral|clean)\b.{0,28}\b(backdrop|background|studio)\b|\bstudio backdrop\b", c, flags=re.IGNORECASE)
+        ]
+        return " ".join(kept).strip()
+
     t0 = time.monotonic()
     n_comp = 0
     for idx, mp in enumerate(meta_files):
@@ -201,7 +222,13 @@ def main() -> int:
         val_flag = "val" if (idx % 100 == 0) else "train"
         style = str(m.get("style") or "anime")
         bucket = str(m.get("bucket") or "pose")
-        rig_json = json.dumps({"camera": m.get("camera"), "joints_3d": m.get("joints_3d"), "joints_2d": m.get("joints_2d")})
+        orig_prompt = str(m.get("prompt") or "")
+        rig_json = json.dumps({
+            "camera": m.get("camera"),
+            "joints_3d": m.get("joints_3d"),
+            "joints_2d": m.get("joints_2d"),
+            "generation_prompt": orig_prompt,
+        })
         div_tag = "divA_solidbg" if style == "anime" else "studio_photo"
         cap_prefix = (
             f"[Division A: clean solid studio backdrop 3D-rig anime | {bucket}] "
@@ -220,7 +247,7 @@ def main() -> int:
             "height": h,
             "dhash64": dh,
             "split": val_flag,
-            "helper_caption": (cap_prefix + str(m.get("prompt") or ""))[:1900],
+            "helper_caption": (cap_prefix + orig_prompt)[:1900],
             "gap_bucket": bucket,
             "trie_pillar": "pose",
             "trie_leaf": bucket,
@@ -251,9 +278,18 @@ def main() -> int:
             im_bg_c = im_bg_r.crop((lx, ty, lx + w, ty + h))
             im_comp = Image.composite(im_fg, im_bg_c, alpha_im)
             webp_b = _encode_webp(im_comp, quality=92)
+            fg_subject_only = _strip_studio_backdrop_clauses(orig_prompt)
+            rig_json_b = json.dumps({
+                "camera": m.get("camera"),
+                "joints_3d": m.get("joints_3d"),
+                "joints_2d": m.get("joints_2d"),
+                "generation_prompt": orig_prompt,
+                "bg_uid": bg_rec["bg_uid"],
+                "bg_scene_id": bg_rec["scene_id"],
+            })
             cap_b = (
-                f"[Division B: superimposed open-floor scene ({bg_rec['scene_id']}) 3D-rig anime | {bucket}] "
-                f"{m.get('prompt', '')} Background scene: {bg_rec['prompt']}"
+                f"[Division B: composited open-floor scene ({bg_rec['scene_id']}) | {bucket}] "
+                f"Background scene: {bg_rec['prompt']}. Subject & pose: {fg_subject_only}"
             )[:1900]
             rows.append({
                 "sample_id": f"v21_3dgB_{jid}",
@@ -273,7 +309,7 @@ def main() -> int:
                 "trie_leaf": bucket,
                 "domain": "anime",
                 "division": "divB_compbg",
-                "rig_3d_json": rig_json,
+                "rig_3d_json": rig_json_b,
             })
             by_div["divB_compbg"] += 1
             by_bucket[bucket] = by_bucket.get(bucket, 0) + 1

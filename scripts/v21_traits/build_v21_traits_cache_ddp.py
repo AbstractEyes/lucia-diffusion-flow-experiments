@@ -569,6 +569,7 @@ def run_phase_seg_cap(args: argparse.Namespace, *, only_substep: Optional[str] =
                                 str(tbl["domain"][i].as_py() or "photo") if "domain" in names
                                 else ("anime" if "anime" in str(sp["split_name"]).lower() else "photo")
                             ),
+                            "division": str(tbl["division"][i].as_py() or "") if "division" in names else "",
                             "demographic_key": str(tbl["demographic_key"][i].as_py() or "") if "demographic_key" in names else "",
                             "expected_ocr": str(tbl["expected_ocr"][i].as_py() or "") if "expected_ocr" in names else "",
                             "ocr_read": str(tbl["ocr_read"][i].as_py() or "") if "ocr_read" in names else "",
@@ -710,11 +711,12 @@ def run_phase_seg_cap(args: argparse.Namespace, *, only_substep: Optional[str] =
                     fact_s = "; ".join(facts)
                     dom = mr["domain"]
                     split_n = str(sp.get("split_name") or "")
+                    row_div = str(mr.get("division") or "").strip().lower()
                     bg_rule = ""
-                    if "divA_solidbg" in split_n:
+                    if row_div == "diva_solidbg" or (not row_div and "divA_solidbg" in split_n):
                         bg_rule = " Explicitly state the simple solid colored studio background (e.g. 'simple background, solid pastel backdrop') and never invent scenery."
-                    elif "divB_compbg" in split_n:
-                        bg_rule = " Explicitly describe the surrounding environment background as well as the character."
+                    elif row_div == "divb_compbg" or (not row_div and "divB_compbg" in split_n):
+                        bg_rule = " Explicitly describe the surrounding environment background visible in the image as well as the character, and ignore any studio backdrop phrasing."
                     tag_style = "booru-style comma tags (e.g. 1girl, solo, ...)" if dom == "anime" else "concise visual comma tags"
                     user_txt = (
                         f"Inspect this {dom} image carefully (ground-truth cues: {fact_s}). "

@@ -76,13 +76,16 @@ def _load_one_v21_shard(cache_root: Path, shard_id: int, split_name: str) -> _Lo
     return _LoadedV21Shard(shard_id, split_name, vis, geo, txt)
 
 
-def _load_v21_quarantine(path: Optional[Path]) -> Tuple[Dict[int, set[int]], set[str]]:
-    """Load optional per-row / per-sample_id quarantine manifest (`quarantine_rows.json`)."""
+def _load_v21_quarantine(path: Optional[Path]) -> Tuple[Dict[int, set[int]], set[str], str]:
+    """Load optional per-row / per-sample_id quarantine manifest (`quarantine_rows.json`) and its SHA-256 digest."""
+    import hashlib
     shard_rows: Dict[int, set[int]] = {}
     sample_ids: set[str] = set()
     if path is None or not Path(path).is_file():
-        return shard_rows, sample_ids
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return shard_rows, sample_ids, ""
+    raw_bytes = Path(path).read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    data = json.loads(raw_bytes.decode("utf-8"))
     for k, rows in (data.get("excluded_shard_rows") or {}).items():
         sid = int(k)
         shard_rows[sid] = {int(r) for r in (rows or ())}
@@ -90,7 +93,7 @@ def _load_v21_quarantine(path: Optional[Path]) -> Tuple[Dict[int, set[int]], set
         ss = str(s).strip()
         if ss:
             sample_ids.add(ss)
-    return shard_rows, sample_ids
+    return shard_rows, sample_ids, digest
 
 
 class V21TraitWindowedStore:
@@ -124,11 +127,12 @@ class V21TraitWindowedStore:
         self.bg_teacher_weight = float(bg_teacher_weight)
         self.roi_power = max(0.5, float(roi_power))
         q_path = Path(quarantine_rows_path) if quarantine_rows_path is not None else (self.cache_root / "quarantine_rows.json")
-        self._quarantined_shard_rows, self._quarantined_sample_ids = _load_v21_quarantine(q_path)
+        self._quarantined_shard_rows, self._quarantined_sample_ids, self.quarantine_manifest_sha256 = _load_v21_quarantine(q_path)
+        self.quarantine_manifest_path = str(q_path) if self.quarantine_manifest_sha256 else ""
         if self.rank == 0 and (self._quarantined_shard_rows or self._quarantined_sample_ids):
             n_qr = sum(len(v) for v in self._quarantined_shard_rows.values())
             print(
-                f"  [TRAIT-QUARANTINE] Active from {q_path}: "
+                f"  [TRAIT-QUARANTINE] Active from {q_path} (sha256={self.quarantine_manifest_sha256[:16]}): "
                 f"{n_qr} shard-row exclusions, {len(self._quarantined_sample_ids)} sample_id exclusions",
                 flush=True,
             )
@@ -356,6 +360,8 @@ class V21TraitWindowedStore:
                 "leaf_draws": dict(self._tel_leaf_draws.most_common()),
                 "quarantined_shard_rows": sum(len(v) for v in q_rows.values()),
                 "quarantined_sample_ids": len(q_sids),
+                "quarantine_manifest_sha256": str(getattr(self, "quarantine_manifest_sha256", "")),
+                "quarantine_manifest_path": str(getattr(self, "quarantine_manifest_path", "")),
             }
 
     def start_async_rotation(self) -> None:

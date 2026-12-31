@@ -79,21 +79,32 @@ def main() -> int:
     }
     ex_sample_ids: Set[str] = {str(s).strip() for s in (cq.get("excluded_sample_ids") or ()) if str(s).strip()}
 
-    # 1. Merge explicit human-squash JSON exports (e.g. batch1_600 photo/3D removals)
+    # 1. Fail-closed preflight & merge of explicit human-squash JSON exports (per bmo 20261231T045555Z)
+    import hashlib
+    requested_squash_files = [str(jp) for jp in (args.extra_squash_json or ())]
+    missing_squash_files = [jp for jp in requested_squash_files if not Path(jp).is_file()]
+    if missing_squash_files:
+        raise FileNotFoundError(
+            f"Refusing to publish quarantine_rows.json because explicitly requested --extra-squash-json "
+            f"audit file(s) are missing: {missing_squash_files}"
+        )
+    loaded_squash_files: List[Dict[str, Any]] = []
     extra_added = 0
+    extra_rows_resolved = 0
     spec_by_key = {(str(sp["split_name"]), Path(str(sp["parquet_path"])).name): int(sp["shard_id"]) for sp in specs}
-    for jp in args.extra_squash_json:
+    for jp in requested_squash_files:
         p = Path(jp)
-        if not p.is_file():
-            print(f"[WARN] Extra squash JSON not found: {p}", flush=True)
-            continue
-        obj = json.loads(p.read_text(encoding="utf-8"))
-        for rem in (obj.get("removals") or ()):
+        raw_b = p.read_bytes()
+        obj = json.loads(raw_b.decode("utf-8"))
+        rems = list(obj.get("removals") or ())
+        file_added = 0
+        for rem in rems:
             sid_s = str(rem.get("sample_id") or "").strip()
             jid_s = str(rem.get("job_id") or "").strip()
             for cand in ([sid_s] if sid_s else []) + ([f"v21_3dg_{jid_s}", f"v21_3dgB_{jid_s}"] if jid_s else []):
                 if cand and cand not in ex_sample_ids:
                     extra_added += 1
+                    file_added += 1
                     ex_sample_ids.add(cand)
             key = (str(rem.get("split_name") or ""), str(rem.get("shard_file") or ""))
             sh_id = spec_by_key.get(key)
@@ -101,6 +112,13 @@ def main() -> int:
                 sh_id = int(rem["cache_shard_id"])
             if sh_id is not None and rem.get("row_index") is not None:
                 ex_shard_rows.setdefault(sh_id, set()).add(int(rem["row_index"]))
+                extra_rows_resolved += 1
+        loaded_squash_files.append({
+            "path": str(p),
+            "sha256": hashlib.sha256(raw_b).hexdigest(),
+            "removals_in_file": len(rems),
+            "newly_added_sample_ids": file_added,
+        })
 
     # 2. Scan meta/sXXXX_seg_cap.parquet for OLD_SYNTH_SPLITS + floating floor-seated Div B cutouts in v21_3d_controlled_qwen_gaps
     counts_by_reason = collections.Counter()
@@ -148,7 +166,10 @@ def main() -> int:
         "dry_run": bool(args.dry_run),
         "cache_root": str(cache_root),
         "updated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "requested_extra_squash_files": requested_squash_files,
+        "loaded_extra_squash_files": loaded_squash_files,
         "extra_squash_sample_ids_added": extra_added,
+        "extra_squash_rows_resolved": extra_rows_resolved,
         "retired_old_synth_by_reason": dict(sorted(counts_by_reason.items())),
         "retired_old_synth_by_split": dict(sorted(counts_by_split.items())),
         "total_excluded_shard_rows": total_rows_excluded,
@@ -163,6 +184,7 @@ def main() -> int:
     cq["updated_at_utc"] = summary["updated_at_utc"]
     cq["excluded_shard_rows"] = {str(k): sorted(v) for k, v in sorted(ex_shard_rows.items()) if v}
     cq["excluded_sample_ids"] = sorted(ex_sample_ids)
+    cq["loaded_extra_squash_files"] = loaded_squash_files
     cq["retirement_policy"] = {
         "old_synth_splits": sorted(OLD_SYNTH_SPLITS),
         "retired_domains": sorted(RETIRED_OLD_DOMAINS),
@@ -177,7 +199,8 @@ def main() -> int:
         ],
     }
     _atomic_write_json(cq_path, cq)
-    print(f"[RETIRED] Wrote {cq_path} ({total_rows_excluded} shard-rows, {len(ex_sample_ids)} sample_ids)", flush=True)
+    cq_sha = hashlib.sha256(cq_path.read_bytes()).hexdigest()
+    print(f"[RETIRED] Wrote {cq_path} (sha256={cq_sha[:16]}, {total_rows_excluded} shard-rows, {len(ex_sample_ids)} sample_ids)", flush=True)
 
     if args.zero_text_weights:
         updated_pts = 0

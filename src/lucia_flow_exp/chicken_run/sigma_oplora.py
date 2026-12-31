@@ -611,10 +611,13 @@ def build_sigma_oplora_param_groups(
     weight_decay: float = 0.0,
     band_lr_mults: Tuple[float, float, float] = (1.0, 1.0, 1.0),
     per_group_lr_mults: Optional[Mapping[str, float]] = None,
+    use_normuon_a: bool = False,
+    muon_lr_ratio: float = 3.0,
 ) -> List[Dict[str, Any]]:
-    """Build AdamW parameter groups for all attached `SigmaBandedOPLoRALinear` adapters,
-    with optional per-band LR multipliers `(low, mid, high)` AND per-organ LR multipliers
-    (e.g. `{"w1": 0.5, "mid_late_scene": 0.35, "self_attn": 1.0, "find_attn": 1.0, "w2": 1.0}`)."""
+    """Build parameter groups for all attached `SigmaBandedOPLoRALinear` adapters,
+    with optional per-band LR multipliers `(low, mid, high)`, per-organ LR multipliers,
+    and audited `OPLoRA + NorMuon NS_8` split routing (`lora_A` on NorMuon wd=0.0, zero-born
+    `lora_B` strictly on Adam wd=0.0 per `SVD006` & `geolip-svd-triton@v0.2.2`)."""
     def _org(lname: str) -> str:
         c = _clean_key(lname)
         if ".find_attn." in c:
@@ -640,27 +643,34 @@ def build_sigma_oplora_param_groups(
             return float(per_group_lr_mults["scene"])
         return float(per_group_lr_mults.get("default", 1.0))
 
-    buckets: Dict[Tuple[str, float], List[nn.Parameter]] = {}
+    buckets: Dict[Tuple[str, bool, float, float], List[nn.Parameter]] = {}
     for lname, mod in dit.named_modules():
         if isinstance(mod, SigmaBandedOPLoRALinear):
             om = _org_mult(_org(lname))
             for b, bn in enumerate(BAND_NAMES):
                 if bn in mod.lora_A:
-                    eff_lr = float(lr) * float(band_lr_mults[b]) * om
-                    key = (bn, round(eff_lr, 12))
-                    for p in (mod.lora_A[bn], mod.lora_B[bn]):
-                        if p.requires_grad:
-                            buckets.setdefault(key, []).append(p)
+                    base_eff_lr = float(lr) * float(band_lr_mults[b]) * om
+                    pA = mod.lora_A[bn]
+                    pB = mod.lora_B[bn]
+                    if pA.requires_grad:
+                        lr_a = base_eff_lr * float(muon_lr_ratio) if use_normuon_a else base_eff_lr
+                        wd_a = 0.0 if use_normuon_a else float(weight_decay)
+                        buckets.setdefault((bn, bool(use_normuon_a), round(lr_a, 12), round(wd_a, 12)), []).append(pA)
+                    if pB.requires_grad:
+                        # Zero-born lora_B ALWAYS stays on Adam with weight_decay=0.0 (SVD006 / v0.2.2)
+                        buckets.setdefault((bn, False, round(base_eff_lr, 12), 0.0), []).append(pB)
     groups: List[Dict[str, Any]] = []
-    for idx_g, ((bn, eff_lr), ps) in enumerate(sorted(buckets.items(), key=lambda kv: (BAND_NAMES.index(kv[0][0]), -kv[0][1]))):
+    for idx_g, ((bn, is_muon, eff_lr, wd_val), ps) in enumerate(
+        sorted(buckets.items(), key=lambda kv: (BAND_NAMES.index(kv[0][0]), not kv[0][1], -kv[0][2]))
+    ):
         if ps:
             groups.append(
                 {
-                    "name": f"sigma_oplora_{bn}_g{idx_g}_adam",
+                    "name": f"sigma_oplora_{bn}_g{idx_g}_{'muon' if is_muon else 'adam'}",
                     "params": ps,
                     "lr": float(eff_lr),
-                    "weight_decay": float(weight_decay),
-                    "use_muon": False,
+                    "weight_decay": float(wd_val),
+                    "muon": bool(is_muon),
                 }
             )
     if not groups:

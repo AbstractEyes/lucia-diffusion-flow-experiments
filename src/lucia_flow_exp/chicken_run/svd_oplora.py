@@ -41,10 +41,35 @@ _BLOCK_LINEAR_SUFFIXES = (".qkv", ".proj", ".w1", ".w2")
 _BLOCK_NO_W2_LINEAR_SUFFIXES = (".qkv", ".proj", ".w1")
 _FIND_ATTN_LINEAR_SUFFIXES = (".find_attn.q_proj", ".find_attn.k_proj", ".find_attn.v_proj", ".find_attn.out_proj")
 _SCENE_COND_LINEAR_SUFFIXES = (".q_proj", ".k_proj", ".v_proj", ".out_proj")
+_IMPRINT3D_LINEAR_SUFFIXES = (".w1", ".w2", ".proj_in", ".out_proj")
+_SCENE_BLOB_BRIDGE_LINEAR_NAMES = (
+    "scene_blob_bridge.b2s_q",
+    "scene_blob_bridge.b2s_k",
+    "scene_blob_bridge.b2s_v",
+    "scene_blob_bridge.b2s_attn_proj",
+    "scene_blob_bridge.b2s_out_proj",
+    "scene_blob_bridge.b2s_w1",
+    "scene_blob_bridge.b2s_w2",
+    "scene_blob_bridge.s2b_q",
+    "scene_blob_bridge.s2b_k",
+    "scene_blob_bridge.s2b_v",
+    "scene_blob_bridge.s2b_attn_proj",
+    "scene_blob_bridge.s2b_out_proj",
+    "scene_blob_bridge.s2b_w1",
+    "scene_blob_bridge.s2b_w2",
+)
 
 
 def _clean_key(k: str) -> str:
     return k.replace("_orig_mod.", "")
+
+
+def _is_oplora_module(mod: nn.Module) -> bool:
+    """True for standard `OPLoRALinear` and `FastOPLoRALinear` (excludes 3-band `SigmaBandedOPLoRALinear`)."""
+    cls_n = mod.__class__.__name__
+    if cls_n not in ("OPLoRALinear", "FastOPLoRALinear"):
+        return False
+    return hasattr(mod, "lora_A") and hasattr(mod, "U_k") and isinstance(mod.lora_A, nn.Parameter)
 
 
 def _apply_normuon_batched_(
@@ -77,11 +102,26 @@ def _import_geolip_svd():
         ) from exc
 
 
+def _import_samuon_fn():
+    try:
+        from geolip_svd_triton.optim.svd_optim import _apply_samuon_batched
+        return _apply_samuon_batched
+    except Exception:
+        return None
+
+
 class DifferentialSVDMuonAdamOptimizer:
     """Drop-in replacement for `DifferentialMuonAdamOptimizer` supporting `geolip-svd-triton`
     shape-batched `NorMuon NS_8 fp16` (pure-Frobenius champion, match_rms_adamw scaling without
     rank-deficient inflation), `NS_8 fp16`, `NS_7 + Schatten-8 + fp16`, and `PE_7 + Polar Top-Notch`
     alongside exact PyTorch `torch.optim.Muon` (`ns_steps=5`, `bf16`) control parity.
+
+    Also supports two audited `SVD088`–`SVD101` upgrades:
+      - Fast-to-Slow Polar-SNR Cosine $\beta$-Annealing (`beta_anneal_start` -> `beta_anneal_end`
+        over `[beta_anneal_start_frac, beta_anneal_end_frac] * total_steps`, exact `w_sum` bias
+        correction, 0 extra VRAM / 0% extra FLOPs, Law E 4/4 win paired with `pHEMA`).
+      - Norm-Matched `Triton-SAMuon-16` (`samuon=True`, `samuon_gamma=2.0`, `samuon_rank=16`,
+        `samuon_preserve_norm=True`; strictly pair with `normuon_beta2=0.95` per `SVD090`).
     """
 
     def __init__(
@@ -98,6 +138,17 @@ class DifferentialSVDMuonAdamOptimizer:
         notch_c4: float = 0.0,
         target_rms: Optional[float] = None,
         normuon_beta2: float = 0.95,
+        beta_anneal_start: Optional[float] = None,
+        beta_anneal_end: Optional[float] = None,
+        beta_anneal_start_frac: float = 0.25,
+        beta_anneal_end_frac: float = 0.95,
+        total_steps: int = 0,
+        samuon: bool = False,
+        samuon_gamma: float = 2.0,
+        samuon_rank: int = 16,
+        samuon_warmup_steps: int = 400,
+        samuon_power_iters: int = 2,
+        samuon_preserve_norm: bool = True,
     ) -> None:
         if muon_backend not in VALID_MUON_BACKENDS:
             raise ValueError(f"Unsupported muon_backend={muon_backend!r}; choose from {VALID_MUON_BACKENDS}")
@@ -112,6 +163,17 @@ class DifferentialSVDMuonAdamOptimizer:
         # avoiding the 5.5x step inflation on rank-deficient fine-tuning layers caused by forced target_rms=0.2!
         self.target_rms: Optional[float] = float(target_rms) if target_rms is not None else None
         self.normuon_beta2 = float(normuon_beta2)
+        self.beta_anneal_start: Optional[float] = float(beta_anneal_start) if beta_anneal_start is not None else None
+        self.beta_anneal_end: Optional[float] = float(beta_anneal_end) if beta_anneal_end is not None else None
+        self.beta_anneal_start_frac = float(beta_anneal_start_frac)
+        self.beta_anneal_end_frac = float(beta_anneal_end_frac)
+        self.total_steps = int(total_steps)
+        self.samuon = bool(samuon)
+        self.samuon_gamma = float(samuon_gamma) if self.samuon else 1.0
+        self.samuon_rank = int(samuon_rank)
+        self.samuon_warmup_steps = int(samuon_warmup_steps)
+        self.samuon_power_iters = int(samuon_power_iters)
+        self.samuon_preserve_norm = bool(samuon_preserve_norm)
 
         self.muon_groups: List[Dict[str, Any]] = []
         self.adam_groups: List[Dict[str, Any]] = []
@@ -130,7 +192,7 @@ class DifferentialSVDMuonAdamOptimizer:
                     raise ValueError(f"Expected fp32 master weight in group {gname}, got {p.dtype}")
             lr_val = float(g["lr"])
             wd_val = float(g.get("weight_decay", 0.0))
-            if bool(g.get("muon", False)):
+            if bool(g.get("muon", g.get("use_muon", False))):
                 p2d = [p for p in params if p.ndim == 2]
                 p_other = [p for p in params if p.ndim != 2]
                 if p2d:
@@ -171,13 +233,16 @@ class DifferentialSVDMuonAdamOptimizer:
                 self.adam_group_names.append(gname)
 
         self.muon_opt: Optional[torch.optim.Optimizer] = None
-        self._svd_state: Dict[int, Dict[str, torch.Tensor]] = {}
+        self._svd_state: Dict[int, Dict[str, Any]] = {}
         self._svd_dispatch = None
+        self._samuon_fn = None
         if self.muon_groups:
             if self.muon_backend == "torch_ns5_bf16":
                 self.muon_opt = torch.optim.Muon(self.muon_groups, lr=1e-4)
             else:
                 self._svd_dispatch, _ = _import_geolip_svd()
+                if self.samuon:
+                    self._samuon_fn = _import_samuon_fn()
 
         if self.adam_groups:
             all_cuda = all(p.is_cuda for g in self.adam_groups for p in g["params"])
@@ -185,7 +250,25 @@ class DifferentialSVDMuonAdamOptimizer:
         else:
             self.adam_opt = None
 
+        self.step_count: int = 0
+        self.last_muon_beta: float = self.momentum
         self.last_step_rms_mean: float = 0.0
+
+    def active_muon_beta(self, step_idx: int) -> float:
+        """Fast-to-Slow Polar-SNR cosine beta schedule matching `geolip-svd-triton@6254e86` (`SVD101` Law E)."""
+        if (
+            self.beta_anneal_start is None
+            or self.beta_anneal_end is None
+            or self.total_steps <= 0
+        ):
+            return float(self.momentum)
+        prog = float(step_idx) / float(max(self.total_steps, 1))
+        if prog <= self.beta_anneal_start_frac:
+            return float(self.beta_anneal_start)
+        span = max(self.beta_anneal_end_frac - self.beta_anneal_start_frac, 1e-6)
+        u = min(max((prog - self.beta_anneal_start_frac) / span, 0.0), 1.0)
+        c = 0.5 * (1.0 - math.cos(math.pi * u))
+        return float(self.beta_anneal_start + c * (self.beta_anneal_end - self.beta_anneal_start))
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self.muon_opt is not None:
@@ -227,11 +310,19 @@ class DifferentialSVDMuonAdamOptimizer:
     @torch.no_grad()
     def _step_svd_muon(self) -> None:
         assert self._svd_dispatch is not None
+        anneal_active = (
+            self.beta_anneal_start is not None
+            and self.beta_anneal_end is not None
+            and self.total_steps > 0
+        )
+        cur_beta = self.active_muon_beta(self.step_count) if anneal_active else self.momentum
+        self.last_muon_beta = float(cur_beta)
+
         step_rms_vals: List[float] = []
         for g in self.muon_groups:
             lr = float(g["lr"])
             wd = float(g["weight_decay"])
-            mu = float(g["momentum"])
+            mu = float(cur_beta) if anneal_active else float(g["momentum"])
             nesterov = bool(g["nesterov"])
             if lr == 0.0 and wd == 0.0:
                 continue
@@ -246,12 +337,21 @@ class DifferentialSVDMuonAdamOptimizer:
                 st = self._svd_state.get(pid)
                 if st is None:
                     buf = torch.zeros_like(grad)
-                    self._svd_state[pid] = {"momentum_buffer": buf}
+                    st = {"momentum_buffer": buf, "w_sum": 0.0}
+                    self._svd_state[pid] = st
                 else:
                     buf = st["momentum_buffer"]
-                # Exact PyTorch torch.optim._muon EMA-Nesterov update
-                buf.lerp_(grad, 1.0 - mu)
-                upd = grad.lerp(buf, mu) if nesterov else buf
+                if anneal_active:
+                    # Exact time-varying w_sum bias correction matching geolip-svd-triton@6254e86 (SVD101 P10-P11)
+                    buf.mul_(mu).add_(grad, alpha=1.0 - mu)
+                    w_sum = mu * float(st.get("w_sum", 0.0)) + (1.0 - mu)
+                    st["w_sum"] = w_sum
+                    m_hat = buf / max(w_sum, 1e-12)
+                    upd = grad.lerp(m_hat, mu) if nesterov else m_hat
+                else:
+                    # Exact PyTorch torch.optim._muon EMA-Nesterov update
+                    buf.lerp_(grad, 1.0 - mu)
+                    upd = grad.lerp(buf, mu) if nesterov else buf
                 key = (int(p.shape[0]), int(p.shape[1]), p.device)
                 ent = buckets.get(key)
                 if ent is None:
@@ -309,6 +409,25 @@ class DifferentialSVDMuonAdamOptimizer:
                     # Avoids 5.5x step inflation on rank-deficient fine-tuning layers!
                     delta_f32 = delta_f32 * (0.2 * math.sqrt(float(max(M, N))))
 
+                # Optional Norm-Matched Triton-SAMuon-16 (SVD088-091: right after Polar, right before NorMuon!)
+                if (
+                    self.samuon
+                    and self._samuon_fn is not None
+                    and abs(self.samuon_gamma - 1.0) > 1e-12
+                    and min(M, N) >= max(32, self.samuon_rank)
+                ):
+                    delta_f32 = self._samuon_fn(
+                        X_batch,
+                        delta_f32,
+                        gamma=self.samuon_gamma,
+                        rank=self.samuon_rank,
+                        warmup_steps=self.samuon_warmup_steps,
+                        step_idx=self.step_count,
+                        power_iters=self.samuon_power_iters,
+                        preserve_norm=self.samuon_preserve_norm,
+                        compute_dtype="fp32",
+                    )
+
                 if self.muon_backend == "triton_normuon_ns8_fp16" and self.normuon_beta2 > 0.0:
                     red_dim = -1 if M >= N else -2
                     v_shape = (M, 1) if M >= N else (1, N)
@@ -343,6 +462,7 @@ class DifferentialSVDMuonAdamOptimizer:
             self.last_step_rms_mean = float(sum(step_rms_vals) / len(step_rms_vals))
 
     def step(self) -> None:
+        self.step_count += 1
         if self.muon_opt is not None:
             self.muon_opt.step()
         elif self.muon_groups:
@@ -357,6 +477,7 @@ VALID_OPLORA_SCOPES = (
     "blocks_only",
     "blocks_and_scene",
     "blocks_find_and_scene",
+    "blocks_find_scene_3d",
     "blocks_find_no_w2",
     "blocks_find_only",
 )
@@ -372,11 +493,18 @@ def _is_oplora_target(name: str, scope: str) -> bool:
         return False
     if clean.startswith("blocks.") and any(clean.endswith(sfx) for sfx in _BLOCK_LINEAR_SUFFIXES):
         return True
-    if scope in ("blocks_find_and_scene", "blocks_find_only"):
+    if scope in ("blocks_find_and_scene", "blocks_find_scene_3d", "blocks_find_only"):
         if clean.startswith("blocks.") and any(clean.endswith(sfx) for sfx in _FIND_ATTN_LINEAR_SUFFIXES):
             return True
-    if scope in ("blocks_and_scene", "blocks_find_and_scene"):
+    if scope in ("blocks_and_scene", "blocks_find_and_scene", "blocks_find_scene_3d"):
         if clean.startswith("scene_conditioners.") and any(clean.endswith(sfx) for sfx in _SCENE_COND_LINEAR_SUFFIXES):
+            return True
+    if scope == "blocks_find_scene_3d":
+        if (clean.startswith("imprint3d_encoder.blocks.") or clean.startswith("imprint3d_injectors.")) and any(
+            clean.endswith(sfx) for sfx in _IMPRINT3D_LINEAR_SUFFIXES
+        ):
+            return True
+        if clean in _SCENE_BLOB_BRIDGE_LINEAR_NAMES:
             return True
     return False
 
@@ -396,6 +524,10 @@ def _resolve_layer_energy_threshold(
     if not isinstance(energy_threshold, Mapping):
         return float(energy_threshold)
     clean = _clean_key(name)
+    if clean.startswith("imprint3d_") and "imprint3d" in energy_threshold:
+        return float(energy_threshold["imprint3d"])
+    if clean.startswith("scene_blob_bridge.") and "scene_blob" in energy_threshold:
+        return float(energy_threshold["scene_blob"])
     if ".find_attn." in clean and "find_attn" in energy_threshold:
         return float(energy_threshold["find_attn"])
     if clean.startswith("scene_conditioners.") and "scene" in energy_threshold:
@@ -404,7 +536,47 @@ def _resolve_layer_energy_threshold(
         return float(energy_threshold["w2"])
     if clean.endswith(".w1") and "w1" in energy_threshold:
         return float(energy_threshold["w1"])
+    if clean.startswith("blocks."):
+        parts = clean.split(".")
+        if len(parts) > 1 and parts[1].isdigit():
+            b_idx = int(parts[1])
+            if b_idx <= 10 and "early_blocks" in energy_threshold:
+                return float(energy_threshold["early_blocks"])
+            if b_idx >= 11 and "late_blocks" in energy_threshold:
+                return float(energy_threshold["late_blocks"])
     return float(energy_threshold.get("default", 0.55))
+
+
+_FAST_OPLORA_CLS_CACHE: Dict[type, type] = {}
+
+
+def _get_fast_oplora_cls(base_cls: type) -> type:
+    """Return a cached `FastOPLoRALinear(OPLoRALinear)` subclass that keeps orthogonal subspace
+    projection `(P_L B, A P_R)` in exact fp32 while casting ONLY the tiny rank-r factors to
+    the activation dtype (`bf16` under autocast) instead of upcasting giant `[B, 4096, 4096]`
+    activations to fp32. Fully `torch.compile`-safe with zero graph breaks."""
+    cached = _FAST_OPLORA_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    import torch.nn.functional as F
+
+    class FastOPLoRALinear(base_cls):  # type: ignore[misc,valid-type]
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            base_out = self.base(x)
+            dev_type = x.device.type
+            if dev_type in ("cuda", "cpu"):
+                with torch.amp.autocast(dev_type, enabled=False):
+                    B_proj, A_proj = self.projected_factors()
+            else:
+                B_proj, A_proj = self.projected_factors()
+            act_dt = base_out.dtype
+            x_in = x if x.dtype == act_dt else x.to(act_dt)
+            delta = F.linear(F.linear(x_in, A_proj.to(act_dt)), B_proj.to(act_dt)) * self.scale
+            return base_out + delta.to(base_out.dtype)
+
+    _FAST_OPLORA_CLS_CACHE[base_cls] = FastOPLoRALinear
+    return FastOPLoRALinear
 
 
 def attach_oplora_to_dit(
@@ -416,10 +588,14 @@ def attach_oplora_to_dit(
     top_k: Optional[int] = None,
     target_scope: str = "blocks_and_scene",
     init_seed: Optional[int] = None,
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    fast_bf16_act: bool = True,
+    polar_a: bool = False,
+) -> Tuple[Dict[str, Any], List[nn.Parameter]]:
     """Freeze all base weights of `dit` and wrap targeted interior Linear layers with
     `geolip_svd_triton.ortho.OPLoRALinear` (exact fp64 SVD top-k subspace projection).
 
+    When `fast_bf16_act=True` (default), uses `FastOPLoRALinear` so `(P_L B, A P_R)` stays in
+    exact `fp32` while activation matmuls stay in native `bf16` Tensor Cores under autocast.
     When `init_seed` is provided (per bmo 20261227T142020Z), each layer's raw `lora_A` is
     deterministically Kaiming-initialized on CPU with `init_seed + layer_idx` so paired
     threshold/hyperparameter sweeps share identical raw `lora_A` before SVD projection.
@@ -428,6 +604,7 @@ def attach_oplora_to_dit(
         raise ValueError(f"Unsupported target_scope={target_scope!r}; choose from {VALID_OPLORA_SCOPES}")
     _, svd_ortho = _import_geolip_svd()
     OPLoRALinear = svd_ortho.OPLoRALinear
+    wrapper_cls = _get_fast_oplora_cls(OPLoRALinear) if fast_bf16_act else OPLoRALinear
 
     # Freeze every base parameter first
     for p in dit.parameters():
@@ -445,13 +622,15 @@ def attach_oplora_to_dit(
     lora_params: List[nn.Parameter] = []
     for idx_t, (name, lin) in enumerate(targets):
         e_thr_i = _resolve_layer_energy_threshold(name, energy_threshold)
-        wrapped = OPLoRALinear(
-            lin,
-            rank=int(rank),
-            alpha=float(alpha),
-            energy_threshold=e_thr_i,
-            top_k=top_k,
-        )
+        wrapped_kwargs: Dict[str, Any] = {
+            "rank": int(rank),
+            "alpha": float(alpha),
+            "energy_threshold": e_thr_i,
+            "top_k": top_k,
+        }
+        if polar_a:
+            wrapped_kwargs["polar_a"] = True
+        wrapped = wrapper_cls(lin, **wrapped_kwargs)
         # Ensure lora_A / lora_B live on exact same device & fp32 dtype as base layer
         dev = lin.weight.device
         wrapped.to(device=dev)
@@ -482,6 +661,8 @@ def attach_oplora_to_dit(
         "energy_threshold": energy_threshold if isinstance(energy_threshold, Mapping) else float(energy_threshold),
         "top_k": top_k,
         "init_seed": init_seed,
+        "fast_bf16_act": bool(fast_bf16_act),
+        "polar_a": bool(polar_a),
         "trainable_params": int(trainable_params),
         "total_params": int(total_params),
         "trainable_frac": round(trainable_params / max(1, total_params), 6),
@@ -498,20 +679,60 @@ def build_oplora_param_groups(
     *,
     lr: float,
     weight_decay: float = 0.0,
+    use_normuon_a: bool = False,
+    muon_lr_ratio: float = 3.0,
 ) -> List[Dict[str, Any]]:
-    """Build pure Adam param groups for OPLoRA factors (zero-born lora_B + lora_A stay on Adam, per SVD006)."""
-    params = [p for p in dit.parameters() if p.requires_grad]
-    if not params:
-        raise RuntimeError("No trainable OPLoRA parameters found on model!")
-    return [
-        {
-            "name": "oplora_adam",
-            "params": params,
+    """Build parameter groups for OPLoRA factors.
+
+    Per `SVD006` and `geolip-svd-triton@v0.2.2` continual-learning audit (`-49.6%` vs `-44.3%` MSE):
+      - Zero-born `lora_B` ALWAYS stays on `Adam` with `weight_decay = 0.0` (never starved by wd!).
+      - When `use_normuon_a=True`, `lora_A` routes to `NorMuon NS_8` (`muon=True`, `lr * muon_lr_ratio`,
+        `weight_decay = 0.0`) so rank-`r` basis rows remain spectrally isotropic across epochs.
+      - When `use_normuon_a=False`, `lora_A` stays on `Adam` (`weight_decay = weight_decay`) while
+        `lora_B` still keeps `weight_decay = 0.0`.
+    """
+    lora_a_params: List[nn.Parameter] = []
+    lora_b_params: List[nn.Parameter] = []
+    other_params: List[nn.Parameter] = []
+    for name, p in dit.named_parameters():
+        if not p.requires_grad:
+            continue
+        low = name.lower()
+        if low.endswith(".lora_a") or low == "lora_a":
+            lora_a_params.append(p)
+        elif low.endswith(".lora_b") or low == "lora_b":
+            lora_b_params.append(p)
+        else:
+            other_params.append(p)
+
+    groups: List[Dict[str, Any]] = []
+    if lora_a_params:
+        groups.append({
+            "name": "oplora_a_muon" if use_normuon_a else "oplora_a_adam",
+            "params": lora_a_params,
+            "lr": float(lr) * float(muon_lr_ratio) if use_normuon_a else float(lr),
+            "weight_decay": 0.0 if use_normuon_a else float(weight_decay),
+            "muon": bool(use_normuon_a),
+        })
+    if lora_b_params:
+        groups.append({
+            "name": "oplora_b_adam",
+            "params": lora_b_params,
             "lr": float(lr),
-            "weight_decay": float(weight_decay),
+            "weight_decay": 0.0,
             "muon": False,
-        }
-    ]
+        })
+    if other_params:
+        groups.append({
+            "name": "oplora_other_adam",
+            "params": other_params,
+            "lr": float(lr),
+            "weight_decay": 0.0,
+            "muon": False,
+        })
+    if not groups:
+        raise RuntimeError("No trainable OPLoRA parameters found on model!")
+    return groups
 
 
 @torch.no_grad()
@@ -554,8 +775,6 @@ def _compute_subspace_leak_metrics(
 @torch.no_grad()
 def measure_oplora_diagnostics(dit: nn.Module) -> Dict[str, Any]:
     """Measure joint, left-only, right-only subspace leaks and relative Delta-W magnitude across all OPLoRALinear modules."""
-    _, svd_ortho = _import_geolip_svd()
-    OPLoRALinear = svd_ortho.OPLoRALinear
     j_leaks: List[float] = []
     l_leaks: List[float] = []
     r_leaks: List[float] = []
@@ -563,7 +782,7 @@ def measure_oplora_diagnostics(dit: nn.Module) -> Dict[str, Any]:
     r_abs: List[float] = []
     rel_dws: List[float] = []
     for _, mod in dit.named_modules():
-        if isinstance(mod, OPLoRALinear):
+        if _is_oplora_module(mod):
             B_proj, A_proj = mod.projected_factors()
             dW = float(mod.scale) * (B_proj.detach().to(torch.float64) @ A_proj.detach().to(torch.float64))
             lk = _compute_subspace_leak_metrics(dW, mod.U_k, mod.V_k) if int(mod.k_protected) > 0 else _compute_subspace_leak_metrics(dW, mod.U_k[:, :0], mod.V_k[:, :0])
@@ -612,7 +831,7 @@ def extract_merged_phema_state_dict(
 
     oplora_mods: Dict[str, Any] = {}
     for name, mod in dit.named_modules():
-        if mod.__class__.__name__ == "OPLoRALinear" and hasattr(mod, "lora_A") and hasattr(mod, "U_k"):
+        if _is_oplora_module(mod):
             oplora_mods[_clean_key(name)] = mod
 
     out_sd: Dict[str, torch.Tensor] = {}
@@ -813,7 +1032,7 @@ def extract_oplora_adapter_state_dict(
 
     oplora_mods: Dict[str, Any] = {}
     for name, mod in dit.named_modules():
-        if mod.__class__.__name__ == "OPLoRALinear" and hasattr(mod, "lora_A") and hasattr(mod, "U_k"):
+        if _is_oplora_module(mod):
             oplora_mods[_clean_key(name)] = mod
     if not oplora_mods:
         raise RuntimeError("extract_oplora_adapter_state_dict found 0 OPLoRALinear modules on model.")
