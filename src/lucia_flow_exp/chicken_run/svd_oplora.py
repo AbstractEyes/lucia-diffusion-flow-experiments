@@ -562,6 +562,22 @@ def _get_fast_oplora_cls(base_cls: type) -> type:
     import torch.nn.functional as F
 
     class FastOPLoRALinear(base_cls):  # type: ignore[misc,valid-type]
+        @property
+        def weight(self) -> torch.Tensor:
+            return self.base.weight
+
+        @property
+        def bias(self) -> Optional[torch.Tensor]:
+            return self.base.bias
+
+        @property
+        def in_features(self) -> int:
+            return int(self.base.in_features)
+
+        @property
+        def out_features(self) -> int:
+            return int(self.base.out_features)
+
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             base_out = self.base(x)
             dev_type = x.device.type

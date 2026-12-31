@@ -204,6 +204,22 @@ class SigmaBandedOPLoRALinear(nn.Module):
             self.lora_A[bname] = nn.Parameter(a_t.to(device=dev))
             self.lora_B[bname] = nn.Parameter(b_t.to(device=dev))
 
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.base.weight
+
+    @property
+    def bias(self) -> Optional[torch.Tensor]:
+        return self.base.bias
+
+    @property
+    def in_features(self) -> int:
+        return int(self.base.in_features)
+
+    @property
+    def out_features(self) -> int:
+        return int(self.base.out_features)
+
     def projected_band_factors(self, bname: str) -> Tuple[torch.Tensor, torch.Tensor]:
         B = self.lora_B[bname]
         A = self.lora_A[bname]
