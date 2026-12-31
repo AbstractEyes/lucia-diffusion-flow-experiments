@@ -606,12 +606,17 @@ def attach_oplora_to_dit(
     init_seed: Optional[int] = None,
     fast_bf16_act: bool = True,
     polar_a: bool = False,
+    pad_uv_for_compile: bool = True,
 ) -> Tuple[Dict[str, Any], List[nn.Parameter]]:
     """Freeze all base weights of `dit` and wrap targeted interior Linear layers with
     `geolip_svd_triton.ortho.OPLoRALinear` (exact fp64 SVD top-k subspace projection).
 
     When `fast_bf16_act=True` (default), uses `FastOPLoRALinear` so `(P_L B, A P_R)` stays in
     exact `fp32` while activation matmuls stay in native `bf16` Tensor Cores under autocast.
+    When `pad_uv_for_compile=True` (default), trailing zero columns are appended to `(U_k, V_k)`
+    so all layers in the same structural family (e.g. `blocks.*.qkv`, `scene_conditioners.*.k_proj`)
+    share identical buffer shapes — mathematically bit-exact (`0` columns contribute `0.0` to
+    projections & subspace leaks) while eliminating `torch._dynamo` `recompile_limit` fallbacks.
     When `init_seed` is provided (per bmo 20261227T142020Z), each layer's raw `lora_A` is
     deterministically Kaiming-initialized on CPU with `init_seed + layer_idx` so paired
     threshold/hyperparameter sweeps share identical raw `lora_A` before SVD projection.
@@ -636,6 +641,7 @@ def attach_oplora_to_dit(
     k_list: List[int] = []
     frac_list: List[float] = []
     lora_params: List[nn.Parameter] = []
+    wrapped_records: List[Tuple[str, nn.Module]] = []
     for idx_t, (name, lin) in enumerate(targets):
         e_thr_i = _resolve_layer_energy_threshold(name, energy_threshold)
         wrapped_kwargs: Dict[str, Any] = {
@@ -662,10 +668,36 @@ def attach_oplora_to_dit(
         wrapped.U_k = wrapped.U_k.to(device=dev, dtype=torch.float32)
         wrapped.V_k = wrapped.V_k.to(device=dev, dtype=torch.float32)
         _set_submodule(dit, name, wrapped)
+        wrapped_records.append((name, wrapped))
         min_dim = min(int(lin.weight.shape[0]), int(lin.weight.shape[1]))
         k_list.append(int(wrapped.k_protected))
         frac_list.append(float(wrapped.k_protected) / float(max(1, min_dim)))
         lora_params.extend([wrapped.lora_A, wrapped.lora_B])
+
+    padded_groups = 0
+    if pad_uv_for_compile and wrapped_records:
+        def _family_key(layer_name: str, mod: nn.Module) -> Tuple[str, int, int]:
+            # Normalize numeric indices (e.g. blocks.17.qkv -> blocks.*.qkv) so sibling layers match
+            parts = ["*" if tok.isdigit() else tok for tok in layer_name.split(".")]
+            return (".".join(parts), int(mod.U_k.shape[0]), int(mod.V_k.shape[0]))
+
+        fam_max_k: Dict[Tuple[str, int, int], int] = {}
+        for lname, mod in wrapped_records:
+            fk = _family_key(lname, mod)
+            k_cur = int(mod.U_k.shape[1])
+            if k_cur > fam_max_k.get(fk, 0):
+                fam_max_k[fk] = k_cur
+        for lname, mod in wrapped_records:
+            fk = _family_key(lname, mod)
+            k_cur = int(mod.U_k.shape[1])
+            k_tgt = fam_max_k[fk]
+            if k_tgt > k_cur:
+                pad_cols = k_tgt - k_cur
+                z_u = torch.zeros((int(mod.U_k.shape[0]), pad_cols), device=mod.U_k.device, dtype=mod.U_k.dtype)
+                z_v = torch.zeros((int(mod.V_k.shape[0]), pad_cols), device=mod.V_k.device, dtype=mod.V_k.dtype)
+                mod.U_k = torch.cat([mod.U_k, z_u], dim=1).contiguous()
+                mod.V_k = torch.cat([mod.V_k, z_v], dim=1).contiguous()
+        padded_groups = len(fam_max_k)
 
     trainable_params = sum(p.numel() for p in lora_params)
     total_params = sum(p.numel() for p in dit.parameters())
@@ -679,6 +711,8 @@ def attach_oplora_to_dit(
         "init_seed": init_seed,
         "fast_bf16_act": bool(fast_bf16_act),
         "polar_a": bool(polar_a),
+        "pad_uv_for_compile": bool(pad_uv_for_compile),
+        "uv_shape_groups": int(padded_groups),
         "trainable_params": int(trainable_params),
         "total_params": int(total_params),
         "trainable_frac": round(trainable_params / max(1, total_params), 6),

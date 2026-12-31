@@ -742,12 +742,20 @@ def run_v21_masked_finetune(args: argparse.Namespace, rank: int, world: int, dev
             )
 
         dit.train()
-        dit.set_gradient_checkpointing(True, every=max(1, int(args.grad_ckpt_every)))
+        if int(args.grad_ckpt_every) <= 0:
+            dit.set_gradient_checkpointing(False)
+        else:
+            dit.set_gradient_checkpointing(True, every=int(args.grad_ckpt_every))
         compile_ok = bool(args.compile) and (
             (not use_oplora)
             or (bool(getattr(args, "compile_oplora", True)) and not use_sigma_oplora)
         )
         if compile_ok:
+            try:
+                import torch._dynamo as _dynamo
+                _dynamo.config.cache_size_limit = max(64, int(getattr(_dynamo.config, "cache_size_limit", 8)))
+            except Exception:
+                pass
             n_cmp = td.compile_dit_modules(dit, dynamic=True, mode="default")
             if rank == 0:
                 print(f"  [COMPILE] Compiled {n_cmp} student DiT submodules (dynamic=True, oplora={use_oplora})", flush=True)
