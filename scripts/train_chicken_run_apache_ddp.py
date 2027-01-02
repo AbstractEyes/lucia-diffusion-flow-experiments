@@ -626,6 +626,9 @@ def load_resume_weights(dit: UnifiedFlowDiT, resume_ckpt: str, hf_token: Optiona
         rs = hf_hub_download(repo_id.strip(), sub_path.strip(), token=hf_token or None)
     raw_sd = st.load_file(rs, device="cpu")
     cleaned = {(k[6:] if k.startswith("model.") else k): v for k, v in raw_sd.items()}
+    if "patch_in_p1.weight" in cleaned and not getattr(dit, "has_dual_patch_p1", False):
+        lat_ch = int(cleaned["patch_in_p1.weight"].shape[1])
+        dit.attach_dual_patch_p1(latent_channels=lat_ch, init_from_p2=False)
     missing, unexpected = dit.load_state_dict(cleaned, strict=True)
     if missing or unexpected:
         raise RuntimeError(f"Resume load mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
@@ -1025,6 +1028,8 @@ def sample_chicken_ode(
     cfg_zero_star: bool = False,
     cfg_zero_init_t: float = 1.0,
     cfg_interval: Optional[Tuple[float, float]] = None,
+    patch_size: Optional[int] = None,
+    p1_switch_t: Optional[float] = None,
 ) -> torch.Tensor:
     device = cond.device
     N = cond.shape[0]
@@ -1060,7 +1065,14 @@ def sample_chicken_ode(
             g = torch.Generator(device=device).manual_seed(int(seed) + start + bi)
             x_list.append(torch.randn((1, 32, lat_h, lat_w), generator=g, device=device, dtype=torch.float32))
         x0_noise = torch.cat(x_list, dim=0)
-        x_tok, gh, gw = _patchify_4d(x0_noise, 2)
+        eff_p_in = 1 if (patch_size is not None and int(patch_size) == 1 and p1_switch_t is None) else 2
+        x_tok, gh, gw = _patchify_4d(x0_noise, eff_p_in)
+
+        cfg_kw: Dict[str, Any] = {}
+        if patch_size is not None:
+            cfg_kw["patch_size"] = int(patch_size)
+        if p1_switch_t is not None:
+            cfg_kw["p1_switch_t"] = float(p1_switch_t)
 
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
             z_tok = dit.cfg_sample(
@@ -1101,8 +1113,9 @@ def sample_chicken_ode(
                 cfg_interval=cfg_interval,
                 batch_cfg=bool(batch_cfg),
                 use_static_cache=bool(use_static_cache),
+                **cfg_kw,
             )
-        x_out = _unpatchify_4d(z_tok.float(), gh, gw, channels=32, patch_size=2)
+        x_out = _unpatchify_4d(z_tok.float(), gh, gw, channels=32, patch_size=eff_p_in)
         outs.append(x_out.cpu())
     return torch.cat(outs, dim=0)
 

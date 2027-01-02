@@ -1606,6 +1606,19 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         applied_adapter_specs.extend(list(a_info.get("specs", [])))
         print(f"  [V2.1 EVAL · STEP B] Composed {a_info['applied_adapters']} standalone OP-LoRA/Sigma adapter(s) in memory: {a_info.get('specs', [])}", flush=True)
     dit.eval()
+    eval_patch_size = getattr(args, "patch_size", None)
+    eval_p1_switch_t = getattr(args, "p1_switch_t", None)
+    if eval_p1_switch_t is not None:
+        eval_patch_mode = f"p1_pure" if float(eval_p1_switch_t) >= 1.0 else f"hybrid_p2_to_p1_t{float(eval_p1_switch_t):.2f}"
+    elif eval_patch_size is not None and int(eval_patch_size) == 1:
+        eval_patch_mode = "p1_pure"
+    else:
+        eval_patch_mode = "p2_pure"
+    if bool(getattr(args, "compile_eval", False)) and device.type == "cuda":
+        n_ec = td.compile_dit_modules(dit, dynamic=True, mode="default")
+        print(f"  [V2.1 EVAL · STEP B] Compiled {n_ec} DiT submodules for eval (mode={eval_patch_mode})", flush=True)
+    else:
+        print(f"  [V2.1 EVAL · STEP B] Patch mode={eval_patch_mode} (patch_size={eval_patch_size}, p1_switch_t={eval_p1_switch_t}, has_dual_patch_p1={getattr(dit, 'has_dual_patch_p1', False)})", flush=True)
     vae = AutoencoderKLFlux2.from_pretrained("black-forest-labs/FLUX.2-klein-4B", subfolder="vae", torch_dtype=torch.float32).to(device).eval().requires_grad_(False)
 
     images_by_id: Dict[str, Image.Image] = {}
@@ -1663,6 +1676,8 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             shift=float(args.flow_shift),
             seed=int(item["seed"]),
             device=device,
+            patch_size=eval_patch_size,
+            p1_switch_t=eval_p1_switch_t,
         )
         im_out = c3._pil_from_norm_latent(vae, z, mean_32, std_32, device)[0]
         im_out.save(tile_path)
@@ -1671,13 +1686,14 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
         if (idx + 1) % 12 == 0 or (idx + 1) == len(all_items):
             avg_s = float(np.mean(gen_times[-12:])) if gen_times else 0.0
             rem_m = ((len(all_items) - (idx + 1)) * avg_s) / 60.0
-            print(f"  [GEN] {idx+1:3d}/{len(all_items)} ({tid}, {item['width']}x{item['height']}) | {avg_s:.2f}s/img | ETA={rem_m:.1f}m", flush=True)
+            print(f"  [GEN {eval_patch_mode}] {idx+1:3d}/{len(all_items)} ({tid}, {item['width']}x{item['height']}) | {avg_s:.2f}s/img | ETA={rem_m:.1f}m", flush=True)
 
+    mean_gen_sec = round(float(np.mean(gen_times)), 4) if gen_times else 0.0
     del dit, vae
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    print(f"[PHASE 0 · STEP B DONE] Generated {len(images_by_id)} images in {(time.monotonic()-t_b)/60.0:.2f}m", flush=True)
+    print(f"[PHASE 0 · STEP B DONE] Generated {len(images_by_id)} images ({eval_patch_mode}, mean={mean_gen_sec:.2f}s/img) in {(time.monotonic()-t_b)/60.0:.2f}m", flush=True)
 
     # -------------------------------------------------------------------------
     # STAGE C: CPU Geometric & Colorimetric Audit (MediaPipe + Pure-Math CIELAB ITA°)
@@ -2423,6 +2439,10 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
             "cfg_scale": float(args.cfg_scale),
             "guidance_mode": str(args.guidance_mode),
             "flow_shift": float(args.flow_shift),
+            "eval_patch_mode": str(eval_patch_mode),
+            "patch_size": eval_patch_size,
+            "p1_switch_t": eval_p1_switch_t,
+            "mean_gen_sec_per_img": float(mean_gen_sec),
         },
         "total_generations": len(all_items),
         "wall_minutes": round((time.monotonic() - t_start) / 60.0, 2),
@@ -2460,6 +2480,8 @@ def run_phase0_audit(args: argparse.Namespace) -> int:
     rep_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("\n=== V2.1 UNIFIED EVAL SUMMARY ===", flush=True)
     print(json.dumps({
+        "eval_patch_mode": eval_patch_mode,
+        "mean_gen_sec_per_img": mean_gen_sec,
         "baseline_scores_s0": baseline_scores,
         "initial_weakness_weights_w1": weakness_weights,
         "maskability_and_resolution_audit": maskability_audit,
@@ -2523,6 +2545,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--cfg-scale", type=float, default=4.0)
     ap.add_argument("--guidance-mode", default="apg", choices=["apg", "standard"])
     ap.add_argument("--flow-shift", type=float, default=3.0)
+    ap.add_argument("--patch-size", type=int, default=None, choices=[1, 2], help="Dual-Patch inference patch size (2=standard p=2, 1=pure p=1).")
+    ap.add_argument("--p1-switch-t", type=float, default=None, help="Hybrid Dual-Patch switch threshold t (e.g. 0.35 runs p=2 above t and p=1 at/below t; >=1.0 runs pure p=1).")
+    ap.add_argument("--compile-eval", action="store_true", default=False, help="Opt-in torch.compile(dynamic=True) on DiT blocks during generation.")
     ap.add_argument("--include-v21-extended", action="store_true", default=True)
     ap.add_argument("--no-v21-extended", dest="include_v21_extended", action="store_false")
     ap.add_argument("--reuse-existing-tiles", action="store_true", default=False)

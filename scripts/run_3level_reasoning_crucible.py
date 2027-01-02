@@ -1530,10 +1530,19 @@ def sample_reasoning_ode(
     shift: float = 1.5,
     seed: int = 1000,
     device: torch.device = torch.device("cuda"),
+    patch_size: Optional[int] = None,
+    p1_switch_t: Optional[float] = None,
 ) -> torch.Tensor:
-    """Self-contained 20-step DPM-Solver++ 2M sampler wiring `apply_reasoning_strength_guidance` cleanly."""
+    """Self-contained 20-step DPM-Solver++ 2M sampler wiring `apply_reasoning_strength_guidance` cleanly.
+
+    Supports Dual-Patch `p=2` / Hybrid `p=2 -> p=1` (`p1_switch_t=0.35`) / Pure `p=1` (`patch_size=1` or
+    `p1_switch_t=1.01`) from identical latent noise seeds with lossless 4D latent continuity across the switch.
+    """
     B = int(cond.shape[0])
-    gh, gw = lat_h // 2, lat_w // 2
+    uses_p1 = (p1_switch_t is not None) or (patch_size is not None and int(patch_size) == 1)
+    if uses_p1 and not getattr(dit, "has_dual_patch_p1", False):
+        raise ValueError("patch_size=1 or p1_switch_t requested on a UnifiedFlowDiT without Dual-Patch p=1 attached.")
+    gh2, gw2 = lat_h // 2, lat_w // 2
     g = torch.Generator(device=device).manual_seed(int(seed))
     x = torch.randn((B, 32, lat_h, lat_w), generator=g, device=device, dtype=torch.float32)
 
@@ -1548,7 +1557,8 @@ def sample_reasoning_ode(
     pm = cmask.to(device=device)
 
     u_zero = torch.zeros((B, UNDERTONE_CHANNELS, lat_h, lat_w), device=device, dtype=torch.float32)
-    cm_zero = torch.zeros((B, gh, gw), device=device, dtype=torch.long)
+    cm_zero_p2 = torch.zeros((B, gh2, gw2), device=device, dtype=torch.long)
+    cm_zero_p1 = torch.zeros((B, lat_h, lat_w), device=device, dtype=torch.long) if uses_p1 else None
     loose_zero = torch.zeros((B,), device=device, dtype=torch.float32)
     act_zero = torch.zeros((B,), device=device, dtype=torch.float32)
 
@@ -1559,18 +1569,26 @@ def sample_reasoning_ode(
         m_in: torch.Tensor,
         sc_t: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
         sc_s: float,
+        cur_p: int,
+        gh_c: int,
+        gw_c: int,
     ) -> torch.Tensor:
+        cm_z = cm_zero_p1 if (cur_p == 1 and cm_zero_p1 is not None) else cm_zero_p2
+        fwd_kw: Dict[str, Any] = {}
+        if cur_p == 1 or patch_size is not None or p1_switch_t is not None:
+            fwd_kw["patch_size"] = cur_p
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             vp, _, _ = dit.forward_with_imprint3d(
-                x_tok, t_vec, gh, gw,
+                x_tok, t_vec, gh_c, gw_c,
                 cond=c_in, cond_valid_mask=m_in,
                 scene_cond=(sc_t[0] if sc_t is not None else None),
                 scene_valid_mask=(sc_t[1] if sc_t is not None else None),
                 scene_global=(sc_t[2] if sc_t is not None else None),
                 scene_scale=(float(sc_s) if sc_t is not None else 0.0),
                 imprint3d_undertone=u_zero, imprint3d_looseness=loose_zero,
-                imprint3d_active_mask=act_zero, imprint3d_token_cluster_map=cm_zero,
+                imprint3d_active_mask=act_zero, imprint3d_token_cluster_map=cm_z,
                 scene_blob_coop_scale=0.0, return_imprint3d_pred=False, return_imprint3d_writes=False,
+                **fwd_kw,
             )
         return vp.float()
 
@@ -1582,27 +1600,32 @@ def sample_reasoning_ode(
         t_nxt = float(t_grid[i + 1].item())
         dt_step = t_cur - t_nxt
         t_vec = torch.full((B,), t_cur, device=device, dtype=torch.float32)
-        x_tok, _, _ = _patchify_4d(x, 2)
+        if p1_switch_t is not None:
+            cur_p = 1 if (t_cur <= float(p1_switch_t)) else 2
+        else:
+            cur_p = 1 if (patch_size is not None and int(patch_size) == 1) else 2
+        gh_c, gw_c = lat_h // cur_p, lat_w // cur_p
+        x_tok, _, _ = _patchify_4d(x, cur_p)
 
         in_cfg = True if cfg_interval is None else (cfg_interval[0] <= t_cur <= cfg_interval[1])
-        v_pos = _v_eval(x_tok, t_vec, pc, pm, scene_tuple, scene_scale)
+        v_pos = _v_eval(x_tok, t_vec, pc, pm, scene_tuple, scene_scale, cur_p, gh_c, gw_c)
 
         if not in_cfg:
             v_comb = v_pos
         else:
-            v_u = _v_eval(x_tok, t_vec, uc, um, None, 0.0)
+            v_u = _v_eval(x_tok, t_vec, uc, um, None, 0.0, cur_p, gh_c, gw_c)
             v_t = None
             v_d = None
             v_neg = None
             v_low = None
             if decomposition in ("3branch", "4corner") and scene_tuple is not None:
-                v_t = _v_eval(x_tok, t_vec, pc, pm, None, 0.0)
+                v_t = _v_eval(x_tok, t_vec, pc, pm, None, 0.0, cur_p, gh_c, gw_c)
             if decomposition == "4corner" and scene_tuple is not None:
-                v_d = _v_eval(x_tok, t_vec, uc, um, scene_tuple, scene_scale)
+                v_d = _v_eval(x_tok, t_vec, uc, um, scene_tuple, scene_scale, cur_p, gh_c, gw_c)
             if neg_cond is not None and neg_mask is not None and float(neg_scale) != 0.0:
-                v_neg = _v_eval(x_tok, t_vec, neg_cond.to(device=device, dtype=cond_dt), neg_mask.to(device=device), None, 0.0)
+                v_neg = _v_eval(x_tok, t_vec, neg_cond.to(device=device, dtype=cond_dt), neg_mask.to(device=device), None, 0.0, cur_p, gh_c, gw_c)
             if low_scene_tuple is not None and float(depth_contrast_scale) != 0.0:
-                v_low = _v_eval(x_tok, t_vec, pc, pm, low_scene_tuple, scene_scale)
+                v_low = _v_eval(x_tok, t_vec, pc, pm, low_scene_tuple, scene_scale, cur_p, gh_c, gw_c)
 
             v_comb = apply_reasoning_strength_guidance(
                 v_pos,
@@ -1623,7 +1646,7 @@ def sample_reasoning_ode(
                 cfg_zero_star=cfg_zero_star,
             )
 
-        v_4d = _unpatchify_4d(v_comb, gh, gw, 32, 2)
+        v_4d = _unpatchify_4d(v_comb, gh_c, gw_c, 32, cur_p)
         x0_hat = x - t_cur * v_4d
         if prev_x0 is None or i == steps - 1 or prev_h is None or prev_h <= 1e-6:
             x = x - dt_step * v_4d

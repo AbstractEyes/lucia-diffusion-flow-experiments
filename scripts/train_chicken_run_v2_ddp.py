@@ -225,16 +225,17 @@ def build_v2_param_groups(
                     kept.append(p)
             g["params"] = kept
         groups = [g for g in groups if g["params"]]
-        groups.append({
-            "name": "scene_toggle_adam",
-            "params": t_params,
-            "lr": float(lr) * float(toggle_lr_mult),
-            "weight_decay": 0.0,
-            "muon": False,
-        })
+        if t_params:
+            groups.append({
+                "name": "scene_toggle_adam",
+                "params": t_params,
+                "lr": float(lr) * float(toggle_lr_mult),
+                "weight_decay": 0.0,
+                "muon": False,
+            })
 
     routed = {id(p) for g in groups for p in g["params"]}
-    missing = [n for n, p in dit.named_parameters() if id(p) not in routed]
+    missing = [n for n, p in dit.named_parameters() if p.requires_grad and id(p) not in routed]
     if missing:
         raise RuntimeError(f"Unrouted parameters in chicken-run-v2 optimizer: {missing[:10]}")
     return groups, grp_info
